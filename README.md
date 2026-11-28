@@ -1,5 +1,7 @@
 # SWFRecomp-CC-history
 
+> About 30 sessions of AI-agent working notes from developing [SWFRecomp-CC](https://github.com/PeerInfinity/SWFRecomp-CC) (fan-out reports, session briefs, status logs). This is not git history; the code is in SWFRecomp-CC.
+
 The internal session history of [SWFRecomp-CC](https://github.com/PeerInfinity/SWFRecomp-CC): the working records
 that the project's Claude Code sessions wrote while developing it. Nothing here is needed to build, run or test
 SWFRecomp-CC; it is kept for provenance.
@@ -18,6 +20,7 @@ repo as `SWFRecomp-CC-history:<path>`.
 | `SWFRecompDocs/prompts/` | Kickoff briefs of the one-task ("ladder") sessions. |
 | `SWFRecompDocs/status/` | Dated status logs and slice closeouts. |
 | `SWFRecompDocs/deprecated/` | Superseded 2025 documentation. |
+| `docs2/` | The tracked shell of the maintainer's local-only demo site (gallery `index.html`, `demo.html`, `catalog.json`, the `wasm-mp3-loading` demo), moved here 2026-11-28 (cleanup slice D1). In SWFRecomp-CC, `docs2/` is now wholly gitignored; copy these files into a local `docs2/` to bootstrap one. |
 
 ## Provenance
 
