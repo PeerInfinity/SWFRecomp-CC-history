@@ -1,0 +1,734 @@
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index bfa79df3f..a742fb5f6 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -3911,7 +3911,18 @@ static int cab_snap_delta(DisplayObject* obj, const float world[16],
+ static void cab_snap_in_place(DisplayObject* obj, float world[16])
+ {
+ 	float dx, dy;
+-	if (!cab_snap_delta(obj, world, &dx, &dy)) return;
++	int snapped = cab_snap_delta(obj, world, &dx, &dy);
++	// s28 w2-lowq-sample-point: an UNFILTERED cacheAsBitmap subtree is blitted
++	// from its own cache raster, which keeps the pixel-centre rule
++	// (visual/cache_as_bitmap/scroll_rect, Flash exact). Flag it in the
++	// matrix's z column (it multiplies z = 0, so it changes no position; it is
++	// inherited by every child composed from this matrix); vs_main skips the
++	// quality=low vector shift for flagged draws.
++#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
++	if (obj != NULL && obj->filter_type == 0 && cab_snaps(obj))
++		world[11] = 1.0f;
++#endif
++	if (!snapped) return;
+ 	world[12] += dx;
+ 	world[13] += dy;
+ }
+@@ -4266,7 +4277,17 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
+ 				u32 crop_slot = 0;
+ 				if (g_next_dynamic_xform_slot < g_xform_slot_capacity) {
+ 					crop_slot = g_next_dynamic_xform_slot++;
++					// s28 w2-lowq-sample-point: the scrollRect crop keeps the
++					// pixel-centre rule at quality=low (z-column flag, see
++					// cab_snap_in_place; it changes no position).
++#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
++					float crop_m[16];
++					memcpy(crop_m, composed, sizeof(crop_m));
++					crop_m[11] = 1.0f;
++					renderer_write_transform(context, crop_slot, crop_m);
++#else
+ 					renderer_write_transform(context, crop_slot, composed);
++#endif
+ 					have_crop_slot = 1;
+ 				}
+ 				// transform_data translations are twips (apply_as_transform:
+diff --git a/SWFModernRuntime/src/rendering/render_webgpu.c b/SWFModernRuntime/src/rendering/render_webgpu.c
+index d0f3fc012..76d085827 100644
+--- a/SWFModernRuntime/src/rendering/render_webgpu.c
++++ b/SWFModernRuntime/src/rendering/render_webgpu.c
+@@ -102,6 +102,67 @@ EM_JS(void, swf_render_stats, (double wb_calls, double wb_bytes, double draws, d
+ // Embedded WGSL shader sources
+ // ---------------------------------------------------------------------------
+ 
++// s28 w2-lowq-sample-point: Flash Player's quality=LOW vector rasteriser
++// (Flash 32 captures: session28-fanout-reports/w1-local-oracles/
++// w1-avm2-vector-flash/lowq_sample_point.low.png and
++// n-stroke-snap-captures/fill_edges/flash_low.png; regression fixtures
++// lowq_sample_point_probe and lowq_fill_edges).
++// - Slanted edges cross a scanline at its TOP (sample (x + 0.5, y)), while
++//   the rows a horizontal edge covers follow the pixel-centre rule, an exact
++//   .5 included (y = 5.25 / 5.5 cover row 5, y = 5.55 starts at row 6).
++//   GPU equivalent (1 sample): move each vector vertex to
++//   y' = min(y, ceil(y - 0.5)) + 0.5 in device px. Integer vertices get the
++//   plain +0.5 shift (the top sample); a vertex in the upper half of a pixel
++//   is pulled onto the pixel line first, so its horizontal edge keeps the
++//   centre-rule row. x keeps the GPU centre rule (ties included).
++// - Only solid / gradient fills (strokes are solid fills) move. Bitmap fills
++//   and Bitmap quads keep the GPU rule (probe row 3: a Bitmap at x.5 / y.5
++//   starts on the floor pixel), and so do draws flagged in the transform's
++//   z column (transform[2].w != 0: a scrollRect crop or an unfiltered
++//   cacheAsBitmap subtree, tag.c; the column multiplies z = 0, so the flag
++//   moves nothing).
++// - The paint is re-derived at the displaced local position (gradient field
++//   fixed in screen space) and evaluated at the pixel's top-left corner in
++//   shade_main (LOWQ_SHADE_HEAD).
++// The target size W x H rides in the stage matrix's unused z column
++// (m[8], m[9], lowq_put_target); vs_main resets the column to (0, 0, 1, 0)
++// before using the matrix, so the projection itself is unchanged.
++// Everything here is preprocessor-dead at MSAA_SAMPLES != 1.
++#if MSAA_SAMPLES == 1
++#ifndef LOWQ_VS_COND
++#define LOWQ_VS_COND "(out.v_style_type & 0xF0u) != 0x40u && transform[2].w == 0.0"
++#endif
++#ifndef LOWQ_SNAP_X
++#define LOWQ_SNAP_X "d.x"
++#endif
++#ifndef LOWQ_SNAP_Y
++#define LOWQ_SNAP_Y "min(d.y, ceil(d.y - 0.5)) + 0.5"
++#endif
++#define LOWQ_POS_DECL "var"
++#define LOWQ_VS_POSITION \
++"  var lq_stage = stage_transform.matrix;\n" \
++"  let lq_wh = lq_stage[2].xy;\n" \
++"  lq_stage[2] = vec4f(0.0, 0.0, 1.0, 0.0);\n" \
++"  out.position = lq_stage * transform * pos;\n" \
++"  if (lq_wh.x > 0.0 && " LOWQ_VS_COND ") {\n" \
++"    let p = out.position;\n" \
++"    let d = vec2f((p.x / p.w * 0.5 + 0.5) * lq_wh.x, (0.5 - p.y / p.w * 0.5) * lq_wh.y);\n" \
++"    let q = vec2f(" LOWQ_SNAP_X ", " LOWQ_SNAP_Y ");\n" \
++"    out.position = vec4f((q.x / lq_wh.x * 2.0 - 1.0) * p.w, (1.0 - q.y / lq_wh.y * 2.0) * p.w, p.z, p.w);\n" \
++"    let lq_m = lq_stage * transform;\n" \
++"    let a00 = lq_m[0].x * 0.5 * lq_wh.x; let a10 = -lq_m[0].y * 0.5 * lq_wh.y;\n" \
++"    let a01 = lq_m[1].x * 0.5 * lq_wh.x; let a11 = -lq_m[1].y * 0.5 * lq_wh.y;\n" \
++"    let det = a00 * a11 - a01 * a10;\n" \
++"    if (abs(det) > 1e-12) {\n" \
++"      let dd = (q - d) * p.w;\n" \
++"      pos = vec4f(pos.x + (a11 * dd.x - a01 * dd.y) / det, pos.y + (a00 * dd.y - a10 * dd.x) / det, 0.0, 1.0);\n" \
++"    }\n" \
++"  }\n"
++#else
++#define LOWQ_POS_DECL "let"
++#define LOWQ_VS_POSITION "  out.position = stage_transform.matrix * transform * pos;\n"
++#endif
++
+ static const char* vertex_wgsl =
+ "@group(0) @binding(0) var<storage, read> transforms: array<mat4x4f>;\n"
+ "@group(0) @binding(1) var<storage, read> colors: array<vec4f>;\n"
+@@ -138,13 +199,13 @@ static const char* vertex_wgsl =
+ "  let transform_id = instance_id & 0xFFFFu;\n"
+ "  let cxform_id = instance_id >> 16u;\n"
+ "  let transform = transforms[transform_id];\n"
+-"  let pos = vec4f(in.position, 0.0, 1.0);\n"
++"  " LOWQ_POS_DECL " pos = vec4f(in.position, 0.0, 1.0);\n"
+ "  let spread_mode = (in.style.x >> 8u) & 0x3u;\n"
+ "  let is_linear_rgb = (in.style.x >> 10u) & 0x1u;\n"
+ "  out.v_style_type = in.style.x & 0xFFu;\n"
+ "  out.v_style_id = in.style.y & 0xFFFFu;\n"
+ "  let style_upper = (in.style.y >> 16u) & 0xFFFFu;\n"
+-"  out.position = stage_transform.matrix * transform * pos;\n"
++LOWQ_VS_POSITION
+ "  if (out.v_style_type == 0x00u) {\n"
+ "    out.v_args = colors[out.v_style_id];\n"
+ "  } else if ((out.v_style_type & 0xF0u) == 0x10u) {\n"
+@@ -188,6 +249,35 @@ static const char* vertex_wgsl =
+ "  return out;\n"
+ "}\n";
+ 
++// s28 w2-lowq-sample-point: Flash quality=low evaluates gradient paint at the
++// pixel's TOP-LEFT corner (probe row 2: linear and radial both fit (x, y)
++// exactly with the nearest-below ramp entry below); the GPU interpolates
++// v_args at the centre, so step back half a pixel in both axes.
++#if MSAA_SAMPLES == 1
++#define LOWQ_SHADE_HEAD \
++"fn shade_main(in0: FragmentInput) -> vec4f {\n" \
++"  var in = in0;\n" \
++"  let lq_dx = dpdx(in0.v_args);\n" \
++"  let lq_dy = dpdy(in0.v_args);\n" \
++"  if ((in0.v_style_type & 0xF0u) == 0x10u) {\n" \
++"    in.v_args = vec4f(in0.v_args.xy - 0.5 * lq_dx.xy - 0.5 * lq_dy.xy, in0.v_args.zw);\n" \
++"  }\n"
++#else
++#define LOWQ_SHADE_HEAD "fn shade_main(in: FragmentInput) -> vec4f {\n"
++#endif
++
++// s28 w2-lowq-sample-point: Flash quality=low reads the 256-entry ramp at
++// the NEAREST-BELOW entry, floor(t * 256) (probe row 2: pixel k of a 32-px
++// black->white ramp is exactly 8k), not the hardware-linear lerp.
++#if MSAA_SAMPLES == 1
++#define LOWQ_GRADIENT_LOOKUP \
++"  if (row >= 0) {\n" \
++"    return textureLoad(gradient_tex, vec2i(i32(clamp(floor(clamp(t, 0.0, 1.0) * 256.0 + 0.001), 0.0, 255.0)), row), 0);\n" \
++"  }\n"
++#else
++#define LOWQ_GRADIENT_LOOKUP ""
++#endif
++
+ static const char* fragment_wgsl =
+ "@group(0) @binding(4) var<storage, read> cxforms: array<vec4f>;\n"
+ "\n"
+@@ -282,6 +372,7 @@ static const char* fragment_wgsl =
+ "// and we lerp along U by hand to keep the smooth ramp. `t` is already in [0,1]\n"
+ "// (spread/clamp applied by the *_t helpers).\n"
+ "fn sample_gradient(t: f32, row: i32) -> vec4f {\n"
++LOWQ_GRADIENT_LOOKUP
+ "  // Replicate Ruffle's HARDWARE linear sampler on a 256-texel ramp with\n"
+ "  // clamp-to-edge addressing: texcoord t maps to texel-space coord t*256, with\n"
+ "  // texel centers at i+0.5, so the effective fractional index is t*256-0.5\n"
+@@ -444,7 +535,7 @@ static const char* fragment_wgsl =
+ "  return c;\n"
+ "}\n"
+ "\n"
+-"fn shade_main(in: FragmentInput) -> vec4f {\n"
++LOWQ_SHADE_HEAD
+ "  // Compute ONLY the texture sample the fill type actually needs, so a solid-colour\n"
+ "  // fragment does zero texture ops (the common case for fill-heavy/high-overdraw\n"
+ "  // content). Two WGSL facts make this legal inside non-uniform branches:\n"
+@@ -2984,12 +3075,34 @@ void render_webgpu_set_background(WebGPURenderContext* ctx, u8 r, u8 g, u8 b)
+ 	ctx->blue = b;
+ }
+ 
++#if MSAA_SAMPLES == 1
++// s28 w2-lowq-sample-point: hand vs_main the render target's size in the stage
++// matrix's z column (see the LOWQ_VS_POSITION comment).
++static void lowq_put_target(float* t, int w, int h)
++{
++	t[8] = (float) w;
++	t[9] = (float) h;
++}
++#endif
++
++static void lowq_upload_stage(WebGPURenderContext* ctx, const float* m)
++{
++#if MSAA_SAMPLES == 1
++	float t[16];
++	memcpy(t, m, sizeof(t));
++	lowq_put_target(t, ctx->width, ctx->height);
++	wgpuQueueWriteBuffer(ctx->queue, ctx->stage_to_ndc_buf, 0, t, 16 * sizeof(float));
++#else
++	wgpuQueueWriteBuffer(ctx->queue, ctx->stage_to_ndc_buf, 0, m, 16 * sizeof(float));
++#endif
++}
++
+ // Overwrites the stage_to_ndc uniform buffer. Called from tag.c after
+ // render_webgpu_open_pass when _root has an AS-set transform to compose
+ // (e.g. _root._x = 200 shifting the whole scene).
+ void render_webgpu_upload_stage_transform(WebGPURenderContext* ctx, const float matrix[16])
+ {
+-	wgpuQueueWriteBuffer(ctx->queue, ctx->stage_to_ndc_buf, 0, matrix, 16 * sizeof(float));
++	lowq_upload_stage(ctx, matrix);
+ 	hairline_note_stage(matrix);
+ }
+ 
+@@ -3190,8 +3303,7 @@ void render_webgpu_open_pass(WebGPURenderContext* ctx)
+ 	wgpuRenderPassEncoderSetBindGroup(ctx->render_pass, 2, ctx->fragment_sampler_bg, 0, NULL);
+ 
+ 	// Upload stage_to_ndc uniform
+-	wgpuQueueWriteBuffer(ctx->queue, ctx->stage_to_ndc_buf, 0,
+-	                     ctx->stage_to_ndc, 16 * sizeof(float));
++	lowq_upload_stage(ctx, ctx->stage_to_ndc);
+ 	hairline_note_stage(ctx->stage_to_ndc);
+ 	wgpuRenderPassEncoderSetBindGroup(ctx->render_pass, 1, ctx->vertex_uniform_bg, 0, NULL);
+ 
+@@ -6460,6 +6572,9 @@ void render_webgpu_begin_offscreen_pass(WebGPURenderContext* ctx)
+ 				float ky = (float) ctx->height / (float) (ctx->height + 2 * P);
+ 				m[0] *= kx; m[4] *= kx; m[8] *= kx; m[12] *= kx;
+ 				m[1] *= ky; m[5] *= ky; m[9] *= ky; m[13] *= ky;
++#if MSAA_SAMPLES == 1
++				lowq_put_target(m, ctx->width + 2 * P, ctx->height + 2 * P);
++#endif
+ 				wgpuQueueWriteBuffer(ctx->queue, ps->stage_buf, 0, m, sizeof(m));
+ 				pad_swap(ctx, ps);
+ 				ctx->filter_pad = P;
+diff --git a/ruffle-tests/tests/swfs/avm1/_investigation/RUFFLE_VS_FLASH_DIFFERENCES.md b/ruffle-tests/tests/swfs/avm1/_investigation/RUFFLE_VS_FLASH_DIFFERENCES.md
+index b3d7ddcc2..2e8f2c051 100644
+--- a/ruffle-tests/tests/swfs/avm1/_investigation/RUFFLE_VS_FLASH_DIFFERENCES.md
++++ b/ruffle-tests/tests/swfs/avm1/_investigation/RUFFLE_VS_FLASH_DIFFERENCES.md
+@@ -1045,3 +1045,18 @@ The trace row passes and is NOT ignored.
+ re-triage the stroke snap.
+ 
+ **Prune criterion:** upstream replaces these goldens with Flash references, or our render drifts off the Flash PNGs.
++## Unfiltered cacheAsBitmap: no pixel snap at quality HIGH (s28 w2-lowq-sample-point)
++
++**Capture:** Flash Player 32 LNX, `session28-fanout-reports/w1-local-oracles/w1-avm2-vector-flash/lowq_sample_point.high.png`
++(AS3 probe `w1-avm2-vector-flash-fixtures/lowq_sample_point/Test.as`, cell x 0-40 / y 120-160): a 25x25 shape with
++`cacheAsBitmap = true`, no filters, at (7.5, 127.5).
++- **HIGH:** columns 7 and 32 and rows 127 and 152 are half coverage (`(128, 213, 255)` over white): the cached bitmap is
++  NOT moved to the pixel grid. Ruffle blits every cached bitmap with `PixelSnapping::Always` (rounded origin, so the
++  shape covers 8..32 solid), and so do we (`tag.c cab_snap_delta`).
++- **LOW:** pixels 8..32 solid. Both "snapped" and "not snapped, centre rule with the AS3 .5 tie excluded" fit, so LOW
++  does not decide it.
++**Consequence:** `visual/cache_as_bitmap/avm1_color` (HIGH, golden = Flash, failing 1200) is the no-snap rule (s26:
++1200 → 230 max 1 with the snap dropped for unfiltered entries). The three rows that blocked it in s26/s28
++(`cache_as_bitmap/scroll_rect`, `drawing_api`, `avm2_button`) are all quality LOW, so a HIGH-only no-snap does not touch
++them. **Decision:** not changed in this slot (open lead: drop the unfiltered snap at `MSAA_SAMPLES != 1`, then re-grade
++avm1_color and the HIGH cacheAsBitmap rows).
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_fill_edges/README.md b/ruffle-tests/tests/swfs/regression/lowq_fill_edges/README.md
+new file mode 100644
+index 000000000..a72fb203b
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/lowq_fill_edges/README.md
+@@ -0,0 +1,8 @@
++# lowq_fill_edges (s28 w2-lowq-sample-point)
++
++20 filled 16x10 px rects (DefineShape, timeline, no stroke) at x/y + 0..19 twips, rendered at quality=low.
++`test.swf` is `n-stroke-snap-captures/fill_edges/gen.py` output (that dir's `probe.py` helpers); the golden
++`output.expected.png` is that dir's `flash_low.png` (Flash Player 32 LNX, coordinator capture, quality LOW).
++
++Pins the Flash LOW axis-aligned fill rule: an edge at fractional offset e covers the pixel iff e <= x + 0.5
++(pixel-centre sampling, an exact .5 tie included), in x AND y.
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_fill_edges/output.expected.png b/ruffle-tests/tests/swfs/regression/lowq_fill_edges/output.expected.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e1cdc5c946ca189494e6ccbea493ee95ede5d5b
+GIT binary patch
+literal 299
+zcmeAS@N?(olHy`uVBq!ia0y~yV3Gl{H8|LS<kl|bcR=csr;B4q#hkZy4stRZ3a~hy
+zw)j8gx~9&IZ;dOe<a^@Wn;p{Ap0P3rRN2=uFg&PhVrDqO$;Y6eZo$wn=K%vl5r)A0
+zx9!j8%x~MqKkL@U<l}q=^GgdDY#wgw*p&SI*j(OlEd~d_0tN=lgNzJMSlAgR2+N=e
+zMBD%Qx_&z2+Z!8`*>{|mtOr{5%!`$ftr*V0De#@uUoKT=!o&-?K;JWXy85}Sb4q9e
+E04_{j!vFvP
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_fill_edges/output.txt b/ruffle-tests/tests/swfs/regression/lowq_fill_edges/output.txt
+new file mode 100644
+index 000000000..e69de29bb
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_fill_edges/test.swf b/ruffle-tests/tests/swfs/regression/lowq_fill_edges/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1d6a057a61c1980390631dfe888029372db095e
+GIT binary patch
+literal 342
+zcmW;Iy-EX75Cz~lyU8Z58WXj#P?rc2@C8y{NU#?nf`u$7*!U3F+D1Z<prVTe38E5$
+z*t!p5v5gR$G$|#l=gz?Vd@xKg`$vc64n(Zrz=~{$Y(d&JVYIwF&%dO>@k|odkST%T
+zHltdxu5G7bY2xq9=9hnYQ?7ylTyF3Vt_e?Z9HC42iaUcIQBZuxxFL!T*tF;qf#M{=
+zEm2ZDrno1{iY&tevEbm<1ql%<P9r=Ki;984fLK!e#CRr_9sFI3AyHABCwL)N6vGs+
+kL{;&d;hm^C6!ruoVpVYwVN9$k-V8p7b;UHsr{P!r0oPGRv;Y7A
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_fill_edges/test.toml b/ruffle-tests/tests/swfs/regression/lowq_fill_edges/test.toml
+new file mode 100644
+index 000000000..5cd6998a9
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/lowq_fill_edges/test.toml
+@@ -0,0 +1,7 @@
++num_ticks = 1
++
++[image_comparisons.output]
++tolerance = 0
++
++[player_options]
++with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_sample_point_probe/create_test_swf.py b/ruffle-tests/tests/swfs/regression/lowq_sample_point_probe/create_test_swf.py
+new file mode 100644
+index 000000000..a7d3a567e
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/lowq_sample_point_probe/create_test_swf.py
+@@ -0,0 +1,284 @@
++#!/usr/bin/env python3
++"""Regenerate test.swf for lowq_sample_point_probe (s28 w2-lowq-sample-point).
++
++A static-timeline (AVM1, SWF 8) re-expression of the s28 w1 Flash probe
++`session28-fanout-reports/w1-avm2-vector-flash-fixtures/lowq_sample_point/Test.as`
++(the AS3 SWF the coordinator captured in Flash 32 is not archived in the repo,
++and the cloud has no AS3 compiler). Every cell has the same geometry, in
++twips, as the AS3 Drawing-API original; the stage is 240x160, white, and the
++test renders at quality=low (test.toml).
++
++Golden: `output.expected.png` = Flash Player 32 LNX, draw() capture, quality
++LOW, tick 1, of the AS3 original (`w1-local-oracles/w1-avm2-vector-flash/
++lowq_sample_point.low.png`, screen == draw()).
++
++Differences from the AS3 original (documented, not hidden):
++- the two 8x8 checker Bitmaps (row 3, x 164 / 200.5) are shapes with a
++  clipped, non-smoothed bitmap fill (fill type 0x43) instead of Bitmap
++  display objects;
++- the scrollRect cell (x 40-80, y 120-160) is omitted: AVM1 scrollRect
++  stores whole pixels in our runtime and the cell does not reproduce; its
++  region is masked to white in output.expected.png (the Flash capture with
++  that cell blanked);
++- the cacheAsBitmap cell uses PlaceObject3's BitmapCache flag;
++- drawCircle is expanded as Flash's 8 quadratic segments.
++"""
++import math, pathlib, struct, sys, zlib
++
++HERE = pathlib.Path(__file__).resolve().parent
++sys.path.insert(0, str(HERE.parent / '_lib'))
++from avm1asm import (tag, Bits, show_frame, end_tag, do_action, push,  # noqa: E402
++                     GET_VARIABLE, GET_MEMBER, SET_MEMBER, _rec)
++
++NEW_METHOD = _rec(0x53)
++
++
++def nbits_s(*vals):
++    n = 1
++    for v in vals:
++        n = max(n, (v if v >= 0 else ~v).bit_length() + 1)
++    return n
++
++
++def matrix(a=1.0, b=0.0, c=0.0, d=1.0, tx=0, ty=0):
++    w = Bits()
++    if (a, d) != (1.0, 1.0):
++        A, D = int(round(a * 65536)), int(round(d * 65536))
++        n = nbits_s(A, D)
++        w.u(1, 1).u(n, 5).s(A, n).s(D, n)
++    else:
++        w.u(0, 1)
++    if (b, c) != (0.0, 0.0):
++        B, C = int(round(b * 65536)), int(round(c * 65536))
++        n = nbits_s(B, C)
++        w.u(1, 1).u(n, 5).s(B, n).s(C, n)
++    else:
++        w.u(0, 1)
++    n = nbits_s(tx, ty) if (tx or ty) else 0
++    w.u(n, 5)
++    if n:
++        w.s(tx, n).s(ty, n)
++    return w.bytes()
++
++
++def rect(x0, x1, y0, y1):
++    n = nbits_s(x0, x1, y0, y1)
++    return Bits().u(n, 5).s(x0, n).s(x1, n).s(y0, n).s(y1, n).bytes()
++
++
++def tw(v):
++    return int(round(v * 20))
++
++
++class Path:
++    """Shape records in twips. Commands: ('m',x,y) ('l',x,y) ('c',cx,cy,ax,ay)
++    with absolute px coordinates; fill/line style changes at moves."""
++
++    def __init__(self):
++        self.cmds = []
++
++    def move(self, x, y, fill0=None, fill1=None, line=None):
++        self.cmds.append(('m', tw(x), tw(y), fill0, fill1, line))
++
++    def line(self, x, y):
++        self.cmds.append(('l', tw(x), tw(y)))
++
++    def curve(self, cx, cy, ax, ay):
++        self.cmds.append(('c', tw(cx), tw(cy), tw(ax), tw(ay)))
++
++    def records(self, nfill, nline):
++        fb = max(1, nfill.bit_length())
++        lb = max(0, nline.bit_length())
++        w = Bits().u(fb, 4).u(lb, 4)
++        px = py = 0
++        for cmd in self.cmds:
++            if cmd[0] == 'm':
++                _, x, y, f0, f1, ln = cmd
++                w.u(0, 1).u(0, 1)
++                w.u(ln is not None, 1).u(f1 is not None, 1).u(f0 is not None, 1).u(1, 1)
++                n = nbits_s(x, y)
++                w.u(n, 5).s(x, n).s(y, n)
++                if f0 is not None:
++                    w.u(f0, fb)
++                if f1 is not None:
++                    w.u(f1, fb)
++                if ln is not None:
++                    w.u(ln, lb)
++                px, py = x, y
++            elif cmd[0] == 'l':
++                _, x, y = cmd
++                dx, dy = x - px, y - py
++                n = max(2, nbits_s(dx, dy))
++                w.u(1, 1).u(1, 1).u(n - 2, 4).u(1, 1).s(dx, n).s(dy, n)
++                px, py = x, y
++            else:
++                _, cx, cy, ax, ay = cmd
++                v = (cx - px, cy - py, ax - cx, ay - cy)
++                n = max(2, nbits_s(*v))
++                w.u(1, 1).u(0, 1).u(n - 2, 4)
++                for q in v:
++                    w.s(q, n)
++                px, py = ax, ay
++        w.u(0, 6)
++        return w.bytes()
++
++    def bounds(self, margin=0):
++        xs, ys = [], []
++        for cmd in self.cmds:
++            pts = cmd[1:3] if cmd[0] in 'ml' else cmd[1:5]
++            xs += pts[0::2]
++            ys += pts[1::2]
++        m = tw(margin)
++        return min(xs) - m, max(xs) + m, min(ys) - m, max(ys) + m
++
++
++def rgba(c, a=255):
++    return bytes([(c >> 16) & 255, (c >> 8) & 255, c & 255, a])
++
++
++def solid(c):
++    return b'\x00' + rgba(c)
++
++
++def gradient(kind, mtx, stops, spread=0, focal=None):
++    t = {'linear': 0x10, 'radial': 0x12, 'focal': 0x13}[kind]
++    g = bytes([(spread << 6) | len(stops)])
++    for r, c in stops:
++        g += bytes([r]) + rgba(c)
++    if focal is not None:
++        g += struct.pack('<h', focal)
++    return bytes([t]) + mtx + g
++
++
++def gradient_box(w, h, rot, x, y):
++    a = w / 1638.4 * math.cos(rot)
++    b = h / 1638.4 * math.sin(rot)
++    c = -w / 1638.4 * math.sin(rot)
++    d = h / 1638.4 * math.cos(rot)
++    return matrix(a, b, c, d, tw(x + w / 2), tw(y + h / 2))
++
++
++def define_shape3(sid, path, fills, lines=(), margin=0):
++    body = struct.pack('<H', sid) + rect(*path.bounds(margin))
++    body += bytes([len(fills)]) + b''.join(fills)
++    body += bytes([len(lines)]) + b''.join(lines)
++    body += path.records(len(fills), len(lines))
++    return tag(32, body)
++
++
++def define_shape4(sid, path, fills):
++    b = rect(*path.bounds())
++    body = struct.pack('<H', sid) + b + b + bytes([0])
++    body += bytes([len(fills)]) + b''.join(fills) + bytes([0])
++    body += path.records(len(fills), 0)
++    return tag(83, body)
++
++
++def line3(width_px, c):
++    return struct.pack('<H', tw(width_px)) + rgba(c)
++
++
++def place3(depth, cid, tx, ty, name=None, cab=False):
++    f1 = 0x02 | 0x04 | (0x20 if name else 0)
++    f2 = 0x04 if cab else 0
++    d = struct.pack('<BBH', f1, f2, depth) + struct.pack('<H', cid)
++    d += matrix(tx=tw(tx), ty=tw(ty))
++    if name:
++        d += name.encode() + b'\x00'
++    if cab:
++        d += b'\x01'
++    return tag(70, d)
++
++
++def rect_path(p, x, y, w, h, **st):
++    p.move(x, y, **st)
++    p.line(x + w, y)
++    p.line(x + w, y + h)
++    p.line(x, y + h)
++    p.line(x, y)
++
++
++def circle_path(p, cx, cy, r, **st):
++    # Flash's drawCircle: 8 quadratic segments, control at r / cos(pi/8).
++    k = r / math.cos(math.pi / 8)
++    p.move(cx + r, cy, **st)
++    for i in range(8):
++        a0 = i * math.pi / 4
++        am = a0 + math.pi / 8
++        a1 = a0 + math.pi / 4
++        p.curve(cx + k * math.cos(am), cy + k * math.sin(am), cx + r * math.cos(a1), cy + r * math.sin(a1))
++
++
++def build():
++    defs, places = b'', b''
++    sid = [0]
++    depth = [0]
++
++    def add(tagfn, x, y, **pl):
++        nonlocal defs, places
++        sid[0] += 1
++        depth[0] += 1
++        defs += tagfn(sid[0])
++        places += place3(depth[0], sid[0], x, y, **pl)
++
++    # Row 0: fills
++    p = Path(); p.move(20, 2, fill0=1); p.line(38, 20); p.line(20, 38); p.line(2, 20); p.line(20, 2)
++    add(lambda i, p=p: define_shape3(i, p, [solid(0xFF0000)]), 0, 0)
++    p = Path(); p.move(5, 2, fill0=1); p.line(15, 38); p.line(35, 2); p.line(5, 2)
++    add(lambda i, p=p: define_shape3(i, p, [solid(0x0000FF)]), 40, 0)
++    for k, o in enumerate([0.0, 0.25, 0.5, 0.75]):
++        p = Path(); rect_path(p, 5 + o, 5 + o, 20, 20, fill0=1)
++        add(lambda i, p=p: define_shape3(i, p, [solid(0x008000)]), 80 + k * 40, 0)
++    # Row 1: strokes 1 / 2 / 4 / hairline at x.0 and x.5
++    for k, wd in enumerate([1, 2, 4, 0]):
++        p = Path(); rect_path(p, 5, 5, 12, 25, line=1); rect_path(p, 22.5, 5.5, 12, 25, line=1)
++        add(lambda i, p=p, wd=wd: define_shape3(i, p, [], [line3(wd, 0)], margin=max(wd, 1)), k * 40, 40)
++    p = Path(); circle_path(p, 20, 20, 13, line=1)
++    add(lambda i, p=p: define_shape3(i, p, [], [line3(3, 0)], margin=3), 160, 40)
++    p = Path(); p.move(3, 3, line=1); p.line(37, 20); p.line(3, 37)
++    add(lambda i, p=p: define_shape3(i, p, [], [line3(2, 0)], margin=2), 200, 40)
++    # Row 2: gradients
++    bw = [(0, 0x000000), (255, 0xFFFFFF)]
++    rb = [(0, 0xFF0000), (255, 0x0000FF)]
++    for k, (kind, rot, stops, spread, focal) in enumerate([
++            ('linear', 0, bw, 0, None), ('linear', math.pi / 2, bw, 0, None),
++            ('radial', 0, rb, 0, None), ('focal', 0, rb, 2, int(0.6 * 256))]):
++        p = Path(); rect_path(p, 4, 4, 32, 32, fill0=1)
++        f = gradient(kind, gradient_box(32, 32, rot, 4, 4), stops, spread, focal)
++        fn = define_shape4 if kind == 'focal' else define_shape3
++        add(lambda i, p=p, f=f, fn=fn: fn(i, p, [f]), k * 40, 80)
++    # Row 3: bitmap (8x8 checker, magenta on white)
++    sid[0] += 1
++    bmp = sid[0]
++    px = b''
++    for y in range(8):
++        for x in range(8):
++            px += b'\xff' + (rgba(0xFF00FF)[:3] if ((x + y) & 1) == 0 else b'\xff\xff\xff')
++    defs += tag(20, struct.pack('<HBHH', bmp, 5, 8, 8) + zlib.compress(px))
++
++    def bmfill(t, a, b, c, d, tx, ty):
++        return bytes([t]) + struct.pack('<H', bmp) + matrix(a * 20, b * 20, c * 20, d * 20, tw(tx), tw(ty))
++    # "Bitmap" cells: 32x32 clipped non-smoothed fill, scale 4
++    for x, y in [(164, 124), (200.5, 124.5)]:
++        p = Path(); rect_path(p, 0, 0, 32, 32, fill0=1)
++        add(lambda i, p=p: define_shape3(i, p, [bmfill(0x43, 4, 0, 0, 4, 0, 0)]), x, y)
++    # cacheAsBitmap cell
++    p = Path(); rect_path(p, 0, 0, 25, 25, fill0=1)
++    add(lambda i, p=p: define_shape3(i, p, [solid(0x00AAFF)]), 7.5, 127.5, cab=True)
++    # (scrollRect cell omitted: AVM1 scrollRect does not reproduce the AS3 cell; see the docstring)
++    # bitmap fills
++    for x, m in [(80, (4, 0, 0, 4, 0.5, 0.5)), (120, (3, 1, -1, 3, 10, 0))]:
++        p = Path(); rect_path(p, 2, 2, 34, 34, fill0=1)
++        add(lambda i, p=p, m=m: define_shape3(i, p, [bmfill(0x42, *m)]), x, 120)
++
++    W, H = 240 * 20, 160 * 20
++    tags = tag(69, struct.pack('<I', 0)) + tag(9, bytes([255, 255, 255]))
++    tags += defs + places + show_frame() + end_tag()
++    body = rect(0, W, 0, H) + struct.pack('<H', 30 << 8) + struct.pack('<H', 1) + tags
++    out = HERE / 'test.swf'
++    out.write_bytes(b'FWS' + struct.pack('<BI', 8, 8 + len(body)) + body)
++    print('wrote', out, 8 + len(body))
++
++
++if __name__ == '__main__':
++    build()
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_sample_point_probe/output.expected.png b/ruffle-tests/tests/swfs/regression/lowq_sample_point_probe/output.expected.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..7204a1bc0cfff2353dc96ccef405f9563ca7308c
+GIT binary patch
+literal 3669
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_sample_point_probe/output.txt b/ruffle-tests/tests/swfs/regression/lowq_sample_point_probe/output.txt
+new file mode 100644
+index 000000000..e69de29bb
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_sample_point_probe/test.swf b/ruffle-tests/tests/swfs/regression/lowq_sample_point_probe/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a99872aeb1e7b9de3ceeb16f1e24d8a5426eb98
+GIT binary patch
+literal 1296
+zcmb7D-%Aux6#nl1^6omTv+k_fD4Uk%R!X`d1X+#!f@q1A3O9RbrA1UC6bTX{2F-%h
+z5)whl%8Do{Q1B1f%7+!wu%{j}wU?q76M9l%J9pGo^C6ux!<;koecw6f-g8e?oa3?;
+zsE0iaL;x?t2^Z)(Zi>g_xtt;7yNv#uV2Fcm*%{EwzYiB?)wVwGC=N7K?$MFMO$bFQ
+zbOS{ofs$IiS8{3^{mO^FSERO+n-Pr7OAnqhKsR)x_QwS}8$smYIFe*jJz*>eeqQX@
+zA4_1Ig-8CySP}dhcYgZ4iW&R19<z(v5Ngz_#+aS}rChtU9#q1U5DJFgl^p_@A{vgn
+z@}%~@S*nHonUc|f?DywqoRe!mL{Y*yLZz3qxsycmZGmP-NC|7@7l{_!0?n~nq+o5X
+z$iqCDXqBw2hO(6|)9Qk;YFr%-^iKGLrdloe%;~p<$lHysz;KU$V$f6_wTz5DbR!d9
+zE>W>ndikBz9&=~CO#{uZ$KQA~__=dMp2<U+f|q5TCL;??jIsF+hqn%Bgu~pYBP(jv
+zae$|+a&8Z41uW2#{XdeQrzS{gi9})ymmb-<G0~zTuW%Ae;9ll78zXFRdq6X~k?pm*
+zVCCSr@n|9bWag-4`q|uQvD}%tIM24pQ#n4Kh7f{a8rX3cX6U7f&SfdTS9EI9e}s`#
+z#KQ1#_a>3qTp`7Iq>7_4Al6UHZ~IB}x8rP4n9fHF_HhrL!b<elfE`O@z2GC{FQsWf
+zXCJZm{`D{|xF<}zlfD)_ISq3Z&MsgOtUwo~Zsgo`*}%wfj~o+OdThxz!;B2_+vvN6
+zOzoy-MPMaU>4y>6V1qhOfuJXmrDMC{i<L}|E%|oXNy?@Pwu4OVW}OB*8ObEI97vEz
+ziUJ|!B+G!L3qOS{BeLYDB9){hT}a7fYPUJtka8gn>X_w=5v0LQQZFXa?y_0jP@vi)
+Y3t)nzzymd688mPnDp&2MK%)-+0)B`%PXGV_
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_sample_point_probe/test.toml b/ruffle-tests/tests/swfs/regression/lowq_sample_point_probe/test.toml
+new file mode 100644
+index 000000000..69e2e0e9b
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/lowq_sample_point_probe/test.toml
+@@ -0,0 +1,12 @@
++num_ticks = 1
++
++# Golden = Flash Player 32 quality LOW (see create_test_swf.py). Residual at
++# s28 w2-lowq-sample-point: row 1 strokes (n-stroke-snap rule, LOW not
++# modelled), the hairline cell (static width-0 lines draw nothing here), the
++# focal/repeat radial, the rotated bitmap fill, and one AS3 .5-tie rect row.
++[image_comparisons.output]
++tolerance = 2
++max_outliers = 2000
++
++[player_options]
++with_renderer = { optional = false, quality = "low" }
