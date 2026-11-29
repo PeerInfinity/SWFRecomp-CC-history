@@ -4,7 +4,7 @@
 
 Target arc: `action_order` (deferred from s14 with a full plan).
 Diagnosis of record: `SWFRecompDocs/plans/session14-fanout-reports/wave1-avm1-tick.md`.
-Baseline: HEAD `42a324cef`, worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ab3d33125b5424be7`.
+Baseline: HEAD `42a324cef`, worktree `.claude/worktrees/agent-ab3d33125b5424be7`.
 
 Headline: the s14 plan's DEFER recommendation **survives re-audit**, and the
 board's stated **"+2 ceiling" does not** — the pairing partner

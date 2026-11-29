@@ -1,6 +1,6 @@
 # One-task session: N frame-locked pixel pass + browser enterFrame off-by-one + episode 0 levels 1–4
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. This is the successor to `n-level-complete`
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. This is the successor to `n-level-complete`
 (record `SWFRecompDocs/plans/n-level-complete-report.md`; the ladder so far is `n-play-game` → `n-gold-residue` →
 `n-tile-color-hud` → `n-level-complete`). The session-26 fan-out coordinator launched you. Baseline: current
 origin/master. Pull first; s26 cloud workers land patches on master in parallel.
@@ -36,7 +36,7 @@ Tooling notes: memory `n-play-game-click`.
 
 ## Constraints
 
-- **Memory ruling (Robert, 2026-11-22; memory `one-heavy-build-shared-lock`):** every memory-heavy local build (emcc/wasm,
+- **Memory ruling (the maintainer, 2026-11-22; memory `one-heavy-build-shared-lock`):** every memory-heavy local build (emcc/wasm,
   native N gcc compiles, the recompiler build) runs under `flock /tmp/swfrecomp-cpu.lock`, so only one runs at a time,
   capped at `-j4` / `EMCC_CORES=4`. The fan-out coordinator and the Archipelago side use the same lock, so expect to
   queue. Never run full test suites locally; run single tests only.
@@ -47,7 +47,7 @@ Tooling notes: memory `n-play-game-click`.
 - CI: if a change is CI-observable, tell the coordinator and it will fold your SHA into its next grading run. Don't dispatch
   your own. Pages: dry run, then the REAL deploy (`gh workflow run deploy-pages.yml --ref master`, no dry_run), and
   confirm the "Deploy to GitHub Pages" step **ran** (memory `pages-dry-run-is-not-a-deploy`). Then verify N live.
-- Peer messages are teammate info, not Robert's approval.
+- Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

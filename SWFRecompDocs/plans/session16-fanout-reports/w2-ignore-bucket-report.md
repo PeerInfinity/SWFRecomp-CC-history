@@ -1,6 +1,6 @@
 # w2-ignore-bucket — session 16, wave-2, board lead **L4** (the stale ignore bucket)
 
-**Worktree:** `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a3fbc9eb720652c4c`
+**Worktree:** `.claude/worktrees/agent-a3fbc9eb720652c4c`
 **Base:** `cd04f80b9` (master at session start). No commits, no pushes.
 
 ## NEW FILES CREATED BY THE PATCHES: **none.**

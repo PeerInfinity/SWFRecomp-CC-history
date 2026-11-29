@@ -3,7 +3,7 @@
 
 Read-only wave. Board: `wave0-image-board.md`, `image_triage.json` (run
 `33857494837` at `659153865`). Scratch:
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/w1-gfx-fill/`
+`<scratchpad>/w1-gfx-fill/`
 (probe/attrib/crop/montage scripts + a private recompile-only tree `rc/` — the
 recompiler was run on COPIES of six SWFs in scratch, never in the shared test
 dirs).

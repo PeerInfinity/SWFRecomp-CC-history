@@ -5,7 +5,7 @@ Session 14, wave 2. Implementation of
 
 | | |
 |---|---|
-| worktree | `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a15d94b793e85ae2c` |
+| worktree | `.claude/worktrees/agent-a15d94b793e85ae2c` |
 | baseline | `0a99be1a9` (patch left uncommitted in the worktree) |
 | patch | `wave2/w2-gfx-scrollrect.patch` — runtime only, 3 files, +331 lines |
 | files edited | `SWFModernRuntime/include/actionmodern/action.h`<br>`SWFModernRuntime/src/actionmodern/action.c`<br>`SWFModernRuntime/src/libswf/tag.c` |

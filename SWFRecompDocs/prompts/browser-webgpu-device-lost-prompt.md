@@ -18,7 +18,7 @@ Overlapping runs clobber each other's results merge.
 
 Reported 2026-09-11 by Archipelago-CC (`archipelago-cc-34`). Its full write-up
 is Archipelago-CC `NewDocs/investigation/seedling-no-gpu-branch.md` §4; that
-file is gitignored and on this machine at `/home/robert/CC/Archipelago-CC/`.
+file is gitignored and on this machine at `~/CC/Archipelago-CC/`.
 Summary:
 
 - **Headless Chromium on SwiftShader** (Playwright 1.56, flags

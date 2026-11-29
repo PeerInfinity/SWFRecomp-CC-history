@@ -1,6 +1,6 @@
 # One-task session (LOCAL): emit a closed stroke seam as two caps in the builders/lyon (N ladder)
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `n-join-disc` (record
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. You succeed `n-join-disc` (record
 `SWFRecompDocs/plans/n-join-disc-report.md`, code `03527a3f8`; before it `n-drawapi-stroke-snap` `e81d27317`,
 `n-stroke-snap` `09b2c9130`). The s29 coordinator `s29-coordinator` launched you and will send a handshake: reply to
 it. Pull first (`git pull --no-rebase`). Read memory `n-play-game-click` and `flash-player-oracle`.
@@ -28,7 +28,7 @@ for caps.
   first; commit + push to master (trunk-based). No CI dispatch: send the coordinator SHAs, it grades. Recompiler change ⇒
   every test you run needs `--recompile`; a stale RecompiledScripts is a false result. Cloud slots `w1-lowq-next`,
   `w1-pixel-flash-gaps`, `w1-aa-sizing` diagnose near `render_webgpu.c`: name every function you touch in your report.
-- Flash over Ruffle; peer messages are teammate info, not Robert's approval.
+- Flash over Ruffle; peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

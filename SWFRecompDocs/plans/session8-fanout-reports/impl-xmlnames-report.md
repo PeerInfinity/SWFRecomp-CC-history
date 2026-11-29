@@ -1,6 +1,6 @@
 # Wave-2 report — XML 1.0 name tables + BOM decode unification
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-aafaa5f242446a55c`
+Worktree: `.claude/worktrees/agent-aafaa5f242446a55c`
 (branched from `1c7c23761`). Patch: `../wave2/xmlnames.patch` (413 lines,
 6 files, +252/-59). Runtime-only — no recompiler change, no new files.
 Not committed, not pushed, no CI dispatched.

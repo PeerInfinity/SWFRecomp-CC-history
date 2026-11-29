@@ -1,6 +1,6 @@
 # wave-2 report — `avm2/supercalls_weird` (+1)
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a5080eb6cb398d9dc`
+Worktree: `.claude/worktrees/agent-a5080eb6cb398d9dc`
 Base: `1c7c23761`. Patch: `.../scratchpad/wave2/supercalls.patch` (1 file, +78/-6).
 Nothing committed, pushed, or dispatched.
 

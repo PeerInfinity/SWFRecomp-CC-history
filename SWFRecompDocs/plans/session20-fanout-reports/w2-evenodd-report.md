@@ -15,7 +15,7 @@ No new **source** files. The two patches touch two existing tracked files:
 | `w2-evenodd-1-avm2-fill-span.patch` | `SWFModernRuntime/src/avm2/avm2_display.c` | the fix |
 | `w2-evenodd-2-canary.patch` | `ruffle-tests/render_canary_tests.txt` | the always-conflicting shared file; apply with `--3way` |
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-af1a58b16a866b0c9`
+Worktree: `.claude/worktrees/agent-af1a58b16a866b0c9`
 (branched from `master` at `4b05de6ef`). Deliverables also copied to the main
 tree's `SWFRecompDocs/plans/session20-fanout-reports/`.
 

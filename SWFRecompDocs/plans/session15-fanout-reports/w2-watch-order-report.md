@@ -1,7 +1,7 @@
 # w2-watch-order — session 15 wave-2 (board §15.3, "watch must precede the virtual-setter walk")
 
 **Agent:** wave-2 `w2-watch-order` (implementation).
-**Worktree:** `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-af4e6a1edce4af4ca`
+**Worktree:** `.claude/worktrees/agent-af4e6a1edce4af4ca`
 (HEAD `42a324cef`; grading baseline CI run `31647430265` @ `bf585e448`, trace 4269/4443 effective).
 **Patch:** `w2-watch-order.patch` — 2 files, **+181 / −1**, `action.c` is **pure addition**
 (4 hunks, zero deleted lines).
@@ -319,7 +319,7 @@ Documented inline at the call site.
 ## 7. Reproduction
 
 ```bash
-W=/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-af4e6a1edce4af4ca
+W=$HOME/CC/SWFRecomp-CC/.claude/worktrees/agent-af4e6a1edce4af4ca
 cd $W && (cd SWFRecomp/build && cmake .. && make -j4)   # fresh worktree: build the recompiler
 
 # target + the 17-test avm1 canary set (sequential; machine is shared)

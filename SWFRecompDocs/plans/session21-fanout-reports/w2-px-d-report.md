@@ -7,7 +7,7 @@
   block at EOF.
 
 The patch is against master `a37ee1266` (391aba282+). Worktree:
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a5b2168e1b262bfde` (no commits).
+`.claude/worktrees/agent-a5b2168e1b262bfde` (no commits).
 
 ## Verdict: GO, +1 comparison
 

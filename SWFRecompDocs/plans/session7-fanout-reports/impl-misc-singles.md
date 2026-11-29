@@ -1,6 +1,6 @@
 # Implementation report — four diagnosed misc singles
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ad0a08934d0385769`
+Worktree: `.claude/worktrees/agent-ad0a08934d0385769`
 (branch `master` @ `46dcf3a06`, **nothing committed, nothing pushed**).
 Patch: `scratchpad/patches/misc-singles.patch` (8 files, +230/-47).
 

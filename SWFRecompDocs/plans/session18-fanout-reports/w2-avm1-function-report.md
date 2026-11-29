@@ -1,6 +1,6 @@
 # w2-avm1-function — wave 2 (session 18): gnash `Function-v6/-v7/-v8`
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ae699268626606b03` (base `8f68a5fea`).
+Worktree: `.claude/worktrees/agent-ae699268626606b03` (base `8f68a5fea`).
 No commits, no pushes. Runtime-only patch; `SWFRecomp/build` copied from the main tree (valid per
 wave-2 rules). All runs `SWFRECOMP_COMPILE_TIMEOUT=2400`, `--diff --verbose`, `xargs -P 2` for the
 main sweep (shared machine) and `-P 4` for the final legs (machine idle). No-graphics unless a row
@@ -358,11 +358,11 @@ python3 ruffle-tests/verify_output.py \
   --test=Function-v6 --diff --verbose          # -> PASS
 
 # CI grading mode
-export DAWN_INSTALL=/home/robert/CC/dawn-install     # required in a worktree
+export DAWN_INSTALL=$HOME/CC/dawn-install     # required in a worktree
 python3 ruffle-tests/verify_output.py \
   --tests-dir=ruffle-tests/tests/swfs/from_gnash/actionscript.all \
   --test=Function-v6 --mode=graphics --diff --verbose   # -> PASS
 ```
 
 Scratch artefacts (probe source, all 131 canary logs, both A/B legs, scoring scripts):
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/w2-avm1-function/`
+`<scratchpad>/w2-avm1-function/`

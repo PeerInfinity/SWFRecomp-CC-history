@@ -1,7 +1,7 @@
 # Session 14 · wave 2 · T7 `describeType` — P0 + P3 + P4-pilot implementation report
 
 **Agent:** wave-2 worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a2f63695b17bd7caf`,
+`.claude/worktrees/agent-a2f63695b17bd7caf`,
 branched from `0a99be1a9` (master).
 **Brief:** `SWFRecompDocs/plans/session14-fanout-reports/wave1-t7-describetype.md`
 (§2.2 P0, §3 P3, §4/§6 P4 pilot).

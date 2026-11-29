@@ -1,7 +1,7 @@
 # Session 16 — wave 2 — w2-gfx-gradient (board leads P1 / P3 / P4)
 
 **Agent:** `w2-gfx-gradient` · worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a8203094041d8f7c8`
+`.claude/worktrees/agent-a8203094041d8f7c8`
 **Brief of record:** `wave1-gfx-board.md` §P1, §P3, §P4.
 **Oracle:** `~/CC/ruffle` — `render/wgpu/src/mesh.rs::CommonGradient::new` (290–353),
 `core/src/avm2/globals/flash/display/graphics.rs::build_gradient_records` (170–219).
@@ -405,7 +405,7 @@ python3 ruffle-tests/render_canary.py capture --label after \
 ```
 
 Scratch artifacts (models, audits, binaries, per-leg captures):
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/b9a79013-.../scratchpad/w2gfxgrad/`
+`<scratchpad>/w2gfxgrad/`
 and `.render_canary/{before,after,after2}/` inside the worktree.
 
 ---

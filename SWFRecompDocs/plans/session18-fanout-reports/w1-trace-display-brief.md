@@ -1,7 +1,7 @@
 # w1-trace-display — wave 1 diagnosis: AVM2 display / timeline / loader / focus trace failures
 
 Read `BRIEFS_COMMON.md` first. Read-only: no source edits. Deliverable:
-`SWFRecompDocs/plans/session18-fanout-reports/w1-trace-display-report.md`. Scratch dir: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/w1-trace-display/`.
+`SWFRecompDocs/plans/session18-fanout-reports/w1-trace-display-report.md`. Scratch dir: `<scratchpad>/w1-trace-display/`.
 
 ## Your board (suite `avm2` unless noted)
 Prior board of record: `SWFRecompDocs/plans/polish-sweep-arc.md` §18.4 (session-18 "left on the

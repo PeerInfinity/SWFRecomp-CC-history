@@ -1,7 +1,7 @@
 # Wave-2 — matrix3d batch (session 15, dual-axis fan-out #7)
 
 Agent: `w2-matrix3d`. Worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ad21b747417b8a308`,
+`.claude/worktrees/agent-ad21b747417b8a308`,
 base `42a324cef`. Patch: `w2-matrix3d.patch` (worktree root; also copied to
 `SWFRecompDocs/plans/session15-fanout-reports/w2-matrix3d.patch` in the main
 tree). Apply with `git apply` from the repo root — it touches only

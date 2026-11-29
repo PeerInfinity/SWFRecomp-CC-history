@@ -4,7 +4,7 @@ Session 9 (graphics setup), wave-2 agent 1. Implements §1 and §5.1 of
 `w1b-pixel-triage-tooling.md`. Work done in an isolated worktree; **no commits**.
 
 **Patch:**
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/cb374bf0-0d85-4523-9681-fcf8428c75c3/scratchpad/patches/w2-1-image-status-diff.patch`
+`<scratchpad>/patches/w2-1-image-status-diff.patch`
 (533 lines; new `scripts/image_status_diff.py` mode 100755 + a 25-line addition
 to `scripts/build_image_report.py`). No workflow change — see §4.
 

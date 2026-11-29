@@ -2,7 +2,7 @@
 
 **Agent:** `w2-tooling-hygiene` (wave 2, TOOLING + DOCS only — zero runtime /
 recompiler code touched).
-**Worktree:** `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a44b8741d5e403c62`
+**Worktree:** `.claude/worktrees/agent-a44b8741d5e403c62`
 **Baseline:** HEAD `88ebde665`; grading run `31877239992` at `aeebf9ede`
 (graphics / categories=full / images=true).
 

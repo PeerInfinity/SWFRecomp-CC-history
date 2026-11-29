@@ -3,7 +3,7 @@
 Session 16, wave 1 (read-only diagnosis). Baseline `cd04f80b9`; grading run
 `31748059158` at `3db858cbc`. Nothing edited in the main tree; all experiments
 ran in a scratch worktree
-(`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/w1-gfx-vram`, instrumentation
+(`.claude/worktrees/w1-gfx-vram`, instrumentation
 only, NOT a deliverable patch) against copied test dirs under the scratchpad.
 
 ---

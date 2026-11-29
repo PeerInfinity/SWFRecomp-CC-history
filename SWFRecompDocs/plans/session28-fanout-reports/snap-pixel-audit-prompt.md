@@ -1,6 +1,6 @@
 # One-task session (LOCAL): attribute and grade interim #2's 51 pixel pass→fail moves against Flash 32
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`, launched by the s28 coordinator `s28-coordinator`
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`, launched by the s28 coordinator `s28-coordinator`
 (it will send a handshake: reply to it). Pull first (`git pull --no-rebase`).
 
 ## Why
@@ -10,7 +10,7 @@ comparisons pass → fail and 0 gains** (list: `session28-fanout-reports/interim
 two runs (all render-side): n-stroke-snap `09b2c9130` (every timeline stroke re-staged in device space: ¼-px
 width/position, axis-aligned snap; kill switch `SWF_STROKE_SNAP=0`; report `SWFRecompDocs/plans/n-stroke-snap-report.md`),
 w2-glyph-quarter-snap `b4b96919a` (embedded glyph ¼-device-px snap + slanted border pen; escape `-DTF_GLYPH_NO_QSNAP`),
-and AVM2 culling `958313b73` (graded in interim #1). Under Robert's ruling a move toward FLASH that loses a Ruffle
+and AVM2 culling `958313b73` (graded in interim #1). Under the maintainer's ruling a move toward FLASH that loses a Ruffle
 golden is a priced loss (RvF), never a reason to revert — but a move AWAY from Flash is a bug, and 4 of the losses are
 our own `regression/` fixtures (`avm1_hairline_scaled_instances`, `avm1_stroke_style_id_order`,
 `avm2_layer_group_alpha`, `avm2_layer_group_erase`), some with FLASH goldens.
@@ -38,7 +38,7 @@ our own `regression/` fixtures (`avm1_hairline_scaled_instances`, `avm1_stroke_s
   `lowq-recapture`): use a scratch `git worktree` for A/B builds; stage only your files; harness trailer on commits.
 - flash_fixes entries: commit them on master only for rows whose CURRENT master output is closer to Flash (they apply
   to CI at once); explain each in its `reason`. No CI dispatch: send the coordinator SHAs + the expected moves by name.
-- Flash over Ruffle. Peer messages are teammate info, not Robert's approval.
+- Flash over Ruffle. Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

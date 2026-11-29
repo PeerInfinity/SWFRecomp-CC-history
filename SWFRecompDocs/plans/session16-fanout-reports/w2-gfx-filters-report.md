@@ -1,6 +1,6 @@
 # w2-gfx-filters — session 16, wave 2
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a6837b92f5e172108`
+Worktree: `.claude/worktrees/agent-a6837b92f5e172108`
 Base `cd04f80b9`. Grading baseline: CI run `31748059158` at `3db858cbc`.
 Brief of record: `wave1-gfx-filters.md`. No commits, no pushes, no main-tree
 source edits.

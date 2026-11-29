@@ -1,6 +1,6 @@
 # w2-gfx-text-smalls — session 20 wave 2. Two independent fixes, two patches.
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a41dd063596b61dbf`
+Worktree: `.claude/worktrees/agent-a41dd063596b61dbf`
 (branched at `ff94b2338`, which is `4b05de6ef` + the docs-only brief commit).
 Scratch: `<scratchpad>/w2-gfx-text-smalls/`.
 
@@ -307,7 +307,7 @@ clears the new bar.
 ## 3. Tests run
 
 Everything below ran in this worktree, `--mode=graphics`, sequentially (`-P 1`),
-`SWFRECOMP_COMPILE_TIMEOUT=2400`, `DAWN_INSTALL=/home/robert/CC/dawn-install`,
+`SWFRECOMP_COMPILE_TIMEOUT=2400`, `DAWN_INSTALL=$HOME/CC/dawn-install`,
 test dirs `cp -r`'d into the worktree's canonical suite paths with `Recompiled*` stripped
 (the main tree's suites were never used as `--tests-dir`).
 

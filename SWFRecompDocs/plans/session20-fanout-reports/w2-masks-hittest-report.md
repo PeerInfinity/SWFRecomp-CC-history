@@ -10,7 +10,7 @@
 `actionCallMethod`'s `hitTest` arm. Nothing to add to `verify_output.py`'s source
 list, CMakeLists or the Emscripten build.
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a32ff1d0173ca7df9`
+Worktree: `.claude/worktrees/agent-a32ff1d0173ca7df9`
 
 ---
 

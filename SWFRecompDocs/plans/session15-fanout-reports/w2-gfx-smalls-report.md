@@ -1,10 +1,10 @@
 # Session 15 — wave 2 — `w2-gfx-smalls` (P1 · P4 · P5 · P8)
 
 **Agent:** `w2-gfx-smalls` · worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a97865983ec472cba`
+`.claude/worktrees/agent-a97865983ec472cba`
 **Base:** `42a324cef`. Grading run of record: `31647430265` @ `bf585e448`
 (trace 4269/4443 eff · pixels 310/569).
-**Local rig:** native `--mode=graphics`, `DAWN_INSTALL=/home/robert/CC/dawn-install`,
+**Local rig:** native `--mode=graphics`, `DAWN_INSTALL=$HOME/CC/dawn-install`,
 recompiler cmake-built inside the worktree.
 
 ## Verdicts (lead with these)
@@ -240,7 +240,7 @@ both axes — this only changes what the board shows.
 ## Canary ledger
 
 All legs run in this worktree with **all four patches applied**, against local
-Dawn (`DAWN_INSTALL=/home/robert/CC/dawn-install`) where graphics is involved.
+Dawn (`DAWN_INSTALL=$HOME/CC/dawn-install`) where graphics is involved.
 "baseline" = CI run `31647430265` @ `bf585e448`
 (`_results/results_graphics.json` for trace, `_results/image_results_graphics.json`
 for pixels). **26 tests, 0 regressions on either axis.**

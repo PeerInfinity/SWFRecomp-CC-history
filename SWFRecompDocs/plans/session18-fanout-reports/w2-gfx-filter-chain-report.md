@@ -1,7 +1,7 @@
 # w2-gfx-filter-chain — session 18, wave 2 (worktree patch)
 
 Agent `w2-gfx-filter-chain`. Worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ab1569948e5099125`, base HEAD
+`.claude/worktrees/agent-ab1569948e5099125`, base HEAD
 `8f68a5fea`. **No commits, no pushes, no edits in the main tree.**
 Scratch: `<scratchpad>/w2-gfx-filter-chain/`.
 

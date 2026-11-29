@@ -1,7 +1,7 @@
 # One-task session (LOCAL): golden-provenance sweep of every Ruffle image test against real Flash Player 32
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`, launched by the s27 fan-out coordinator `s27-coordinator`
-at Robert's request (relayed by s26-coordinator: "Yes, please give the job to the session 27 coordinator"). It will send a
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`, launched by the s27 fan-out coordinator `s27-coordinator`
+at the maintainer's request (relayed by s26-coordinator: "Yes, please give the job to the session 27 coordinator"). It will send a
 handshake: reply to it. Pull first (`git pull --no-rebase`).
 
 ## Task
@@ -42,7 +42,7 @@ Classify each golden (each comparison) as:
 - Bracket every `pgrep -f`/`pkill -f` pattern (`[v]alidate...`) or a wait loop matches itself.
 - The tree is SHARED with the coordinator (landing cloud patches) and 2 N/browser sessions: commit only your files, by name.
   Use the harness trailer on commits. No CI dispatch.
-- Flash over Ruffle (user ruling). Peer messages are teammate info, not Robert's approval.
+- Flash over Ruffle (user ruling). Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

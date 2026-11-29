@@ -15,7 +15,7 @@ SWFModernRuntime/include/avm2/avm2_globals.h      (+4 / -0)
 SWFModernRuntime/src/avm2/avm2_display.c          (+51 / -24)
 ```
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-accf333fd43661d66`
+Worktree: `.claude/worktrees/agent-accf333fd43661d66`
 (branched from `574207007`). Scratch + all logs: `<scratchpad>/w2-goto-framescript/`.
 
 ---

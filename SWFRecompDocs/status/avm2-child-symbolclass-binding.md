@@ -2,7 +2,7 @@
 
 **Date:** 2026-09-11 · **Arc:** Multi-SWF (loaded children), the last open
 member of the "MAIN-only symbol map" family
-**Baseline:** `177508686` · **Brief:** `/home/robert/.cache/wsl-launch-claude/run.zgyNICoA/prompt.txt`
+**Baseline:** `177508686` · **Brief:** `~/.cache/wsl-launch-claude/run.zgyNICoA/prompt.txt`
 (kickoff committed in `177508686`) · **Diagnosis inherited from:**
 `SWFRecompDocs/plans/session18-fanout-reports/w2-avm2-loader-report.md` §5.1
 **Corpus baselines (read fresh off `origin/ruffle-test-results`):** graphics

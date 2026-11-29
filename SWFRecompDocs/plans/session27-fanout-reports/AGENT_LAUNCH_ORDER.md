@@ -62,8 +62,8 @@ Upstream `3e98d9ba6..1e604fa87` (14 commits) → w1-drift.
 - `n-l2l4-pixel-pass` launched ~03:05 UTC (cwd verified, handshake sent): L2/L4 native pixel pass, goto-rebuild _root fallback.
 - `browser-eager-init` DONE `fe6eb5f9d` (REPORT BACK verified) → `browser-advance-order` launched.
 - `n-l2l4-pixel-pass` DONE `f5565dcf9` (attached self-goto, AVM1 tab stops, _xscale double, MC-as-ASObject setter bug) → `n-levels-5plus` launched.
-- `golden-provenance` (Robert's request via s26-coordinator) DONE `ae4a46c74`: 389 image tests / 596 comparisons vs Flash 32 → `golden-provenance-2` launched.
-- `flash-oracle` (launched by s26-coordinator at Robert's request): real Flash Player 32 oracle; captures come to s27.
+- `golden-provenance` (the maintainer's request via s26-coordinator) DONE `ae4a46c74`: 389 image tests / 596 comparisons vs Flash 32 → `golden-provenance-2` launched.
+- `flash-oracle` (launched by s26-coordinator at the maintainer's request): real Flash Player 32 oracle; captures come to s27.
 
 ## Grading runs
 

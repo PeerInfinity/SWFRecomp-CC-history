@@ -1,7 +1,7 @@
 # Session 15 — wave 2 — w2-gfx-flatten (pixel board **P2**, curve flattening)
 
 **Agent:** `w2-gfx-flatten` · isolated worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a12c1885e86d10a03`
+`.claude/worktrees/agent-a12c1885e86d10a03`
 **Brief:** P2 from `wave1-gfx-board.md` — "our recompile-time quadratic flattening
 (`SWFRecomp/src/swf.cpp:8653`) is strictly finer than lyon's, so curved boundaries sit
 ~0.6 px OUTSIDE Ruffle's". Priced 4–9 flips + ≥12 band moves.
@@ -340,7 +340,7 @@ in the file for future A/B.
 
 ```bash
 # worktree
-cd /home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a12c1885e86d10a03
+cd .claude/worktrees/agent-a12c1885e86d10a03
 cd SWFRecomp/build && cmake .. -DCMAKE_BUILD_TYPE=Release && make -j4 && cd ../..
 
 # probe sets (families are disjoint; see §2.1)

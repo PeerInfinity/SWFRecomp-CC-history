@@ -1,6 +1,6 @@
 # Uncaught-error tracing re-land — BUNDLE, measured
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a1536b76dc3405d7c`
+Worktree: `.claude/worktrees/agent-a1536b76dc3405d7c`
 Base: `46dcf3a06`. **Nothing committed, nothing pushed.**
 Patch: `…/scratchpad/patches/uncaught-bundle.patch` (315 lines, 7 files, **runtime-only**).
 Raw per-test output: `<worktree>/.agentlogs/` and `.agentlogs2/`.

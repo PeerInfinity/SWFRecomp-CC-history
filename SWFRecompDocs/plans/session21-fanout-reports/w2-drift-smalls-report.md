@@ -9,7 +9,7 @@ master (`git apply --check` against `6913e27a7`):
   `avm2_text_init_textline_class`, plus 1 registration line). No TextLine atom code is touched.
 - `w2-drift-smalls-4-bitmapdraw.patch` — `action.c`, confined to `bitmapDataDraw`
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/w2-drift-smalls`
+Worktree: `.claude/worktrees/w2-drift-smalls`
 (branch `s21-w2-drift-smalls`, not committed).
 
 ## Verdict: +5 GO. All five headline tests flip to `pass` under `--mode=graphics`.

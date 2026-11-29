@@ -1,8 +1,8 @@
 # ABC verifier static type lattice — implementation report (session 8, wave 2)
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a1c3e50c26d32ba40`
+Worktree: `.claude/worktrees/agent-a1c3e50c26d32ba40`
 Base: `1c7c23761` (master). Not committed, not pushed, no CI dispatched.
-Patch: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/fc353b12-21e0-448b-a078-5acd5f22bb2e/scratchpad/wave2/lattice.patch`
+Patch: `<scratchpad>/wave2/lattice.patch`
 
 Implemented exactly per `SWFRecompDocs/plans/abc-verifier-type-lattice-arc.md`:
 option (a), Unknown-never-throws, linear walk with reset-to-Unknown at every

@@ -1,7 +1,7 @@
 # w2-watch-family — session 14 wave-2 (board T3)
 
 **Agent:** wave-2 `watch-family` (implementation).
-**Worktree:** `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-aa3e873d56a472082`
+**Worktree:** `.claude/worktrees/agent-aa3e873d56a472082`
 (HEAD `0a99be1a9`; baseline CI run `31130292354` @ `fb36ba110`, trace 4237 effective).
 **Patch:** `wave2/w2-watch-family.patch` (3 files, +163 / −41).
 **Result: all four SWF7 targets flip `output_mismatch` → `pass`, byte-exact
@@ -373,7 +373,7 @@ Recommended as a small standalone wave-2/3 item.
 ## 8. Reproduction
 
 ```bash
-W=/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-aa3e873d56a472082
+W=$HOME/CC/SWFRecomp-CC/.claude/worktrees/agent-aa3e873d56a472082
 cd $W && (cd SWFRecomp/build && cmake .. && make -j4)
 
 # the four targets + 17 canaries (sequential; machine is shared)

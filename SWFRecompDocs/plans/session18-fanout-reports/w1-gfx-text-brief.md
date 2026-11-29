@@ -1,10 +1,10 @@
 # w1-gfx-text — wave 1 diagnosis: pixel failures in the text family (EditText / fonts / device fonts / acid-text)
 
 Read `BRIEFS_COMMON.md` first. Read-only: no source edits. Deliverable:
-`SWFRecompDocs/plans/session18-fanout-reports/w1-gfx-text-report.md`. Scratch dir: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/w1-gfx-text/`.
+`SWFRecompDocs/plans/session18-fanout-reports/w1-gfx-text-report.md`. Scratch dir: `<scratchpad>/w1-gfx-text/`.
 
-Board: `wave0-image-board.md` + `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/image_triage.json` (PNG paths under
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/image-results/`). Method: `graphics-fanout-playbook.md` §2–§7, §16. Prior text
+Board: `wave0-image-board.md` + `<scratchpad>/image_triage.json` (PNG paths under
+`<scratchpad>/image-results/`). Method: `graphics-fanout-playbook.md` §2–§7, §16. Prior text
 diagnosis of record: `session17-fanout-reports/w2-gfx-edittext-bg-report.md` (per-depth
 interleave, background/border), s16 `w2-gfx-*text*` reports, memory notes in
 `SWFRecompDocs/status/child-static-text-and-morphs.md` (text tables, 2026-09-04).

@@ -2,7 +2,7 @@
 
 Session 19, branched from **master `3cce6a1f7`** (which already carries the sibling AVM1
 mouse-dispatch widening, `1c25f09ba`), isolated worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a56288bb3a7a1f23a`. No commits, no pushes.
+`.claude/worktrees/agent-a56288bb3a7a1f23a`. No commits, no pushes.
 All runs no-graphics unless marked, `SWFRECOMP_COMPILE_TIMEOUT=2400`, `--diff --verbose`,
 never more than one test job at a time. Logs: `<scratchpad>/w2-hitarea/`.
 
@@ -235,7 +235,7 @@ Bar: a `pass` canary must still pass; a non-`pass` canary must produce byte-iden
 | `hitarea_sweep` | avm1 | `output_mismatch` **3/33**, 37 actual | **PASS** 33/33 | **flip** |
 | `hitarea_remove_owner_drag` | avm1 | `output_mismatch` 5/10, 10 actual | `output_mismatch` 2/10, 11 actual | no flip — see R3 |
 
-### 4.2 `--mode=graphics` (`DAWN_INSTALL=/home/robert/CC/dawn-install`)
+### 4.2 `--mode=graphics` (`DAWN_INSTALL=$HOME/CC/dawn-install`)
 
 | test | before | after |
 |---|---|---|

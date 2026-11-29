@@ -1,6 +1,6 @@
 # w2-avm2-timeline — session 18 wave 2 (AVM2 timeline pair)
 
-Worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a2b2b8a98f1bdeb74`,
+Worktree `.claude/worktrees/agent-a2b2b8a98f1bdeb74`,
 base `8f68a5fea`. Runtime-only patch; the main tree's `SWFRecomp/build` was copied
 (valid per the wave-2 rules). No commits, no pushes.
 

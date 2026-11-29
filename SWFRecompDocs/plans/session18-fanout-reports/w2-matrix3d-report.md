@@ -1,7 +1,7 @@
 # Session 18 · wave 2 · `w2-matrix3d` — Matrix3D + Vector3D trace flips
 
 **Agent:** `w2-matrix3d` (isolated worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-abd254012556a5636`).
+`.claude/worktrees/agent-abd254012556a5636`).
 **Base:** `8f68a5fea`. **Brief:** `session18-fanout-reports/w2-matrix3d-brief.md`.
 **Diagnosis of record:** `w1-trace-new-report.md` §2 (#1–#4) and §3 (#5).
 **Patch:** `SWFRecompDocs/plans/session18-fanout-reports/w2-matrix3d.patch`
@@ -190,7 +190,7 @@ AVM2-runtime change.
 *Worktree gotcha worth propagating:* `--mode=graphics` resolves Dawn relative
 to the tree root, so in a wave-2 worktree the default becomes
 `.claude/worktrees/dawn-install` and the run dies before compiling. Export
-`DAWN_INSTALL=/home/robert/CC/dawn-install`.
+`DAWN_INSTALL=$HOME/CC/dawn-install`.
 
 ---
 

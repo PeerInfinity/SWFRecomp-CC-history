@@ -39,8 +39,8 @@ verification job, not a reason to widen this session.
 ## §1 — Design shape (recommended; deviate only with reason)
 
 Reference source (semantics ground truth, order-identical is the contract):
-- `/home/robert/CC/jpexs/output/robotkitty/scripts/org/flixel/FlxQuadTree.as` (418 lines)
-- `/home/robert/CC/jpexs/output/robotkitty/scripts/org/flixel/data/FlxList.as` (20 lines)
+- `~/CC/jpexs/output/robotkitty/scripts/org/flixel/FlxQuadTree.as` (418 lines)
+- `~/CC/jpexs/output/robotkitty/scripts/org/flixel/data/FlxList.as` (20 lines)
 - Call structure: `xplor/PlayState.as:394-402` — 9 tree rebuilds + 14
   traversals/tick via `FlxU.collide`/`overlap`; `collide` builds once,
   traverses twice (X then Y solve).

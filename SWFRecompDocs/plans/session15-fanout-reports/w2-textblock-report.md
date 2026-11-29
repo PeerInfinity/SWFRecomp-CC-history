@@ -1,7 +1,7 @@
 # w2-textblock — the FTE trio, LANDED (session 15, dual-axis fan-out #7)
 
 Agent: `w2-textblock` (wave-2, isolated worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ac3db62fee7f90ce9`).
+`.claude/worktrees/agent-ac3db62fee7f90ce9`).
 Brief: `wave1-textblock.md` (GO, +3 effective). Baseline `42a324cef`.
 
 ---

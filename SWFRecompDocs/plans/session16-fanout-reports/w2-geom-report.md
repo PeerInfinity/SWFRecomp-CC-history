@@ -1,6 +1,6 @@
 # w2-geom — Session 16 wave-2 (L1 twip-quantised point transform · L2 flash.geom completion)
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a70f0453712057ff4`
+Worktree: `.claude/worktrees/agent-a70f0453712057ff4`
 Patches (in the worktree, under `SWFRecompDocs/plans/session16-fanout-reports/`):
 
 - `w2-geom-a.patch` — **Task A only** (L1), safe to merge on its own.

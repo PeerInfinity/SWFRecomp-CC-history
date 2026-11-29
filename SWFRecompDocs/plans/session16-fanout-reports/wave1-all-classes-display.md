@@ -501,7 +501,7 @@ should become
 ## 9. Reproduction
 
 ```bash
-cd /home/robert/CC/SWFRecomp-CC
+cd ~/CC/SWFRecomp-CC
 python3 ruffle-tests/verify_output.py --tests-dir=ruffle-tests/tests/swfs/avm2 \
   --test=all_classes/display/swf30 --mode=graphics --save-actual=/tmp/d30.actual
 ```
@@ -509,5 +509,5 @@ Grade with a structural set-diff of parsed `<type>`/`<factory>` children keyed b
 `(kind, name, declaredBy)` — **never** the runner's positional `matching_lines`
 (14/2936 on swf30, which reads as "structurally broken" when `<extendsClass>` and
 every `<type>` attribute already match). Analysis scripts used for this report live in
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/b9a79013-.../scratchpad/acd/`
+`<scratchpad>/acd/`
 (`cls.py`, `rows.py`, `gate.py`, `acct.py`, `acct2.py`) — throwaway, not committed.

@@ -1,10 +1,10 @@
 # w1-gfx-filters — wave 1 diagnosis: pixel cluster filters (`diffuse_mixed` × Filters, halo, cab_mask_filters)
 
 Read `BRIEFS_COMMON.md` first. Read-only: no source edits. Deliverable:
-`SWFRecompDocs/plans/session18-fanout-reports/w1-gfx-filters-report.md`. Scratch dir: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/w1-gfx-filters/`.
+`SWFRecompDocs/plans/session18-fanout-reports/w1-gfx-filters-report.md`. Scratch dir: `<scratchpad>/w1-gfx-filters/`.
 
-Board: `wave0-image-board.md` + `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/image_triage.json` (PNG paths under
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/image-results/`). Method: `graphics-fanout-playbook.md` §2–§7, §16. Prior
+Board: `wave0-image-board.md` + `<scratchpad>/image_triage.json` (PNG paths under
+`<scratchpad>/image-results/`). Method: `graphics-fanout-playbook.md` §2–§7, §16. Prior
 filters diagnosis of record — READ FIRST, do not re-derive: `session16-fanout-reports/w2-gfx-filters-report.md`
 (cut 1), `session17-fanout-reports/w2-gfx-filters-cut2-report.md` (cut 2, displacement),
 `w2-gfx-cab-mask-stencil-report.md` (cab_mask_filters = "cut 3(b)": filters on a masker).

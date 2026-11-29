@@ -9,7 +9,7 @@
 Both patches touch only `SWFModernRuntime/src/actionmodern/action.c`, no new source files,
 runtime-only (no `--recompile` needed to land them). Verified: `git apply` of 1→2 from
 pristine `master` reproduces my worktree byte-for-byte (md5 match). Worktree:
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/s20-arraysort` (detached at `870b48fb9`).
+`.claude/worktrees/s20-arraysort` (detached at `870b48fb9`).
 
 ---
 
@@ -478,6 +478,6 @@ binding through sorts, watches and callbacks.
   `ARRAY_V6_V8_PLAN.md`, although §6 says they are now wrong. They are all statements about M3,
   which is still open, and I would rather the coordinator rewrite them once with the M3 ruling
   than have me half-update them inside a patch that does not resolve M3.
-- Worked entirely in `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/s20-arraysort`; test dirs
+- Worked entirely in `.claude/worktrees/s20-arraysort`; test dirs
   copied into its canonical suite paths; `--recompile` on first use; never `--tests-dir` at the
   main tree; no `git stash`; no commits or pushes.

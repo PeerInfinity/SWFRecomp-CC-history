@@ -5,7 +5,7 @@ up to the coordinator.
 
 **Patch:** `SWFRecompDocs/plans/session21-fanout-reports/w2-tt-a.patch`. It is built on master
 `835d9f539` and `git apply --check`s clean on the main tree. The worktree is
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/w2-tt-a`, branch `s21-w2-tt-a`, and nothing is
+`.claude/worktrees/w2-tt-a`, branch `s21-w2-tt-a`, and nothing is
 committed.
 
 ## Verdict: +2 effective, 0 regressions in the canary set (graphics mode)

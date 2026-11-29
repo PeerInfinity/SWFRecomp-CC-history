@@ -1,7 +1,7 @@
 # wave-2 `gfx-stencil` — Equal/IncrementClamp stencil nesting (IMPLEMENTATION)
 
 Session 14, wave 2. Worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ac8f288dc1f172f6f`,
+`.claude/worktrees/agent-ac8f288dc1f172f6f`,
 base `0a99be1a9`. Brief:
 `SWFRecompDocs/plans/session14-fanout-reports/wave1-gfx-stencil.md`.
 Patch: `wave2/w2-gfx-stencil.patch` (`git apply --binary`, reverse-apply

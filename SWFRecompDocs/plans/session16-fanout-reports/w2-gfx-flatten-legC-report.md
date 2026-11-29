@@ -1,7 +1,7 @@
 # Session 16 — wave 2 — w2-gfx-flatten-legC (HELD leg C, recompiler curve flattening)
 
 **Agent:** `w2-gfx-flatten-legC` · isolated worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a360c309db628703d`
+`.claude/worktrees/agent-a360c309db628703d`
 **Brief:** rebase s15's HELD leg C (recompiler-side lyon/Levien flattening in
 `SWFRecomp/src/swf.cpp`) onto HEAD, grade it on BOTH axes, and attack its
 premise — s15 held it back because it was believed to shrink shape bounds by
@@ -290,7 +290,7 @@ it with other pixel work makes the CI delta unattributable.
 ## 6 — REPRODUCTION
 
 ```bash
-cd /home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a360c309db628703d
+cd .claude/worktrees/agent-a360c309db628703d
 cd SWFRecomp/build && cmake .. -DCMAKE_BUILD_TYPE=Release && make -j4 && cd ../..
 
 # pixel A/B (base leg captured with the reverted patch, legC with it applied)

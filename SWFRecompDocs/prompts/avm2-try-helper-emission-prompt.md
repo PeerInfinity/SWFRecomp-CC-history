@@ -98,7 +98,7 @@ AS3 SWFs. Your report's "next slice's line" should name the TU-split slice with 
 baseline it should start from; do not launch it yourself unless the session that
 launched you is unreachable AND the closeout is pushed (then follow the memory note
 `session-launch-protocol`: prompt file → `~/bin/wsl-launch-claude.sh -m opus -C
-/home/robert/CC/SWFRecomp-CC -d : -t <label> -f <prompt.md>` → verify → handshake).
+~/CC/SWFRecomp-CC -d : -t <label> -f <prompt.md>` → verify → handshake).
 
 REPORT BACK (after the durable records — never instead of them): once the
 closeout doc is written, memory updated, and the commit pushed, reply to the

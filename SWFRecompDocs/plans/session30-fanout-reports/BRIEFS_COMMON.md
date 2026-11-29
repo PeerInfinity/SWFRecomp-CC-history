@@ -89,7 +89,7 @@ cannot run it in the cloud.
 
 ## Flash fixes (`ruffle-tests/flash_fixes/`, 93 entries at s29 closeout)
 
-Robert (2026-11-24): match Flash, not Ruffle; document every Ruffle≠Flash difference; store fixes for bad Ruffle goldens
+The maintainer (2026-11-24): match Flash, not Ruffle; document every Ruffle≠Flash difference; store fixes for bad Ruffle goldens
 and re-apply them after every download. `download_tests.sh` runs `apply_flash_fixes.py` at its end, so a fixed golden is
 what you and CI grade against (the original is kept as `<file>.upstream`). Read `ruffle-tests/flash_fixes/README.md`.
 - If your work proves a corpus golden ≠ FP32 (a coordinator-run capture), say so in your report as a **flash_fixes
@@ -138,7 +138,7 @@ what you and CI grade against (the original is kept as `<file>.upstream`). Read 
 - **Oracles.** Rows whose golden is a real Flash reference (the 93 `flash_fixes` entries, the Flash-provenance goldens
   in `session27-fanout-reports/golden-provenance.md` and `session28-fanout-reports/trace-provenance.md`) are the only
   real Flash oracles for their paths: never regress them for a Ruffle match.
-- **The N procgen arc is CANCELLED** (Robert, 2026-11-26): never touch the level-load/detect substrate, level
+- **The N procgen arc is CANCELLED** (the maintainer, 2026-11-26): never touch the level-load/detect substrate, level
   generator, portals or `nPhysics.js`.
 
 ## Standing rules (all workers)

@@ -1,6 +1,6 @@
 # w2-gfx-filters-cut2 — session 17, wave 2 (PIXEL axis)
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-abda62ea3dca0b91b`
+Worktree: `.claude/worktrees/agent-abda62ea3dca0b91b`
 Base `88ebde665`. Grading baseline: CI run `31877239992` at `aeebf9ede`
 (`origin/ruffle-image-results` index generated 2026-08-15).
 Brief of record: s16 `w2-gfx-filters-report.md` §8.6 ("remaining filters upside:

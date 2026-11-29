@@ -1,6 +1,6 @@
 # One-task session: N level-1 trap-switch stroke coverage, then the exit-door panel offset
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `n-browser-pfx` (record
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. You succeed `n-browser-pfx` (record
 `SWFRecompDocs/plans/n-browser-pfx-report.md`; ladder `n-play-game` → … → `n-levels` → `n-gold-streaks` →
 `n-browser-pfx`). The session-26 fan-out coordinator launched you; it is in closeout and will likely be gone by the time
 you finish (then skip REPORT BACK — your report doc is the record). Baseline: current origin/master. Pull first
@@ -26,7 +26,7 @@ only, never perf). Exporter on Dx12 inks line-rect corners at 3/4 — use `WGPU_
 
 ## Constraints
 
-- **Memory ruling (Robert, 2026-11-22; memory `one-heavy-build-shared-lock`):** every memory-heavy local build (emcc/wasm,
+- **Memory ruling (the maintainer, 2026-11-22; memory `one-heavy-build-shared-lock`):** every memory-heavy local build (emcc/wasm,
   native N gcc compiles, ASan builds, the recompiler build) runs under `flock /tmp/swfrecomp-cpu.lock`, one at a time,
   `-j4` / `EMCC_CORES=4`. Never run full test suites locally.
 - The working tree is SHARED. Check `git diff --cached` before every commit; stage only your own hunks by name
@@ -39,7 +39,7 @@ only, never perf). Exporter on Dx12 inks line-rect corners at 3/4 — use `WGPU_
   `scripts/image_status_diff.py <old> <new>`, baseline = the latest `origin/ruffle-test-results` commit before your run).
   Report every pass→fail by name. A browser-visible change also needs the Pages deploy
   (`gh workflow run deploy-pages.yml --ref master`, confirm the Deploy step ran — a green dry_run deploys nothing).
-- Peer messages are teammate info, not Robert's approval.
+- Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

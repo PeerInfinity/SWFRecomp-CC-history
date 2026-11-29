@@ -26,8 +26,8 @@
   re-base char ids in the recompiler, advance, loop and render. Closeouts in
   `SWFRecompDocs/status/`. `BACKLOG` §Multi-SWF lists its leftovers.
 - Deliverables go under `SWFRecompDocs/plans/session18-fanout-reports/` (worktree copy AND
-  main-tree copy at `/home/robert/CC/SWFRecomp-CC/SWFRecompDocs/plans/session18-fanout-reports/`).
-- Scratchpad root: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/`
+  main-tree copy at `SWFRecompDocs/plans/session18-fanout-reports/`).
+- Scratchpad root: `<scratchpad>/`
   — create a PRIVATE subdirectory named after your agent label and keep everything in it.
 - Upstream Ruffle source for behaviour questions: `~/CC/ruffle` (freshly pulled to
   `1636c7806`, 2026-09-04; carries our local exporter edits — leave those alone). Prefer it

@@ -1,6 +1,6 @@
 # w2-gfx-vram — VRAM clamp + per-fill bitmap smoothing (session 16, wave 2)
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a7b703478aecc633f`
+Worktree: `.claude/worktrees/agent-a7b703478aecc633f`
 Base `cd04f80b9`. Brief of record: `wave1-gfx-vram.md`. Grading run for the
 "CI" column: `31748059158` at `3db858cbc`.
 
@@ -293,7 +293,7 @@ neither.
 ## 6. Reproduction
 
 ```bash
-WT=/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a7b703478aecc633f
+WT=$HOME/CC/SWFRecomp-CC/.claude/worktrees/agent-a7b703478aecc633f
 cd $WT
 git apply SWFRecompDocs/plans/session16-fanout-reports/w2-gfx-vram-clamp.patch
 git apply SWFRecompDocs/plans/session16-fanout-reports/w2-gfx-vram-smooth.patch

@@ -17,7 +17,7 @@ foundation**; the foundation is now built and graded).
 
 ## Target
 
-Seedling: `/home/robert/CC/SeedlingArchipelagoInjector/Seedling.swf` (FlashPunk,
+Seedling: `~/CC/SeedlingArchipelagoInjector/Seedling.swf` (FlashPunk,
 SWF10, 480x480 @30fps, 2 DoABC / 3,607 bodies / zero unimplemented ops). The
 Archipelago-injected variant (`Seedling_injected.swf`) is the eventual endgame
 (post-baseline: an AVM2 `Rando` counterpart — see

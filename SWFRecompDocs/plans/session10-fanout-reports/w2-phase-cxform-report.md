@@ -1,6 +1,6 @@
 # wave-2 `w2-phase-cxform` — implementation report
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a5161c94aed953e3c`
+Worktree: `.claude/worktrees/agent-a5161c94aed953e3c`
 (branch `master`, base `b007ee50d`). **No commits, no pushes.** Runtime-only —
 `SWFRecomp/build` was copied from the main tree and never rebuilt.
 Patch: `<scratch>/w2-phase-cxform.patch` (5 files, ~975 diff lines).

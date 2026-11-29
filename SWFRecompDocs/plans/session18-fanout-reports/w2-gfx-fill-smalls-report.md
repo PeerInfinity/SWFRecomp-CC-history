@@ -2,7 +2,7 @@
 # wave-1 mechanism for A4 is **REFUTED** (the bug was not a blend, it was a
 # missing walk arm)
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a7aba3614168acef8`
+Worktree: `.claude/worktrees/agent-a7aba3614168acef8`
 Patch: `SWFRecompDocs/plans/session18-fanout-reports/w2-gfx-fill-smalls.patch`
 Scratch (private): `<scratchpad>/w2-gfx-fill-smalls/`
 Baseline: `8f68a5fea`; image baseline read fresh from

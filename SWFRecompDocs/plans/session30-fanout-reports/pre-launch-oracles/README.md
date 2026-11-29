@@ -1,6 +1,6 @@
 # s30 pre-launch Flash oracle pass (s29 coordinator, 2026-11-27)
 
-FP32 captures run before s30 launched, at Robert's request, so wave-1 briefs start from evidence. Tooling:
+FP32 captures run before s30 launched, at the maintainer's request, so wave-1 briefs start from evidence. Tooling:
 `tools/flash-oracle/run_trace.py` / `run_image.py` (direct, pinned). Our images: CI actuals on `origin/ruffle-image-results`
 from the s29 FINAL run `45938113471`. Counts are channels with |Δ| > tolerance.
 

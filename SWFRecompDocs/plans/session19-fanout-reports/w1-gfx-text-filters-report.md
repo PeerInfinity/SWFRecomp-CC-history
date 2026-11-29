@@ -5,7 +5,7 @@ baseline CI images (`<scratchpad>/image-results/`, run `34645805030` @ `0ccafbc4
 exporter as a three-way oracle (`~/CC/ruffle` @ `0631814db`, built today), two local
 `--mode=graphics --images` runs (`text/auto_size/{height,return}`), source reading in both
 engines, and **one throwaway-worktree prototype** (device-font outline emission) run by a
-sub-agent in `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-af491cbcaed487092`
+sub-agent in `.claude/worktrees/agent-af491cbcaed487092`
 (uncommitted; the main tree was never touched).
 Scratch: `<scratchpad>/w1-gfx-text-filters/`.
 

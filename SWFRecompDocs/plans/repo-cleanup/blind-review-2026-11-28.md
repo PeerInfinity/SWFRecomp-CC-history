@@ -13,7 +13,7 @@ Ruffle in tone and in law: an MIT notice, a 165-row per-function attribution tab
 every port I checked, name the right Ruffle file and match the Ruffle code line for line. The weak spots are
 second-level. The headline test counts disagree with the project's own results files. The agent manual at the root
 (`CLAUDE.md`) is stale and contradicts the README. Once you leave the README you hit dense internal shorthand
-("s30", "rm", "TP", "D12a", "fan-out", "Robert's ruling"). And the older parts of `RUFFLE_VS_FLASH_DIFFERENCES.md`
+("s30", "rm", "TP", "D12a", "fan-out", "the maintainer's ruling"). And the older parts of `RUFFLE_VS_FLASH_DIFFERENCES.md`
 say a Ruffle golden is wrong when it isn't, in at least one case I checked. Nothing I found has been reported
 upstream to Ruffle, even though the README pitches the corrections as public "for Ruffle's developers". I'd come
 away curious and broadly impressed, but I wouldn't cite the numbers or the "Ruffle is wrong" list until those are
@@ -112,10 +112,10 @@ tests from Ruffle (100% filtered pass rate)", "~1220 AVM2 tests", and "641 tests
 
 **C2. Internal shorthand that a visitor can't decode.** From `PROJECT_STATE.md` alone: "after fan-out session 30",
 "s28's `trace-provenance`", "rm rows", "re-derive per row from TP before citing", "memory
-`ci-baseline-must-be-read-fresh`", "Robert's ruling, 2026-11-24". From the attribution README: "decision D12a",
+`ci-baseline-must-be-read-fresh`", "the maintainer's ruling, 2026-11-24". From the attribution README: "decision D12a",
 "the A1 audit". The latest commit messages read "repo cleanup S6 closeout — worktree + branch prune (291 local, 11
-remote; p4h/wasm-leak held to P2)" and "S7: SWF allow rules ... (Robert's rulings)". None of these terms is defined
-anywhere a visitor would land. ("Robert" is presumably the maintainer, but nothing says so.)
+remote; p4h/wasm-leak held to P2)" and "S7: SWF allow rules ... (the maintainer's rulings)". None of these terms is defined
+anywhere a visitor would land. (The first name in these phrases is presumably the maintainer's, but nothing says so.)
 
 **C3. Sibling repos don't explain themselves from the main repo.** `seedling-wasm` starts with roles (`demo`,
 `default`, `candidate`, `control`), "p4g ... R4 boss REPORTS", "tape v13 secondaries" and `__swfBridge`, plus a

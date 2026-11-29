@@ -1,7 +1,7 @@
 # w2-filters-snap — session 21, wave 2 (productionize the filter-implied pixel snap)
 
 Agent `w2-filters-snap` (was w1-filters-snap). Worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/w2-filters-snap` (branch `s21-w2-filters-snap`,
+`.claude/worktrees/w2-filters-snap` (branch `s21-w2-filters-snap`,
 based on master `43d0199c8`). No commits to master.
 
 **Files delivered:**

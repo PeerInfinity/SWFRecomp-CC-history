@@ -1,7 +1,7 @@
 # w2-avm2-stage — session 18 wave 2 (Stage scale factor, displayState/FullScreenEvent, native dispatch frame)
 
 Agent `w2-avm2-stage`, isolated worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-aa2feab9d0e71f694`, base `8f68a5fea`.
+`.claude/worktrees/agent-aa2feab9d0e71f694`, base `8f68a5fea`.
 Diagnosis of record: `w1-trace-display-report.md` §2 L4, L5, L6, §5.
 
 **NEW files: none.** Every edit is to an existing tracked file; no header, CMake or
@@ -232,7 +232,7 @@ this patch demonstrates the exact mechanism (a `static const Avm2MethodRef` +
 `avm2_callstack_push`/`_pop` pair around the native body) that produces such a line. Its
 owner can copy the three lines in `ed_dispatch_event`.
 
-**Reproduction.** `SWFRECOMP_COMPILE_TIMEOUT=2400`, `DAWN_INSTALL=/home/robert/CC/dawn-install`
+**Reproduction.** `SWFRECOMP_COMPILE_TIMEOUT=2400`, `DAWN_INSTALL=$HOME/CC/dawn-install`
 for the graphics legs, `--recompile` on first use of each copied test dir, one batch at a
 time. Logs and saved outputs:
 `<scratchpad>/w2-avm2-stage/out/` (`base_*` = pre-patch, `a1_*` = post-patch,

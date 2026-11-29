@@ -1,6 +1,6 @@
 # s27 golden-provenance sweep: every Ruffle image golden vs real Flash Player 32 (LNX)
 
-One-task session, 2026-11-24. Brief: `golden-provenance-prompt.md` (s27-coordinator, Robert's request). Tool:
+One-task session, 2026-11-24. Brief: `golden-provenance-prompt.md` (s27-coordinator, the maintainer's request). Tool:
 `tools/flash-oracle/sweep_goldens.py` (new; README §"Golden sweep"). Flash PNGs cited for non-Flash verdicts are in
 `golden-provenance/` (159 PNGs, 2.9 MB; `<test with / → __>__<comparison>[.screen|.direct].png`). Machine-readable
 rows: `golden-provenance-data/merged.json`.
@@ -155,7 +155,7 @@ note). Expected flips from the swaps: none to pass. All 5 still miss Flash by mo
 1. Coordinator: rule on the goal-4 table (per-row golden override mechanism).
 2. Our quality model: `gradientTransform`'s golden is Flash at HIGH while Ruffle and our runner use `test.toml`
    low. Check what our runtime does with `with_renderer.quality`, because the 9-px miss may be the AA mode.
-3. Optional, needs Robert's OK because it changes a system-wide Windows setting: re-run the 6 text rows with
+3. Optional, needs the maintainer's OK because it changes a system-wide Windows setting: re-run the 6 text rows with
    ClearType off, to prove they are Windows-Flash captures.
 4. Lead (not investigated): the pin makes coordinate traces trustworthy. Pinned Flash (2/2) gives `false` on 3
    `avm1/movieclip_hittest_shapeflag` lines where the golden says `true`: `clip.hitTest(400, 500 / 500, 400 /
@@ -164,9 +164,9 @@ note). Expected flips from the swaps: none to pass. All 5 still miss Flash by mo
 5. Tooling: an AVM2-root quality pin is impossible from an AVM1 stub. A Linux-side alternative is to patch the
    test's DoABC entry point, which is not attempted. Grading AVM2 low-quality direct-only rows stays out of reach.
 
-## Round 3 (2026-11-24, coordinator): Windows pass with ClearType OFF (Robert's OK, restored afterwards)
+## Round 3 (2026-11-24, coordinator): Windows pass with ClearType OFF (the maintainer's OK, restored afterwards)
 
-Robert allowed the system-wide change on condition it was turned back on. Windows font smoothing was read first
+The maintainer allowed the system-wide change on condition it was turned back on. Windows font smoothing was read first
 (smoothing on, type 2 = ClearType) and switched to type 1 (Standard = grayscale) with `SystemParametersInfo`
 (`SPI_SETFONTSMOOTHINGTYPE`, update + broadcast). The 6 text rows were captured sequentially with
 `run_image.py --windows`, and ClearType was restored by an EXIT trap: type 2 again, registry `FontSmoothingType 0x2`.

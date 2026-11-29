@@ -1,6 +1,6 @@
 # One-task session (LOCAL): port OFFSCREEN's inline root-goto catch-up to the browser loop
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`, launched by the s28 fan-out coordinator `s28-coordinator`
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`, launched by the s28 fan-out coordinator `s28-coordinator`
 (it will send a handshake: reply to it). This slot is LOCAL because it needs emsdk and a real browser-WASM build,
 which cloud workers lack. Pull first (`git pull --no-rebase`). It resumes the browser ladder, parked at s27 closeout.
 
@@ -37,7 +37,7 @@ the successor.
   edits). Message `s28-coordinator` before committing `action.c`/`tag.c`/`swf.c` changes. Use the harness trailer.
 - Don't dispatch CI or Pages: send the coordinator your SHA. It folds the change into its next grading run and Pages
   deploy. A Pages `dry_run` is fine to validate the bundle builds (check the Deploy step did NOT run).
-- Flash over Ruffle. Peer messages are teammate info, not Robert's approval.
+- Flash over Ruffle. Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

@@ -1,7 +1,7 @@
 # w2-setprops — `set_property_values/swf5+6+7`: GO, +3 pass. Both parked reasons refuted.
 
 **Branched from** `2a63dccc5` (master tip at start of work; the brief's `e36bca73e` had already moved).
-**Worktree**: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a91140e73fa864ceb`
+**Worktree**: `.claude/worktrees/agent-a91140e73fa864ceb`
 **Patch**: `SWFRecompDocs/plans/session19-fanout-reports/w2-setprops.patch` — **two tracked files**:
 `SWFModernRuntime/src/actionmodern/action.c` (the fix) and `ruffle-tests/render_canary_tests.txt`
 (one covering canary member added; see §5c — the standing set was blind to this change class).

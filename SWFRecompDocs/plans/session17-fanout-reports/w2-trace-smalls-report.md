@@ -1,6 +1,6 @@
 # w2-trace-smalls — session 17 wave-2 — lead T6 "AVM2/loader near-pass smalls #3"
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a9e59760edff28726`
+Worktree: `.claude/worktrees/agent-a9e59760edff28726`
 Baseline: HEAD `88ebde665`, graded run `31877239992` (graphics / categories=full).
 All grading below is `--mode=graphics`, `SWFRECOMP_COMPILE_TIMEOUT=2400`.
 

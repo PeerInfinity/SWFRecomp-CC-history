@@ -2,7 +2,7 @@
 
 The local `trace-provenance` session proved (`session28-fanout-reports/trace-provenance.md`, table A; archive under
 `trace-provenance/`) that **212 of the 259 `ruffle_matched` rows have a golden that real Flash Player 32 prints**: they
-"pass" only because our output matches Ruffle's own (wrong) output. Under Robert's ruling (Flash over Ruffle) they are
+"pass" only because our output matches Ruffle's own (wrong) output. Under the maintainer's ruling (Flash over Ruffle) they are
 real gaps, and `ruffle_matched → pass` on any of them is a real Flash gain. Your scope: every table-A row under `from_gnash/` (105 rows; 15 within 3 lines). Many are 4 SWF-version siblings of one test (`-v5..-v8`): work them as families.
 
 Task:

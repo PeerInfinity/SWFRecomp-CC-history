@@ -178,5 +178,5 @@ python3 ruffle-tests/verify_output.py --tests-dir=ruffle-tests/tests/swfs/avm2 \
     --mode=graphics --diff --verbose
 ```
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ac6d56a55c07b70cc`.
+Worktree: `.claude/worktrees/agent-ac6d56a55c07b70cc`.
 Logs: `<scratchpad>/w2-soundtransform/`.

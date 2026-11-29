@@ -1,7 +1,7 @@
 # w2-gfx-shapes-morph — mask-stroke stencil, morph colour truncation, morph end-colour base, three dispositions
 
 Session 16, wave 2. Agent `w2-gfx-shapes-morph`.
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ace18009389126e2d`.
+Worktree: `.claude/worktrees/agent-ace18009389126e2d`.
 Baseline `cd04f80b9`. Brief of record: `wave1-gfx-shapes-morph.md`.
 **No commits, no pushes.** All edits are in the worktree; the four patches below
 are generated against pristine `HEAD` and verified to apply independently.

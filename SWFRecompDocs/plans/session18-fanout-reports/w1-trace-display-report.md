@@ -4,7 +4,7 @@ Agent `w1-trace-display`, read-only, main tree at `8f68a5fea`. Every row below w
 re-run locally at HEAD (`verify_output.py --diff --verbose`, no-graphics,
 `SWFRECOMP_COMPILE_TIMEOUT=2400`, `-P 2`). Logs, saved actual outputs and the A/B
 run are in
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/w1-trace-display/out/`.
+`<scratchpad>/w1-trace-display/out/`.
 
 Two harness options nobody in the fan-out has been using are worth promoting:
 `--save-actual=PATH` (full actual output — the `--diff` display truncates and is

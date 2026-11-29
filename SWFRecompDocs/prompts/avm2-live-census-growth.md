@@ -47,7 +47,7 @@ bd.draw + HUD):
 ## Reproduction
 
 Ready builds likely survive from the prior session at
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/d660fcf2-f6ad-4dff-b80d-9c873e957aa0/scratchpad/`:
+`<scratchpad>/`:
 `seedtp_build/test_run` (teleport, at `c9678c553`), `seedling_build/` (stock
 menu), plus the prior APROF outputs `aprof_300.txt`/`aprof_2400.txt`. Reuse if
 no runtime change has landed since; /tmp does not survive reboots — rebuild

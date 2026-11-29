@@ -32,7 +32,7 @@
 8. Deliverable = a report file named in your brief. Wave-2 also delivers a patch
    (`git diff > file`). Write deliverables inside your worktree under
    `SWFRecompDocs/plans/session15-fanout-reports/` and ALSO try to copy them to the main
-   tree at `/home/robert/CC/SWFRecomp-CC/SWFRecompDocs/plans/session15-fanout-reports/`;
+   tree at `SWFRecompDocs/plans/session15-fanout-reports/`;
    if the isolation guard blocks the copy, state the worktree path prominently in your
    final message.
 9. Report format: lead with GO/NO-GO verdicts and priced flips (test names), then

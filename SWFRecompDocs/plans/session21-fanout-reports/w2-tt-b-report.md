@@ -12,7 +12,7 @@ The patches are `w2-tt-b-1-sound.patch` (`avm2_media.c` + avm2 `ignored_tests.tx
 `w2-tt-b-2-textline.patch` (`avm2_text.c` + regression `README.md` row). They are independent
 and apply cleanly to `835d9f539`. **The new regression fixture needs both patches**, because it
 grades the sound half and the text half. Worktree:
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ab3225a30581e8b60` (uncommitted).
+`.claude/worktrees/agent-ab3225a30581e8b60` (uncommitted).
 
 ## 0. Verdicts
 

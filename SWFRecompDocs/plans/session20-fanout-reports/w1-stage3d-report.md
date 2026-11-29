@@ -7,7 +7,7 @@
 **New files created by the prototype: NONE.** Everything lives inside the existing TU, so
 there is nothing to add to `verify_output.py`'s explicit source list, `CMakeLists.txt` or the
 Emscripten build, and nothing for the coordinator to stage by name beyond that one modified
-file. Worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/w1-stage3d` (branch
+file. Worktree `.claude/worktrees/w1-stage3d` (branch
 `w1-stage3d-proto`, based on `574207007`). No commits, no pushes; no edits in the main tree.
 
 Scratch: `<scratchpad>/w1-stage3d/` — run logs `run1..run7.log`, actual PNGs under

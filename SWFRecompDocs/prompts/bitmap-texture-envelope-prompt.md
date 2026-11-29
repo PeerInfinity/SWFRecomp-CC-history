@@ -71,7 +71,7 @@ closeout is committed and pushed, first edit the AVM2 brief if your findings cha
 anything in it (commit that too), then run
 
 ```
-~/bin/wsl-launch-claude.sh -m fable -C /home/robert/CC/SWFRecomp-CC -d : -t avm2-in-browser-investigation -f SWFRecompDocs/prompts/avm2-in-browser-investigation-prompt.md
+~/bin/wsl-launch-claude.sh -m fable -C ~/CC/SWFRecomp-CC -d : -t avm2-in-browser-investigation -f SWFRecompDocs/prompts/avm2-in-browser-investigation-prompt.md
 ```
 
 verify the newest `~/.cache/wsl-launch-claude/run.*` and the new session's

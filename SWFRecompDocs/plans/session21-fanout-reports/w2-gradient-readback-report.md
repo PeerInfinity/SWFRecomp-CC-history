@@ -1,7 +1,7 @@
 # w2-gradient-readback: report (session 21, wave 2)
 
 New files: none. The patch touches one tracked file, `SWFModernRuntime/src/avm2/avm2_filters.c` (+52/−8).
-Patch: `w2-gradient-readback.patch`. Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a963dab1ef7f92165` (base `92adceb68`).
+Patch: `w2-gradient-readback.patch`. Worktree: `.claude/worktrees/agent-a963dab1ef7f92165` (base `92adceb68`).
 
 ## Verdict: GO, +1 effective (`avm2/gradient_values_readback` goes from MISMATCH to RUFFLE_MATCHED)
 

@@ -51,7 +51,7 @@ recompiler hot loop issue."*
   planner's separate ask (a moved tape there is a STOP, ⚖ 49). Your deliverable is a lever on `master` with its A/B.
 - **Stage BY PATH; commit per step; the repo's trailer.** Docs: a row in `performance-optimizations.md` §1 (or §6 if the
   lever is rejected — a rejected lever with numbers is a result) and an entry in `SEEDLING_AB_STATUS.md` in its shape.
-  This repo's memory directory is its own (`~/.claude/projects/-home-robert-CC-SWFRecomp-CC/memory/`) — update it per
+  This repo's memory directory is its own (`~/.claude/projects/<project>/memory/`) — update it per
   its conventions.
 - **Scope:** the collide-loop helper cost only. The synchronous mp3 decode (the backlog's second entry) is NOT this slice.
   One lever, measured, or a measured verdict that the cheapest lever is not worth shipping — not a rewrite.

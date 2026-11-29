@@ -1,7 +1,7 @@
 # w2-hygiene — session 14 wave-2: docs / dispositions bundle
 
 **Agent:** wave-2 `hygiene` (docs + list files only, isolated worktree).
-**Worktree:** `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a867fd216db8f87c1`
+**Worktree:** `.claude/worktrees/agent-a867fd216db8f87c1`
 **Base:** fast-forwarded from `0a99be1a9` to **`1ee23314e`** (current master tip,
 i.e. after the seven merged s14 wave-2 patches) *before* editing, so
 `wave2/w2-hygiene.patch` is a diff vs `1ee23314e` and cannot conflict with a

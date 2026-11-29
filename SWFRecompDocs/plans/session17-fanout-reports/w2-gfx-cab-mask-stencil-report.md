@@ -1,6 +1,6 @@
 # w2-gfx-cab-mask-stencil — session 17, wave 2 follow-up (PIXEL axis)
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a2131d09969d10175`
+Worktree: `.claude/worktrees/agent-a2131d09969d10175`
 Base `6d2b64fa2` (master + the 14 merged s17 patches). Grading baseline of
 record: CI run `31877239992` at `aeebf9ede`.
 Brief of record: `wave1-gfx-board.md` §P3 + `wave1-gfx-board.leads.json` P3,
@@ -495,7 +495,7 @@ python3 ruffle-tests/render_canary.py compare before after
 ```
 
 Scratch (not committed):
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/ab0a66b8-f5eb-4947-8b92-d32ad2d435e1/scratchpad/w2cabmask/`
+`<scratchpad>/w2cabmask/`
 — `grade.py` (per-tolerance + per-20x20-cell outlier map: the instrument that
 separated the two mechanisms and is worth keeping for any grid-of-cells visual
 test), `px.py` (differing-pixel dump), `cimatch.sh`, `canary_plus.txt`.

@@ -1,7 +1,7 @@
 # w2-fuzz16 — session 15 wave-2: the 16th fuzz row (`e152812e2cfc`)
 
 **Agent:** wave-2 `fuzz16` (implementation, isolated worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a90c679fda2991cc3`).
+`.claude/worktrees/agent-a90c679fda2991cc3`).
 **Base:** `42a324cef` (master HEAD at session start).
 **Baseline audited:** the graded CI run `31647430265` at `bf585e448`, read from the
 per-suite `_results/results_graphics.json` files (all five carry

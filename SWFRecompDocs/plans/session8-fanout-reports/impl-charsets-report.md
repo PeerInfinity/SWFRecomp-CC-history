@@ -1,6 +1,6 @@
 # Wave-2 B11 — AVM1 legacy charset decoding for the form loader
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a916841919a4cf3cc`
+Worktree: `.claude/worktrees/agent-a916841919a4cf3cc`
 Base: `1c7c23761` (master). Patch: `wave2/charsets.patch` (4 files, +1383 / -6).
 Brief: `wave1/avm1-charsets.md`. Route B taken as recommended (real decoders,
 full generated Shift-JIS table, zero build-file edits).

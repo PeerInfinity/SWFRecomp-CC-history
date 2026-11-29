@@ -1,10 +1,10 @@
 # w1-gfx-smalls — wave 1 diagnosis: remaining pixel rows (hairline non-text, row_banded, masks/morphs/gradients, tiling seam, scroll_rect)
 
 Read `BRIEFS_COMMON.md` first. Read-only: no source edits. Deliverable:
-`SWFRecompDocs/plans/session18-fanout-reports/w1-gfx-smalls-report.md`. Scratch dir: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/w1-gfx-smalls/`.
+`SWFRecompDocs/plans/session18-fanout-reports/w1-gfx-smalls-report.md`. Scratch dir: `<scratchpad>/w1-gfx-smalls/`.
 
-Board: `wave0-image-board.md` + `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/image_triage.json` (PNG paths under
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/image-results/`). Method: `graphics-fanout-playbook.md` §2–§7, §16. Prior:
+Board: `wave0-image-board.md` + `<scratchpad>/image_triage.json` (PNG paths under
+`<scratchpad>/image-results/`). Method: `graphics-fanout-playbook.md` §2–§7, §16. Prior:
 `session17-fanout-reports/w2-gfx-smalls-report.md`, `w2-gfx-drawgraphicsdata-report.md`
 (tiling seam + round joins lead), `w2-gfx-cab-pixelsnap-report.md`, `w2-gfx-acid-shapes-aabb-report.md`.
 

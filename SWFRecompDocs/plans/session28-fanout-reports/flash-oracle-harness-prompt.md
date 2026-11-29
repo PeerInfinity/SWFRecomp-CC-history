@@ -1,6 +1,6 @@
 # One-task session (LOCAL): Flash-oracle harness fixes found by trace-provenance
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`, launched by the s28 coordinator `s28-coordinator`
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`, launched by the s28 coordinator `s28-coordinator`
 (it will send a handshake: reply to it). Pull first (`git pull --no-rebase`). You succeed `trace-provenance` (record:
 `SWFRecompDocs/plans/session28-fanout-reports/trace-provenance.md` §"Harness findings").
 

@@ -500,7 +500,7 @@ s15's `no_render` brief would have.
 # APPENDIX — how to reproduce anything above
 
 Scratch (this session, not committed):
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/ab0a66b8-f5eb-4947-8b92-d32ad2d435e1/scratchpad/w1gfxboard/`
+`<scratchpad>/w1gfxboard/`
 
 - `image-results/` — `git archive origin/ruffle-image-results` at `bfecef0ad`
 - `board.json` / `board.md` — the raw triage board (copied to `*.rawboard.md`)

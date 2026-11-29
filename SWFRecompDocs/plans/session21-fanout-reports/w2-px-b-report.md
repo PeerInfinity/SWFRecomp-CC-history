@@ -7,7 +7,7 @@
 - `w2-px-b-2-line-as-rect.patch`: `SWFModernRuntime/src/libswf/tag.c` only (two new static helpers placed just
   above `textfield_render_cb`, plus one branch at its border draw). Stacks on patch 1; apply 1 then 2.
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a5b2168e1b262bfde` (branch has no commits;
+Worktree: `.claude/worktrees/agent-a5b2168e1b262bfde` (branch has no commits;
 the patches are `git diff` output against master `835d9f539`).
 
 ## Verdicts

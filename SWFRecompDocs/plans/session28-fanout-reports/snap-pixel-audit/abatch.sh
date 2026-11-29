@@ -1,6 +1,6 @@
 #!/bin/bash
 # usage: abatch.sh VARIANT [extra verify args]  — runs all tests.txt, one verify per suite
-S=/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/3e338f5d-1618-4e7c-909f-a5f9a3c33cfd/scratchpad
+S=${SCRATCH:?set SCRATCH to the scratch dir holding wt/ (the original s28 session scratchpad)}
 V=$1; shift
 cd $S/wt
 export DAWN_INSTALL=$HOME/CC/dawn-install

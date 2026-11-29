@@ -10,7 +10,7 @@
 | `SWFModernRuntime/src/avm2/avm2_error.c` | `frame_is_class_trait` now recognises NATIVE class-side methods (shared machinery — see §5) |
 | `ruffle-tests/tests/swfs/avm1/_investigation/RUFFLE_VS_FLASH_DIFFERENCES.md` | one appended entry (JSON leading zeros) |
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a4cf416f04a45dc40`
+Worktree: `.claude/worktrees/agent-a4cf416f04a45dc40`
 (branch `worktree-agent-af491cbcaed487092`, based on `e36bca73e`). No commits.
 
 ---

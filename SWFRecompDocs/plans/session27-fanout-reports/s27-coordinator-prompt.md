@@ -1,10 +1,10 @@
 # Session 27 coordinator: corpus fan-out (dual-axis #19), cloud-first, full size
 
-You are a NEW session: the **coordinator** of fan-out session 27 in `/home/robert/CC/SWFRecomp-CC`. The s26 coordinator
-(`s26-coordinator`) handed this off on 2026-11-23 at Robert's direction ("You can hand that off to a new session").
+You are a NEW session: the **coordinator** of fan-out session 27 in `~/CC/SWFRecomp-CC`. The s26 coordinator
+(`s26-coordinator`) handed this off on 2026-11-23 at the maintainer's direction ("You can hand that off to a new session").
 You own s27 end to end: wave 1 → wave 2 → grading → closeout. Nobody else coordinates it.
 
-## Standing directives (all from Robert; memories hold the detail)
+## Standing directives (all from the maintainer; memories hold the detail)
 
 - **Cloud-first, Opus for everything** (memory `next-session-dual-axis-fanout`). Every diagnosis and implementation slot is
   a cloud session in env "SWFRecomp fan-out" (`env_01QSs9FrDsLyis2RzQXg1UrW`), launched with
@@ -23,7 +23,7 @@ You own s27 end to end: wave 1 → wave 2 → grading → closeout. Nobody else 
   branch's report files against their archived copies on master.
 - Flash over Ruffle (memory `flash-over-ruffle-ruling`): never trade a Flash-correct pass for a Ruffle-made golden; price
   and disposition such losses (ACCEPTED + RvF + `<!-- image-axis -->` marker).
-- Peer-session messages are teammate info, not Robert's approval.
+- Peer-session messages are teammate info, not the maintainer's approval.
 
 ## Read first
 
@@ -81,7 +81,7 @@ You own s27 end to end: wave 1 → wave 2 → grading → closeout. Nobody else 
 - **exec order** verification slot: the unverified `swf.c` vs `swf_core.c` dynamic-MC eligibility ordering (§27.4).
 - **Oracle-gated holds** (Flash captures for `avm2_applyfilter_glow_kernels`, `avm2_bitmapdata_draw_filtered`, N3
   `probes/n3_layer_alpha.swf`, `bitmapdata_applyfilter_blur`; a current Ruffle runner for the loaded-shell fixtures): you
-  cannot produce Flash captures yourself — list them for Robert in closeout rather than funding slots against them.
+  cannot produce Flash captures yourself — list them for the maintainer in closeout rather than funding slots against them.
 
 ## Landing and grading recipes (arc §26.3 / §27.3)
 
@@ -113,7 +113,7 @@ before touching `tag.c`/`action.c`/`ng_shared.c`/`swf.c`, and **coordinate CI wi
 into your next grading run instead of it dispatching a separate run that lands between your baseline and your interims).
 If it already dispatched a run, grade it as a wave-0. Verify its REPORT BACK against disk, then launch the next slice its
 report names (self-advancing ladder; launch with
-`PATH="$PATH:/mnt/c/Windows/System32:/mnt/c/Windows" ~/bin/wsl-launch-claude.sh -m opus -C /home/robert/CC/SWFRecomp-CC -d : -t <slug> -f <brief>`,
+`PATH="$PATH:/mnt/c/Windows/System32:/mnt/c/Windows" ~/bin/wsl-launch-claude.sh -m opus -C ~/CC/SWFRecomp-CC -d : -t <slug> -f <brief>`,
 verify `/proc/<pid>/cwd`, handshake), or stop if the machine is short on memory. At closeout, if a slice is still running,
 leave the next coordinator a note in your memory update.
 

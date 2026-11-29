@@ -1,6 +1,6 @@
 # w2-symbols — wave-2 report (B5 + B8)
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-aba7a60cb2901bc75`
+Worktree: `.claude/worktrees/agent-aba7a60cb2901bc75`
 Base: `b007ee50d` (master). No commits, no pushes.
 
 Deliverables (all in this directory):

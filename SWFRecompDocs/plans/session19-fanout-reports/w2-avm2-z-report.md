@@ -122,7 +122,7 @@ Verified against Ruffle source, because each looked like an obvious place to "al
 
 ## Tests run
 
-Worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a1259ef47d3769cd4`, recompiler
+Worktree `.claude/worktrees/agent-a1259ef47d3769cd4`, recompiler
 built fresh in-worktree, `SWFRECOMP_COMPILE_TIMEOUT=2400`, sequential. A/B by `git apply -R` /
 `git apply` of the patch (never `git stash`). Logs in
 `<scratchpad>/w2-avm2-z/{before,after,before-dz,before-tb,after-tb}.log`.

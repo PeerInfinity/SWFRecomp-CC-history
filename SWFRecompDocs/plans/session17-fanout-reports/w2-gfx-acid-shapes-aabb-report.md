@@ -1,7 +1,7 @@
 # w2-gfx-acid-shapes-aabb — AVM2 runtime `Graphics` stroke bounds (`shape_bounds` / `edge_bounds`)
 
 **Session 17, wave 2 (FOLLOW-UP wave; TRACE axis with a pixel side).**
-**Worktree:** `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a749e8d27f7b9364d`
+**Worktree:** `.claude/worktrees/agent-a749e8d27f7b9364d`
 **Base:** `6d2b64fa2` (master, 14 merged s17 patches). All before/after numbers
 below are measured **locally against that HEAD**, `--mode=graphics`, via
 `git diff` / `git apply -R` legs (never `git stash`).

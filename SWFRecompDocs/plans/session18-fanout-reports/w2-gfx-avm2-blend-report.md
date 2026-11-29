@@ -1,6 +1,6 @@
 # w2-gfx-avm2-blend — wave 2: the AVM2 render walk had no blend arm
 
-**Deliverables** (worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a70419972978a6649`):
+**Deliverables** (worktree `.claude/worktrees/agent-a70419972978a6649`):
 `SWFRecompDocs/plans/session18-fanout-reports/w2-gfx-avm2-blend.patch` + this report.
 
 **NEW FILES: none.** No new `.h`, no new TU, no CMake/Emscripten/`verify_output.py`

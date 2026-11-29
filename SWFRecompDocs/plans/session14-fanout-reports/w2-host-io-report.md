@@ -1,7 +1,7 @@
 # w2-host-io — session 14 wave-2: the avm2 host-I/O bucket, re-costed
 
 **Agent:** wave-2 `host-io` (re-cost + implementation).
-**Worktree:** `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ae84d2b1a1bb40d8b`
+**Worktree:** `.claude/worktrees/agent-ae84d2b1a1bb40d8b`
 (HEAD `0a99be1a9`; main tree read-only throughout, no `git stash` used).
 **Board row:** T5 — "avm2 host-I/O bucket re-triage", est. up to **+5**, LOW-MED,
 SMALL (`wave1-board-audit.md` §2.2 + §7).

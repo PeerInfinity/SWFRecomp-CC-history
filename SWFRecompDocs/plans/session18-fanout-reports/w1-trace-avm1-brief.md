@@ -1,7 +1,7 @@
 # w1-trace-avm1 — wave 1 diagnosis: AVM1-side trace failures (avm1, from_gnash, from_shumway/avm1, mixed_avm)
 
 Read `BRIEFS_COMMON.md` first. Read-only: no source edits. Deliverable:
-`SWFRecompDocs/plans/session18-fanout-reports/w1-trace-avm1-report.md`. Scratch dir: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/w1-trace-avm1/`.
+`SWFRecompDocs/plans/session18-fanout-reports/w1-trace-avm1-report.md`. Scratch dir: `<scratchpad>/w1-trace-avm1/`.
 
 ## Your board
 **Head — new upstream hitArea family (added 2026-09-01, `~/CC/ruffle` commit `228774af1`; never diagnosed):**

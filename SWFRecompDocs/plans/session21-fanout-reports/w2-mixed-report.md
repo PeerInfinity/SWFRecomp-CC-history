@@ -6,7 +6,7 @@
     SWFRecompDocs/plans/session21-fanout-reports/w2-mixed-2-loadbytes-extract.patch
     SWFRecompDocs/plans/session21-fanout-reports/w2-mixed-report.md
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/w2-mixed` (branch `s21-w2-mixed`, base `1b7a987cf`). Nothing is
+Worktree: `.claude/worktrees/w2-mixed` (branch `s21-w2-mixed`, base `1b7a987cf`). Nothing is
 committed. Both patches are independent, and `git apply --check` is clean against main-tree master `6913e27a7`.
 
 | patch | files | row | before → after (both modes) |

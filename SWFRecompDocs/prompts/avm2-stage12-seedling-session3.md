@@ -118,7 +118,7 @@ the game out of the CI pass-rate metric (integration check, no trace oracle).
 SCRATCH=<your scratch dir>
 # 1) Recompile Seedling (~9s; ulimit -v 8388608):
 mkdir -p $SCRATCH/recomp && cd $SCRATCH/recomp
-cp /home/robert/CC/newgrounds/598977_Seedling.swf test.swf
+cp ~/CC/newgrounds/598977_Seedling.swf test.swf
 cp ~/CC/SWFRecomp-CC/ruffle-tests/_shared/config.toml .
 ulimit -v 8388608; ~/CC/SWFRecomp-CC/SWFRecomp/build/SWFRecomp config.toml
 # 2) Scratch test dir: test.swf + Recompiled* + a test.toml (num_frames=250 +

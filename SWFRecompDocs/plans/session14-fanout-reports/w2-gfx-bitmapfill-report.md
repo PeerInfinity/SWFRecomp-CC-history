@@ -1,7 +1,7 @@
 # w2-gfx-bitmapfill — repeating bitmap fills tile on the bitmap, not the layer
 
 **Session 14, wave 2, PIXEL axis. Implementation.**
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a6c8a37f88974d645`
+Worktree: `.claude/worktrees/agent-a6c8a37f88974d645`
 Base: `0a99be1a9`. Brief: `SWFRecompDocs/plans/session14-fanout-reports/wave1-gfx-bitmapfill.md`.
 Patch: `wave2/w2-gfx-bitmapfill.patch` (runtime only; 2 files).
 
@@ -302,8 +302,8 @@ watch, and §5.3's linear sampler is the lever if it lands short.
 ## 7. Reproduction
 
 ```bash
-WT=/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a6c8a37f88974d645
-export CCACHE_BASEDIR=/home/robert/CC CCACHE_NOHASHDIR=1 DAWN_INSTALL=$HOME/CC/dawn-install
+WT=$HOME/CC/SWFRecomp-CC/.claude/worktrees/agent-a6c8a37f88974d645
+export CCACHE_BASEDIR=$HOME/CC CCACHE_NOHASHDIR=1 DAWN_INSTALL=$HOME/CC/dawn-install
 python3 $WT/ruffle-tests/render_canary.py capture --label before \
     --tests $WT/wave2/canary_bitmapfill.txt --recompile -P 2 --timeout 1800
 git apply $WT/wave2/w2-gfx-bitmapfill.patch
@@ -317,7 +317,7 @@ Notes for whoever repeats this:
   `--recompile` on first use; `SWFRecomp/build` was copied from the main tree
   (runtime-only patch, no cmake rebuild needed). `--tests-dir` never pointed at
   the main tree.
-* `CCACHE_BASEDIR=/home/robert/CC` + `CCACHE_NOHASHDIR=1` is what makes a second
+* `CCACHE_BASEDIR=$HOME/CC` + `CCACHE_NOHASHDIR=1` is what makes a second
   leg affordable: without them every `(test, label)` build dir produces a unique
   `-ffile-prefix-map=` and the whole runtime misses ccache. With them the two
   legs share every object except `render_webgpu.o`. The machine was at load ~19

@@ -453,4 +453,4 @@ over-retention — it is not a shippable half.
 ### Files touched by this agent
 
 Only this report. No source edits, no commits. Scratch (throwaway):
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/3e4bf81b-3bd5-470b-9b99-7752ae37e567/scratchpad/bench.c`.
+`<scratchpad>/bench.c`.

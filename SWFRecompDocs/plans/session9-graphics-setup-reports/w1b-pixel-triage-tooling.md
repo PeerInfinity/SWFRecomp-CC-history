@@ -26,7 +26,7 @@ Prototype code and outputs:
 | `montage1.png`, `montage_focus.png` | the visual spot-checks cited below |
 
 Scratchpad root:
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/cb374bf0-0d85-4523-9681-fcf8428c75c3/scratchpad/`
+`<scratchpad>/`
 
 ---
 

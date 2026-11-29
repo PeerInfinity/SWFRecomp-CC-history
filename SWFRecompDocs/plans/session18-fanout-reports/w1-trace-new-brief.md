@@ -1,7 +1,7 @@
 # w1-trace-new — wave 1 diagnosis: NEW upstream AVM2 tests (arrived 2026-08-15..09-03), never diagnosed
 
 Read `BRIEFS_COMMON.md` first. Read-only: no source edits. Deliverable:
-`SWFRecompDocs/plans/session18-fanout-reports/w1-trace-new-report.md`. Scratch dir: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/w1-trace-new/`.
+`SWFRecompDocs/plans/session18-fanout-reports/w1-trace-new-report.md`. Scratch dir: `<scratchpad>/w1-trace-new/`.
 
 ## Your board (all `avm2` unless noted; exp/match = expected/matching lines at baseline)
 | test | exp | match | notes |

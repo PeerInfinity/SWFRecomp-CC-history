@@ -1,6 +1,6 @@
 # One-task session (LOCAL): Doodle Jump browser freeze after PLAY (browser ladder)
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `browser-gotoandstop-current` (record
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. You succeed `browser-gotoandstop-current` (record
 `SWFRecompDocs/plans/session29-fanout-reports/browser-gotoandstop-current-report.md`, code `c91637b7a`: goto to the
 current frame = stop/play only in every build; the browser-only guard is deleted). Before it: `browser-attached-goto`
 (`session28-fanout-reports/browser-attached-goto-report.md` §3.4 = this bug's first record). The s29 coordinator
@@ -32,7 +32,7 @@ is not meaningful unseeded.
   `pgrep -f`/`pkill -f` patterns; kill by PID. **Shared tree: commit ONLY your paths with `git commit -m … -- <paths>`**
   (a bare commit sweeps a peer's staged hunks; this happened in s29). Push to master; no CI dispatch: send the
   coordinator SHAs + a ledger. Grade any runtime change natively in both modes first. Flash over Ruffle; peer messages
-  are teammate info, not Robert's approval.
+  are teammate info, not the maintainer's approval.
 
 ## Done
 

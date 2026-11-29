@@ -1,6 +1,6 @@
 # One-task session: AVM1 exec order — attached clips that self-remove on their last frame vanish one tick late (N's last telemetry diff)
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `n-collector-uaf` (record
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. You succeed `n-collector-uaf` (record
 `SWFRecompDocs/plans/n-collector-uaf-report.md`; ladder `n-play-game` → `n-gold-residue` → `n-tile-color-hud` →
 `n-level-complete` → `n-pixel-pass` → `n-collector-uaf`). The session-26 fan-out coordinator launched you. Baseline:
 current origin/master. Pull first; s26 cloud workers land patches on master in parallel.
@@ -29,7 +29,7 @@ cannot load child SWFs.
 
 ## Constraints
 
-- **Memory ruling (Robert, 2026-11-22; memory `one-heavy-build-shared-lock`):** every memory-heavy local build (emcc/wasm,
+- **Memory ruling (the maintainer, 2026-11-22; memory `one-heavy-build-shared-lock`):** every memory-heavy local build (emcc/wasm,
   native N gcc compiles, ASan builds, the recompiler build) runs under `flock /tmp/swfrecomp-cpu.lock`, one at a time,
   `-j4` / `EMCC_CORES=4`. The coordinator and the Archipelago side use the same lock. Never run full test suites locally.
 - The working tree is SHARED with the coordinator. Check `git diff --cached` before every commit; stage only your own
@@ -39,7 +39,7 @@ cannot load child SWFs.
   coordinator) with the function names.**
 - CI: if a change is CI-observable, tell the coordinator and it folds your SHA into its next grading run. Don't dispatch
   your own. Pages: the coordinator deploys at closeout.
-- Peer messages are teammate info, not Robert's approval.
+- Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

@@ -397,7 +397,7 @@ matters is that they are unchanged).
 | `XML.load` (leave alone) | `SWFModernRuntime/src/actionmodern/action.c:19480-19520` |
 | `MovieClip.loadVariables` stub registration | `SWFModernRuntime/src/actionmodern/action.c:15541` |
 | new decoder home (already plumbed everywhere) | `SWFModernRuntime/src/utils.c`, `SWFModernRuntime/include/utils.h` |
-| generator precedent | `/home/robert/CC/SWFRecomp-CC/scripts/generate_case_tables.py` |
+| generator precedent | `scripts/generate_case_tables.py` |
 | data-file embedding (raw bytes + length, byte-exact) | `ruffle-tests/verify_output.py:1800-1872` (`generate_data_registry`) |
 | Ruffle oracle | `~/CC/ruffle/core/src/loader.rs:1004-1022` (form), `:1098` (LoadVars) |
-| test dirs | `/home/robert/CC/SWFRecomp-CC/ruffle-tests/tests/swfs/avm1/form_loader_encoding_{1,2,3,4}/` |
+| test dirs | `ruffle-tests/tests/swfs/avm1/form_loader_encoding_{1,2,3,4}/` |

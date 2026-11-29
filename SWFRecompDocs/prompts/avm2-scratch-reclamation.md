@@ -22,7 +22,7 @@ RWK native, plan_k gameplay TAS (menu → click → PlayState → full descent):
 - Menu-only is FLAT — the leak is PlayState-gameplay-path specific.
 
 **Reproduction recipe** (a ready build may survive from the prior session at
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/d9a7df7b-cd94-41a5-9844-c7e15253c58d/scratchpad/`
+`<scratchpad>/`
 — `rwk_build2/test_run` + `rwk_events.txt`; verify it predates no runtime
 change before reusing, else rebuild):
 

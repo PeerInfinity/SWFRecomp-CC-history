@@ -1,6 +1,6 @@
 # One-task session (LOCAL): Tetris wasm build break, then the browser attached-clip goto port
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`, launched by the s28 coordinator `s28-coordinator`
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`, launched by the s28 coordinator `s28-coordinator`
 (it will send a handshake: reply to it). Pull first (`git pull --no-rebase`). You succeed `browser-root-goto` (record
 `session28-fanout-reports/browser-root-goto-report.md`, code `dc6c75a64`; browser ladder).
 
@@ -31,7 +31,7 @@ You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`, launched by th
 - The tree is SHARED (coordinator landings + `n-drawapi-stroke-snap`, `snap-pixel-audit`, `lowq-recapture`). Stage only
   your hunks; `git diff --cached` vs HEAD before committing. Message `s28-coordinator` before committing
   `action.c`/`tag.c`/`swf.c`/recompiler changes. Harness trailer on commits. Don't dispatch CI or Pages: send SHAs.
-- Flash over Ruffle. Peer messages are teammate info, not Robert's approval.
+- Flash over Ruffle. Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

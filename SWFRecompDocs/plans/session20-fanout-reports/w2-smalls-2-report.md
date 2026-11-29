@@ -15,7 +15,7 @@ SWFModernRuntime/src/actionmodern/action.c      (patch 1 only)
 SWFModernRuntime/src/avm2/avm2_display.c        (patch 2 only)
 ```
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a9139ef58aa320aac`
+Worktree: `.claude/worktrees/agent-a9139ef58aa320aac`
 (branched from `edf5d1e1d`). Scratch, logs and saved actuals:
 `<scratchpad>/w2-smalls-2/` (`act/`, `f1_*.log`, `f2_*.log`, `f3_*.log`, `km.py`).
 

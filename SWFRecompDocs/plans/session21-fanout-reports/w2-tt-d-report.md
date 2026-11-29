@@ -4,7 +4,7 @@
 
 **Patch:** `SWFRecompDocs/plans/session21-fanout-reports/w2-tt-d.patch`. It is built on master
 `5fa5fa783` and `git apply --check`s clean on current main. The worktree is
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/w2-tt-d`, branch `s21-w2-tt-d`, and nothing is
+`.claude/worktrees/w2-tt-d`, branch `s21-w2-tt-d`, and nothing is
 committed.
 
 ## Verdict: +2 effective, all 4 mechanisms landed before the hour-2 checkpoint, 0 regressions

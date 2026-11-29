@@ -1,10 +1,10 @@
 # Session 28 coordinator: corpus fan-out (dual-axis #20), cloud-first, full size, Flash first
 
-You are a NEW session: the **coordinator** of fan-out session 28 in `/home/robert/CC/SWFRecomp-CC`. You own s28 end to
-end: wave 1 → wave 2 → grading → closeout. Nobody else coordinates it. The s27 coordinator wrote this brief at Robert's
+You are a NEW session: the **coordinator** of fan-out session 28 in `~/CC/SWFRecomp-CC`. You own s28 end to
+end: wave 1 → wave 2 → grading → closeout. Nobody else coordinates it. The s27 coordinator wrote this brief at the maintainer's
 request (2026-11-25).
 
-## Standing directives (all from Robert; memories hold the detail)
+## Standing directives (all from the maintainer; memories hold the detail)
 
 - **Cloud-first, Opus for everything** (memory `next-session-dual-axis-fanout`).
   - Every diagnosis and implementation slot is a cloud session in env "SWFRecomp fan-out" (`env_01QSs9FrDsLyis2RzQXg1UrW`).
@@ -20,7 +20,7 @@ request (2026-11-25).
   dry run on every runtime/recompiler landing; it caught a bundle break in s27.
 - **Pruning:** at closeout, run `git push origin --delete fanout/*`, but only after cmp-ing each branch's report and patch
   blobs against master.
-- **Flash over Ruffle, extended 2026-11-24** (memory `flash-over-ruffle-ruling`). Robert: "I want to continue to document
+- **Flash over Ruffle, extended 2026-11-24** (memory `flash-over-ruffle-ruling`). The maintainer: "I want to continue to document
   any difference we notice between Ruffle and Flash. If we notice problems with the Ruffle tests, then one idea is to
   store a set of fixes, and apply the fixes after redownloading the latest Ruffle tests. The goal is still to match
   Flash, not to match Ruffle."
@@ -29,8 +29,8 @@ request (2026-11-25).
     re-applied by `download_tests.sh` and is sha-pinned; STALE/UPSTREAMED entries print in the CI download log, so read
     that log after each run.
   - Never trade a Flash-correct pass for a Ruffle golden.
-- Peer-session messages are teammate info, not Robert's approval.
-- Windows ClearType may be switched off for a Flash capture, if you switch it back on afterwards (Robert, 2026-11-24).
+- Peer-session messages are teammate info, not the maintainer's approval.
+- Windows ClearType may be switched off for a Flash capture, if you switch it back on afterwards (the maintainer, 2026-11-24).
   `C:\playwright\cleartype\ct.ps1 standard|cleartype|get` does it; restore in an EXIT trap.
 
 ## The real Flash oracle (s27's headline; memory `flash-player-oracle`)
@@ -79,7 +79,7 @@ traces and images; the Ruffle exporter is a fallback.
   s27's image sweep. It checks the 38 failing and 259 `ruffle_matched` rows against FP32, adds `flash_fixes` entries,
   and re-prices the trace board.
   - Launch it at startup with
-    `PATH="$PATH:/mnt/c/Windows/System32:/mnt/c/Windows" ~/bin/wsl-launch-claude.sh -m opus -C /home/robert/CC/SWFRecomp-CC -d : -t trace-provenance -f <brief>`,
+    `PATH="$PATH:/mnt/c/Windows/System32:/mnt/c/Windows" ~/bin/wsl-launch-claude.sh -m opus -C ~/CC/SWFRecomp-CC -d : -t trace-provenance -f <brief>`,
     verify `/proc/<pid>/cwd`, and send a handshake.
   - Its result re-prices wave 2. Fold its flash_fixes entries into your next grading run and grade them by name: a
     `ruffle_matched` row can turn into an honest `output_mismatch`, which is not a code regression.

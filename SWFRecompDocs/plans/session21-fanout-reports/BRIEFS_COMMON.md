@@ -106,7 +106,7 @@ suites, no idle polling loops, no re-diagnosing what a prior report already prov
     (`git diff > file`, **plus every new file listed at the TOP of the report** — the
     coordinator stages by name and `git add -u` silently drops new files). Write deliverables
     under `SWFRecompDocs/plans/session21-fanout-reports/` in your tree AND copy them to
-    `/home/robert/CC/SWFRecomp-CC/SWFRecompDocs/plans/session21-fanout-reports/`. If the
+    `SWFRecompDocs/plans/session21-fanout-reports/`. If the
     isolation guard blocks the copy, state the worktree path prominently in your final message.
 12. Report format: lead with **GO/NO-GO verdicts and priced flips (test names)**, then
     mechanism, evidence, refutations, and (wave 2) exact patch scope plus tests run. **Every
@@ -118,7 +118,7 @@ suites, no idle polling loops, no re-diagnosing what a prior report already prov
     `test.toml` tolerance drift until proven otherwise.** A real render regression moves
     `max_diff`.
 15. Scratchpad root:
-    `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/95edbfc6-8c64-421c-a520-00c101a9b3ea/scratchpad/`.
+    `<scratchpad>/`.
     Create a **PRIVATE subdirectory named after your agent label** and keep everything in it —
     the scratchpad is shared by every agent this session and same-basename files collide.
 

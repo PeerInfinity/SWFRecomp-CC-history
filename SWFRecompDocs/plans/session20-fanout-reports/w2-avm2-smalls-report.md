@@ -1,6 +1,6 @@
 # w2-avm2-smalls — session 20 wave 2: rows 1+2 landed (+2 effective), row 3 REFUTED and dropped
 
-Worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/s20-avm2smalls`, branch `s20-avm2smalls`,
+Worktree `.claude/worktrees/s20-avm2smalls`, branch `s20-avm2smalls`,
 base `870b48fb9`. No commits, no pushes. All runs: no-graphics, **sequential**,
 `SWFRECOMP_COMPILE_TIMEOUT=2400`, `--verbose`, test dirs copied into the worktree's canonical
 suite paths and `--recompile`d on first use. Patches 1 and 2 are runtime-only, so the main tree's

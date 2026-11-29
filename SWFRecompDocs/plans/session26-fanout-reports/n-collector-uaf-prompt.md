@@ -1,6 +1,6 @@
 # One-task session: N retry collector use-after-free (minimize + fix), then browser EditText −2,−2 in attached clips
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `n-pixel-pass` (record
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. You succeed `n-pixel-pass` (record
 `SWFRecompDocs/plans/n-pixel-pass-report.md`; ladder `n-play-game` → `n-gold-residue` → `n-tile-color-hud` →
 `n-level-complete` → `n-pixel-pass`). The session-26 fan-out coordinator launched you. Baseline: current origin/master.
 Pull first; s26 cloud workers land patches on master in parallel.
@@ -26,7 +26,7 @@ for function, never for perf).
 
 ## Constraints
 
-- **Memory ruling (Robert, 2026-11-22; memory `one-heavy-build-shared-lock`):** every memory-heavy local build (emcc/wasm,
+- **Memory ruling (the maintainer, 2026-11-22; memory `one-heavy-build-shared-lock`):** every memory-heavy local build (emcc/wasm,
   native N gcc compiles, ASan builds, the recompiler build) runs under `flock /tmp/swfrecomp-cpu.lock`, one at a time,
   `-j4` / `EMCC_CORES=4`. The coordinator and the Archipelago side use the same lock. Never run full test suites locally.
 - The working tree is SHARED with the coordinator. Check `git diff --cached` before every commit; stage only your own
@@ -36,7 +36,7 @@ for function, never for perf).
   coordinator) with the function names.**
 - CI: if a change is CI-observable, tell the coordinator and it folds your SHA into its next grading run. Don't dispatch
   your own. Pages: the coordinator deploys at closeout.
-- Peer messages are teammate info, not Robert's approval.
+- Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

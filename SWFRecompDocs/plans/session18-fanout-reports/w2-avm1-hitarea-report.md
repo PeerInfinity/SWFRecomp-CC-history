@@ -1,7 +1,7 @@
 # w2-avm1-hitarea — wave-2 implementation report (AVM1 `MovieClip.hitArea`)
 
 Session 18, base `8f68a5fea`, isolated worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ae7b49dfde79ce599`. No commits, no pushes.
+`.claude/worktrees/agent-ae7b49dfde79ce599`. No commits, no pushes.
 All runs no-graphics unless marked, `SWFRECOMP_COMPILE_TIMEOUT=2400`, `--diff --verbose`, never
 more than 2 concurrent jobs. Logs: `<scratch>/w2-avm1-hitarea/`.
 
@@ -258,7 +258,7 @@ the same `hitTest(300, 400, true) -> false` line my run's diff reports. It is `M
 | `avm1/mouse_events` | pass | **pass** |
 | `avm1/drag_drop` | pass | **pass** |
 
-(Graphics needs `DAWN_INSTALL=/home/robert/CC/dawn-install` exported explicitly in a worktree —
+(Graphics needs `DAWN_INSTALL=$HOME/CC/dawn-install` exported explicitly in a worktree —
 `verify_output.py` otherwise looks for `<worktree-parent>/dawn-install`. Not a code issue, but it
 costs a wasted run if you forget.)
 

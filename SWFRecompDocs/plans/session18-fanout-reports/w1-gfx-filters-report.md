@@ -1,7 +1,7 @@
 # w1-gfx-filters — session 18, wave 1 (PIXEL axis, read-only diagnosis)
 
 Agent `w1-gfx-filters`. Main tree, HEAD `8f68a5fea`. **No source edits, no commits.**
-Scratch: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/w1-gfx-filters/`
+Scratch: `<scratchpad>/w1-gfx-filters/`
 Board of record: `wave0-image-board.md` + `<scratch>/image_triage.json`, images run
 `33857494837` at `659153865`. Prior diagnosis read first (and not re-derived):
 `session16-fanout-reports/w2-gfx-filters-report.md`,

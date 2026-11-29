@@ -259,7 +259,7 @@ data already on disk. Copy only the test dirs the agent will touch, into the
 worktree's own (gitignored) suite path:
 
 ```bash
-MAIN=/home/robert/CC/SWFRecomp-CC
+MAIN=$HOME/CC/SWFRecomp-CC
 WT=$(git rev-parse --show-toplevel)      # the agent's worktree
 
 # One test:
@@ -523,7 +523,7 @@ for this session):
 > (gitignored) suite path:
 >
 > ```bash
-> MAIN=/home/robert/CC/SWFRecomp-CC
+> MAIN=$HOME/CC/SWFRecomp-CC
 > WT=$(git rev-parse --show-toplevel)
 > SUITE=visual
 > mkdir -p "$WT/ruffle-tests/tests/swfs/$SUITE/filters"

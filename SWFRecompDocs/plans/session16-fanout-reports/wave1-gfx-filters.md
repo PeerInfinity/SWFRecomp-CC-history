@@ -3,7 +3,7 @@
 Session 16, wave 1 (read-only diagnosis; **nothing committed, no main-tree source
 edits**). Baseline `cd04f80b9`, grading run `31748059158` at `3db858cbc`.
 Working prototype lives in the throwaway worktree
-**`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/w1-gfx-filters`**
+**`.claude/worktrees/w1-gfx-filters`**
 (1 file, `SWFModernRuntime/src/avm2/avm2_display.c`, +148 incl. 8 lines of
 env-gated debug; diff also at
 `<scratchpad>/proto.diff`). Per the brief **no patch is delivered** — wave 2
@@ -411,7 +411,7 @@ attribute them.
 
 ## 10. Artifacts
 
-- Prototype worktree (kept): `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/w1-gfx-filters`
+- Prototype worktree (kept): `.claude/worktrees/w1-gfx-filters`
   — `SWFModernRuntime/src/avm2/avm2_display.c` +148 (8 of them env-gated
   `SWFR_FILT_DUMP` `fprintf`s that must NOT ship), plus the five test dirs it
   recompiled locally.

@@ -1,6 +1,6 @@
 # w2-taxonomy — wave-2 batches B4 (sealed-receiver error taxonomy) and B7 (string temporaries)
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a00c2194aaded4491`
+Worktree: `.claude/worktrees/agent-a00c2194aaded4491`
 Base: `b007ee50d` (master). Runtime-only; `SWFRecomp/build` copied from the main
 tree, no recompiler rebuild needed. No commits, no pushes.
 Patches (all three verified with `git apply --check` against a **pristine**

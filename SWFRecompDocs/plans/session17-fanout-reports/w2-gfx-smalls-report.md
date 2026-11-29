@@ -2,7 +2,7 @@
 ## P1 `BitmapData.copyPixels` un-premultiply · P2 AVM2 gradient ramp TRUNC · P3 (bonus) the AVM1 ramp twin
 
 **Agent:** `w2-gfx-smalls`, own worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a6edad2be4b494623`.
+`.claude/worktrees/agent-a6edad2be4b494623`.
 No commits, no pushes. Baseline: run `31877239992` @ `aeebf9ede`, pixels 338/569.
 
 ---

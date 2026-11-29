@@ -1,6 +1,6 @@
 # w2-stage3d-a — Stage3D phase A (AGAL + back buffer + present + composite), CPU raster route
 
-Worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a11f1664fd5f6406e`,
+Worktree `.claude/worktrees/agent-a11f1664fd5f6406e`,
 branched from master **`3cce6a1f7`**. Patch: `w2-stage3d-a.patch`, delivered beside this
 report. No commits, no pushes.
 

@@ -7,7 +7,7 @@
 - `ruffle-tests/tests/swfs/regression/avm1_attach_clipevent_enterframe/test.toml` (`num_frames = 5`)
 
 Patch: `w2-ef-attach.patch` (`git diff --binary` with the four new files intent-added, so `git apply`
-creates them too). Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ad05d983604e31032`.
+creates them too). Worktree: `.claude/worktrees/agent-ad05d983604e31032`.
 
 ## Verdict: **GO**. Priced flips: 0 corpus rows, +1 regression row
 

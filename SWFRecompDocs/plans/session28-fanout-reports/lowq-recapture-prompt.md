@@ -1,6 +1,6 @@
 # One-task session (LOCAL): recapture the LOW-quality swap table in Flash 32 and decide the lowq package
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`, launched by the s28 coordinator `s28-coordinator`
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`, launched by the s28 coordinator `s28-coordinator`
 (it will send a handshake: reply to it). Pull first (`git pull --no-rebase`).
 
 ## Why
@@ -38,7 +38,7 @@ the report flags `gradients/gradients` as a likely HIGH capture.
 - The tree is SHARED (coordinator landings + ladder sessions): never leave the lowq patch applied in the shared tree —
   use a scratch worktree (`git worktree add`) for the after-leg builds. Commit only your files, by name, with the
   harness trailer. No CI dispatch.
-- Flash over Ruffle. Peer messages are teammate info, not Robert's approval.
+- Flash over Ruffle. Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

@@ -256,7 +256,7 @@ formatting under the new rule ⇒ **no passing test's output can change.** The
 §12.3 "corpus-wide risk" premise is refuted.
 
 (Script kept at
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/…/scratchpad/tie.py` for the
+`<scratchpad>/tie.py` for the
 session; it is ~90 lines and trivially regenerable.)
 
 ## Proposed wave-2 scope

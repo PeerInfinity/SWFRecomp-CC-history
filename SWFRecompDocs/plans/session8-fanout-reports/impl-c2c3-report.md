@@ -1,6 +1,6 @@
 # Session 8 — wave 2, clusters C2 + C3
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-aaaa8697ea15755a8`
+Worktree: `.claude/worktrees/agent-aaaa8697ea15755a8`
 (branch `master` @ `1c7c23761`, no commits made).
 Patch: `scratchpad/wave2/c2c3.patch` (11 files, +355/−27).
 

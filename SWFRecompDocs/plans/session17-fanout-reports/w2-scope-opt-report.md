@@ -328,7 +328,7 @@ SWF_NO_SCOPE_CUT=1    SWFRecomp/build/SWFRecomp config.toml   # same-binary A/B 
 ```
 
 Scratchpad (drivers + raw logs):
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/ab0a66b8-f5eb-4947-8b92-d32ad2d435e1/scratchpad/w2scopeopt/`
+`<scratchpad>/w2scopeopt/`
 — `sweep_new.txt` (4493-row corpus sweep), `ab_diff.txt` (empty 139-test byte
 A/B), `baseline_headline.log` / `new2_headline.log`, `canaries_*.log`,
 `probe_out.txt`.

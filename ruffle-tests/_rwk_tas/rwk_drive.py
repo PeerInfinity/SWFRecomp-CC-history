@@ -8,7 +8,7 @@ One WAIT per tick; events for tick N go before the (N+1)th WAIT.
 """
 import os, subprocess, sys, shutil
 
-S = "/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/3723b0cd-94f4-4a46-bec2-939e57820ae3/scratchpad"
+S = os.environ.get("SCRATCH", "/tmp/rwk_tas")  # scratch dir (was a session scratchpad)
 BUILD = f"{S}/rwk_build"
 FRAMES = f"{S}/rwk_run"
 

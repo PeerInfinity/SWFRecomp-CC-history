@@ -1,6 +1,6 @@
 # One-task session (LOCAL): attached vs timeline natural-advance frame-script order (browser ladder)
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `browser-dj-freeze` (record
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. You succeed `browser-dj-freeze` (record
 `SWFRecompDocs/plans/session29-fanout-reports/browser-dj-freeze-report.md`, code `3fd694def`) and, before it,
 `browser-gotoandstop-current` (`c91637b7a`), which first saw this defect. The s29 coordinator `s29-coordinator`
 launched you and will send a handshake: reply to it. Pull first (`git pull --no-rebase`). Read memories

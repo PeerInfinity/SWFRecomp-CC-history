@@ -140,7 +140,7 @@ record the CI baseline you reached.
    plumbing — triage rather than build Loader); refresh
    STAGE7_CANDIDATES.txt statuses.
 5. **Seedling smoke**: `--check-abc` still clean, plus recompile
-   `/home/robert/CC/SeedlingArchipelagoInjector/Seedling.swf` far
+   `~/CC/SeedlingArchipelagoInjector/Seedling.swf` far
    enough to confirm the asset tables emit (282 bitmaps) without
    blowing up generated-code size or compile time. Not graded — just
    record findings in the memory for Stage 9.

@@ -1,6 +1,6 @@
 # w2-filters-snap-2 — AVM1 sprite children at DEPTH 0 were never drawn (lead F1)
 
-Agent `w2-filters-snap`. Worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/w2-filters-snap-2`
+Agent `w2-filters-snap`. Worktree `.claude/worktrees/w2-filters-snap-2`
 (branch `s21-w2-filters-snap-2`, based on master `cb31af254`). No commits.
 
 **Files delivered:**

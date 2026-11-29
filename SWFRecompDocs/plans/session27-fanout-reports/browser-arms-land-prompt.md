@@ -1,6 +1,6 @@
 # One-task session (LOCAL): land the browser-WASM AVM1 no-op arm fixes, verified in a real browser build
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`, launched by the s27 fan-out coordinator `s27-coordinator`
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`, launched by the s27 fan-out coordinator `s27-coordinator`
 (it will send a handshake: reply to it). This slot is LOCAL because it needs emsdk and a real browser-WASM build,
 which cloud workers lack. Pull first (`git pull --no-rebase`).
 
@@ -43,7 +43,7 @@ which cloud workers lack. Pull first (`git pull --no-rebase`).
   `action.c`/`tag.c` changes. Use the harness trailer on commits.
 - Don't dispatch CI or Pages: send the coordinator your SHA. It folds the change into its grading run and the s27 Pages
   deploy.
-- Flash over Ruffle. Peer messages are teammate info, not Robert's approval.
+- Flash over Ruffle. Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

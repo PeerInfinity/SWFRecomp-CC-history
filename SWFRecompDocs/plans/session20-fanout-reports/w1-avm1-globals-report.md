@@ -366,7 +366,7 @@ exactly, so no mode-parity or drift question arises in this family.
 | `global_proto_decls` | MISMATCH | 803 / 4497 / 3863 | ✓ |
 
 Scripts + saved actual outputs (read-only scratch, agent-namespaced):
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/2a334c23-46d3-40fc-a8f1-a77489de0fb1/scratchpad/w1-avm1-globals/`
+`<scratchpad>/w1-avm1-globals/`
 — `idx.py` (ours-vs-Ruffle diff-index sets via verify_output's own
 `_diff_indices`/`ruffle_subset_match`), `show.py` (content at each ours-only index),
 `setcmp.py` / `setcmp2.py` (block- and class-keyed property census), `b1.py` (the

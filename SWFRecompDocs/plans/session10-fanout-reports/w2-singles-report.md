@@ -1,6 +1,6 @@
 # w2-singles — wave-2 batches B2 / B3 / B6
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a4878af5fe2239f2a`
+Worktree: `.claude/worktrees/agent-a4878af5fe2239f2a`
 (base `b007ee50d`). Patch: `w2-singles.patch` (2 files, +137 / −26).
 No commits, no pushes. All runs are default no-graphics unless noted.
 

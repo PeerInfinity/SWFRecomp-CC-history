@@ -346,4 +346,4 @@ move a passing test from a false pass to a true pass.
 * CI mode: `graphics`, `categories=all` is sufficient — the change is AVM2
   runtime but not recompiler emission; `full` is optional insurance.
 * Scratch artifacts (per-test `--diff` logs and `--save-actual` captures) are in
-  `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/4887379b-7447-4810-a394-1c76f24b1248/scratchpad/`.
+  `<scratchpad>/`.

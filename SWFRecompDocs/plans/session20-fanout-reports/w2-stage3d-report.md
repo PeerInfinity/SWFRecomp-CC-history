@@ -23,7 +23,7 @@ brief warned — `w2-gfx-text-smalls` appends at EOF too. Resolved with `--3way`
 blocks; both sibling members (`avm2/edittext_autosize_height_dynamic`,
 `fonts/device_font_kerning`) and both of mine are present in the delivered file.
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/w1-stage3d`, branch
+Worktree: `.claude/worktrees/w1-stage3d`, branch
 `w1-stage3d-proto`, HEAD `8bf2d42ab`, working tree = the patch and nothing else.
 Scratch/logs: `<scratchpad>/w1-stage3d/` (`w2.log`, `w3.log`, `w4.log`, `w5.log`).
 

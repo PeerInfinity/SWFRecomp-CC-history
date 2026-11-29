@@ -409,7 +409,7 @@ NO-GO.** It carries the same 14 plus 27 SWF8-only lines: `filters` array identit
 ## 11. Evidence
 
 - Saved actual outputs and logs for all 13 rows:
-  `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/95edbfc6-8c64-421c-a520-00c101a9b3ea/scratchpad/w1-trace-tail/*.actual.txt`
+  `<scratchpad>/w1-trace-tail/*.actual.txt`
   and `*.log`.
 - `ooi.py` in the same directory computes the ours-only set with verify_output's own functions.
 - Prototype diffs: `exp_s4_order_plus_s3sim.diff` and `exp_button_empty_state.diff`. Experiment

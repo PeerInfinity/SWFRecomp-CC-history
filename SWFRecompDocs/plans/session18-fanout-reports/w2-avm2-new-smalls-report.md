@@ -1,6 +1,6 @@
 # w2-avm2-new-smalls — wave-2 implementation report
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a0e7b29d29fa7a6e9` (no commits, no pushes).
+Worktree: `.claude/worktrees/agent-a0e7b29d29fa7a6e9` (no commits, no pushes).
 Patch: `SWFRecompDocs/plans/session18-fanout-reports/w2-avm2-new-smalls.patch`.
 
 ## NEW FILES: none
@@ -73,7 +73,7 @@ GC string tests cover the new `Avm2String*` roots added for the Mouse registry.
 
 ### Graphics mode (the CI grading mode) — 4/4 PASS
 
-`--mode=graphics` (`DAWN_INSTALL=/home/robert/CC/dawn-install`; note the worktree default
+`--mode=graphics` (`DAWN_INSTALL=$HOME/CC/dawn-install`; note the worktree default
 resolves to a non-existent `.claude/worktrees/dawn-install`, so the env var is required
 here): `bitmapdata_copypixels_alpha_combine`, `flash_ui_mouse_cursor`, `primitive_keys`,
 `xml_duplicate_attribute` — all PASS, identical verdicts to no-graphics. No mode split.

@@ -56,7 +56,7 @@ resolving that question before investing in testing it).
 ## How to run the loop
 
 Per slice: write the brief to `SWFRecompDocs/prompts/<slug>-prompt.md`, commit it, launch
-with `~/bin/wsl-launch-claude.sh -m opus -C /home/robert/CC/SWFRecomp-CC -d : -t <label>
+with `~/bin/wsl-launch-claude.sh -m opus -C ~/CC/SWFRecomp-CC -d : -t <label>
 -f <prompt.md>` (prefix `PATH="$PATH:/mnt/c/Windows/System32:/mnt/c/Windows"` — `cmd.exe`
 is not on PATH in a Claude Code shell), verify the new session's `/proc/<pid>/cwd`, then
 **send the handshake** — a launch is not finished without it. Include the REPORT BACK

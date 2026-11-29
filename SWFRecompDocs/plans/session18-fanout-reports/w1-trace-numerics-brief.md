@@ -1,7 +1,7 @@
 # w1-trace-numerics — wave 1 diagnosis: AVM2 numerics / strings / sound / E4X / avmplus trace failures
 
 Read `BRIEFS_COMMON.md` first. Read-only: no source edits. Deliverable:
-`SWFRecompDocs/plans/session18-fanout-reports/w1-trace-numerics-report.md`. Scratch dir: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/w1-trace-numerics/`.
+`SWFRecompDocs/plans/session18-fanout-reports/w1-trace-numerics-report.md`. Scratch dir: `<scratchpad>/w1-trace-numerics/`.
 
 ## Your board (suite `avm2` unless noted)
 | test | exp | match | note |

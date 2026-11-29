@@ -1,7 +1,7 @@
 # w2-crossvm-legE — cross-VM hit test + AVM1 timers under AVM2 (session 17, wave 2)
 
 **Agent:** `w2-crossvm-legE` (wave-2).
-**Worktree:** `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ac72e1691286053ab`
+**Worktree:** `.claude/worktrees/agent-ac72e1691286053ab`
 **Base:** `88ebde665`; baseline statuses from run `31877239992` @ `aeebf9ede`.
 **Mode:** `--mode=graphics`, `-P 2`, `SWFRECOMP_COMPILE_TIMEOUT=2400`.
 **Patch:** `SWFRecompDocs/plans/session17-fanout-reports/w2-crossvm-legE.patch`

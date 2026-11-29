@@ -1,6 +1,6 @@
 # w2-gfx-text — wave 2: EditText render fixes (+4 pixel flips, 0 regressions)
 
-Isolated worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a6cb97b3937d0d7d0`,
+Isolated worktree `.claude/worktrees/agent-a6cb97b3937d0d7d0`,
 based on `master` @ `a90841295` (the worktree was created at `8f68a5fea`; I fast-forwarded it
 to current master so the patch applies on top of the seven landed session patches — the patch
 base IS `a90841295`). No commits, no pushes. Local Dawn at `~/CC/dawn-install`.

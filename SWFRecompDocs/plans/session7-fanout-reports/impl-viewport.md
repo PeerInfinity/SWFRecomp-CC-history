@@ -2,7 +2,7 @@
 
 Implements the 7-point plan in `reports/pixel-viewport.md`. Patch:
 `patches/viewport.patch` (13 files, +170/−17). Worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a60ee9d15b95c4e06`,
+`.claude/worktrees/agent-a60ee9d15b95c4e06`,
 nothing committed, nothing pushed.
 
 ## TL;DR

@@ -1,6 +1,6 @@
 # One-task session: N ragdoll thin strokes (Drawing-API strokes under a scaled clip), then the native residual
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `n-trap-stroke` (record
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. You succeed `n-trap-stroke` (record
 `SWFRecompDocs/plans/n-trap-stroke-report.md`, code `d70f2c0aa`; ladder `n-play-game` → … → `n-browser-pfx` →
 `n-trap-stroke`). The session-27 fan-out coordinator `s27-coordinator` launched you and will send a handshake: reply to
 it. Baseline: current origin/master. Pull first (`git pull --no-rebase`).
@@ -28,7 +28,7 @@ corners at 3/4, so use `WGPU_BACKEND=vulkan` for stroke goldens.
 
 ## Constraints
 
-- **Memory ruling (Robert; memory `one-heavy-build-shared-lock`):** every memory-heavy local build (emcc/wasm, native N
+- **Memory ruling (the maintainer; memory `one-heavy-build-shared-lock`):** every memory-heavy local build (emcc/wasm, native N
   gcc compiles, ASan builds, the recompiler build, exporter runs) runs under `flock /tmp/swfrecomp-cpu.lock`, one at a
   time, `-j4` / `EMCC_CORES=4`. Never run full test suites locally. A `flash-oracle` session and the s27 coordinator
   share this lock.
@@ -42,7 +42,7 @@ corners at 3/4, so use `WGPU_BACKEND=vulkan` for stroke goldens.
   `s27-coordinator` with the SHA, the change class and your expected image/trace moves. It folds your SHA into its
   next graphics/full/images grading run and sends you the by-name result. A browser-visible change also needs a Pages
   deploy; the coordinator owns that too.
-- Peer messages are teammate info, not Robert's approval.
+- Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

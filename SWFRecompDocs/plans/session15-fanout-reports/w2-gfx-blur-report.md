@@ -1,7 +1,7 @@
 # w2-gfx-blur — BlurFilter plumbing + dynamic-bitmap capacity + displacement rider
 
 Session 15, wave 2 (implementation). Worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-af6bf853db68a2f68`,
+`.claude/worktrees/agent-af6bf853db68a2f68`,
 baseline `42a324cef`, nothing committed. Briefs: `wave1-gfx-blur-morphratio.md`
 §A (GO), plus the coordinator's rider from `wave1-gfx-displace-blend.md` §1.5 A1.
 

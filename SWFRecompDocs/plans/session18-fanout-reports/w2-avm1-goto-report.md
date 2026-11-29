@@ -1,9 +1,9 @@
 # w2-avm1-goto — wave 2: G1 landed (+1 graphics-effective, mode parity CLOSED); rider = HOLD
 
 Session 18, base `8f68a5fea`, isolated worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-aa1d4ffbba7dfead6`. No commits, no pushes.
+`.claude/worktrees/agent-aa1d4ffbba7dfead6`. No commits, no pushes.
 All runs: `SWFRECOMP_COMPILE_TIMEOUT=2400`, `--diff --verbose`, at most 2 concurrent jobs,
-`DAWN_INSTALL=/home/robert/CC/dawn-install`. Logs/JSON:
+`DAWN_INSTALL=$HOME/CC/dawn-install`. Logs/JSON:
 `<scratch>/w2-avm1-goto/{before,after}_*.{log,json}`.
 
 ## NEW FILES (coordinator stages by name)

@@ -328,7 +328,7 @@ Patch: `SWFRecompDocs/plans/session11-fanout-reports/w2-quality-msaa.patch`
 ## 7. Merge risks
 
 **Verified: the patch applies cleanly to the already-merged master.** Dry-run
-`patch -p1` against the current `/home/robert/CC/SWFRecomp-CC` copies of both
+`patch -p1` against the current `~/CC/SWFRecomp-CC` copies of both
 files (which already contain the masks sibling's `render_webgpu.c` work and the
 two siblings' `verify_output.py` edits):
 

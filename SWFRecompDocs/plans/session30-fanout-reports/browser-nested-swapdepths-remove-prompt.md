@@ -1,6 +1,6 @@
 # One-task session (LOCAL): nested timeline child swapDepths + removeMovieClip survives (browser ladder, s30 #2)
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `browser-attach-child-early` (record
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. You succeed `browser-attach-child-early` (record
 `SWFRecompDocs/plans/session30-fanout-reports/browser-attach-child-early-report.md` §5, code `3944257a4`). The s30
 coordinator `s30-coordinator` launched you and will send a handshake: reply to it. Pull first (`git pull --no-rebase`).
 Read memories `browser-attached-timeline-shared-pump`, `browser-wasm-gate-inventory`, `browser-child-probe-harness`,
@@ -38,7 +38,7 @@ Read memories `browser-attached-timeline-shared-pump`, `browser-wasm-gate-invent
 - **File-adjacent cloud slot:** `w1-exec-order` (frame loops in `swf.c`/`swf_core.c`, `action_queue.c`, `tag.c`
   advance functions) is being implemented in the cloud now and will be landed by the coordinator. This slice is CI-visible (all builds): name every function you touch,
   stay out of the frame loops, and if you must touch `tag.c` keep to the display-list removal/depth paths.
-- Flash over Ruffle. Peer messages are teammate info, not Robert's approval.
+- Flash over Ruffle. Peer messages are teammate info, not the maintainer's approval.
 - The N procgen arc is CANCELLED: don't touch it.
 
 ## Done

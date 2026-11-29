@@ -1,6 +1,6 @@
 # One-task session (LOCAL): Flash's round-join/cap disc rule on snapped strokes (N ladder)
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `n-drawapi-stroke-snap` (record
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. You succeed `n-drawapi-stroke-snap` (record
 `SWFRecompDocs/plans/n-drawapi-stroke-snap-report.md`, code `e81d27317`; before it `n-stroke-snap` `09b2c9130`). The s28
 coordinator `s28-coordinator` launched you and will send a handshake: reply to it. Pull first (`git pull --no-rebase`).
 
@@ -22,7 +22,7 @@ outside the band, W=1 does not (predecessor's goal 3; an unsnapping attempt went
   `snap-pixel-audit`, `lowq-corner-rule`, `browser-attached-goto` share the CPU and harness; `lowq-corner-rule` and
   `snap-pixel-audit` may edit `render_webgpu.c` — coordinate before committing). Bracket `pgrep -f`/`pkill -f`; kill by
   PID. Shared tree: stage only your hunks, `git diff --cached` vs HEAD first. No CI dispatch: send SHAs. Flash over
-  Ruffle; peer messages are teammate info, not Robert's approval.
+  Ruffle; peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

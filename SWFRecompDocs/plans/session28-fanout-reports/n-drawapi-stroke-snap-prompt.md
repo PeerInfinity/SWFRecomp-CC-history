@@ -1,6 +1,6 @@
 # One-task session (LOCAL): Flash stroke snap for drawing-API strokes + the perf check the timeline snap owes
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `n-stroke-snap` (record
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. You succeed `n-stroke-snap` (record
 `SWFRecompDocs/plans/n-stroke-snap-report.md`, code `09b2c9130`, docs `ac3294c6b`; N ladder). The s28 coordinator
 `s28-coordinator` launched you and will send a handshake: reply to it. Pull first (`git pull --no-rebase`).
 
@@ -27,7 +27,7 @@ You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `n
 - Every heavy local build under `flock /tmp/swfrecomp-cpu.lock`, `-j4` / `EMCC_CORES=4`. Never run full suites locally.
   Bracket every `pgrep -f`/`pkill -f` pattern; kill by PID. The tree is SHARED: stage only your hunks.
 - Don't dispatch CI: send the coordinator your SHA; it grades in an images run. Flash over Ruffle; peer messages are
-  teammate info, not Robert's approval.
+  teammate info, not the maintainer's approval.
 
 ## Done
 

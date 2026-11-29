@@ -1,6 +1,6 @@
 # w2-trace-smalls — session 15, dual-axis fan-out #7 (WAVE 2, worktree)
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a3ad5ff9a1a5f6338`
+Worktree: `.claude/worktrees/agent-a3ad5ff9a1a5f6338`
 Base: `42a324cef`. Every flip/canary measured with `--mode=graphics` (the CI
 mode). The bug_483783 diagnosis is allocator-level and mode-independent.
 

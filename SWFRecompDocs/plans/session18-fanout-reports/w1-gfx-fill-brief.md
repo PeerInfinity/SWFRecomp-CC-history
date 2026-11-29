@@ -1,11 +1,11 @@
 # w1-gfx-fill — wave 1 diagnosis: pixel cluster `same_geometry_wrong_fill` (+ non-video `unrelated_content`, `global_color_shift`)
 
 Read `BRIEFS_COMMON.md` first. Read-only: no source edits. Deliverable:
-`SWFRecompDocs/plans/session18-fanout-reports/w1-gfx-fill-report.md`. Scratch dir: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/w1-gfx-fill/`.
+`SWFRecompDocs/plans/session18-fanout-reports/w1-gfx-fill-report.md`. Scratch dir: `<scratchpad>/w1-gfx-fill/`.
 
-Board: `wave0-image-board.md` + `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/image_triage.json` (rows carry `actual_png` /
-`expected_png` paths under `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/image-results/`; use
-`python3 scripts/image_triage.py --from-json /tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/image_triage.json --test <suite/test>`
+Board: `wave0-image-board.md` + `<scratchpad>/image_triage.json` (rows carry `actual_png` /
+`expected_png` paths under `<scratchpad>/image-results/`; use
+`python3 scripts/image_triage.py --from-json <scratchpad>/image_triage.json --test <suite/test>`
 to dump every feature of one test). Method doc: `SWFRecompDocs/plans/graphics-fanout-playbook.md`
 §2–§7 and §16 (last board). Prior gfx reports: `session17-fanout-reports/w2-gfx-*-report.md`.
 

@@ -1,7 +1,7 @@
 # A MovieClipLoader holder reports the loaded movie's frame counts
 
 **Date:** 2026-09-11 · **Arc:** Multi-SWF (loaded children)
-**Baseline:** `15f75a65f` · **Brief:** `/home/robert/.cache/wsl-launch-claude/run.eO2V80Qh/prompt.txt`
+**Baseline:** `15f75a65f` · **Brief:** `~/.cache/wsl-launch-claude/run.eO2V80Qh/prompt.txt`
 (kickoff committed in `15f75a65f`) · **Found in:**
 `SWFRecompDocs/status/browser-root-side-gaps.md` §6
 **Corpus baselines (read fresh off `origin/ruffle-test-results`):** graphics

@@ -3,7 +3,7 @@
 Read-only session. No source edits, no commits. Evidence is a mix of PNG forensics on the
 baseline image run (`65915386558b`, run `33857494837`) and **live gdb instrumentation of a
 locally built `--mode=graphics` binary at HEAD `8f68a5fea`** (`SWF_KEEP_BUILD_DIR`).
-Scratch: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/141dd0bc-70cb-4bc3-8c42-9434ad15df7a/scratchpad/w1-gfx-text/`.
+Scratch: `<scratchpad>/w1-gfx-text/`.
 
 ---
 

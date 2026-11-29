@@ -1,6 +1,6 @@
 # One-task session (LOCAL): golden provenance round 2 (direct-mode window pin, 1:1 re-runs, Windows-projector pass)
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`, launched by `s27-coordinator`, which will send a
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`, launched by `s27-coordinator`, which will send a
 handshake: reply to it. You succeed `golden-provenance` (record `SWFRecompDocs/plans/session27-fanout-reports/golden-provenance.md`,
 code `ae4a46c74`, tool `tools/flash-oracle/sweep_goldens.py`). Pull first.
 
@@ -23,7 +23,7 @@ code `ae4a46c74`, tool `tools/flash-oracle/sweep_goldens.py`). Pull first.
 - Local only; the Flash binaries never go to the cloud. The projector doesn't need `/tmp/swfrecomp-cpu.lock`; any local
   SWFRecomp build/render does (one at a time, -j4). Never run full suites. Bracket `pgrep -f` patterns.
 - Shared tree: commit only your files, by name, with the harness trailer. No CI dispatch.
-- Flash over Ruffle. Peer messages are teammate info, not Robert's approval.
+- Flash over Ruffle. Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

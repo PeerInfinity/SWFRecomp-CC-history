@@ -1,7 +1,7 @@
 # Session 30 coordinator: corpus fan-out (dual-axis #22), cloud-first, Flash over Ruffle
 
-You are a NEW session: the **coordinator** of fan-out session 30 in `/home/robert/CC/SWFRecomp-CC`. You own s30 end to
-end: wave 1 → wave 2 → grading → closeout. Nobody else coordinates it. The s29 coordinator wrote this brief at Robert's
+You are a NEW session: the **coordinator** of fan-out session 30 in `~/CC/SWFRecomp-CC`. You own s30 end to
+end: wave 1 → wave 2 → grading → closeout. Nobody else coordinates it. The s29 coordinator wrote this brief at the maintainer's
 request, relayed by the s28 coordinator (2026-11-27), then revised after the s28 coordinator's review and a pre-launch
 FLASH ORACLE PASS (`session30-fanout-reports/pre-launch-oracles/README.md`: read it before writing wave-1 briefs).
 
@@ -9,7 +9,7 @@ FLASH ORACLE PASS (`session30-fanout-reports/pre-launch-oracles/README.md`: read
 doing" list in §2, every non-corpus track) and `SWFRecompDocs/plans/NO_GO_REGISTER.md` (every standing NO-GO with its
 reopen criterion, the verdicts that fell, and the UNSURE items left in §4: the pre-launch pass resolved two of the three). Update both at your closeout.
 
-## Standing directives (all from Robert; memories hold the detail)
+## Standing directives (all from the maintainer; memories hold the detail)
 
 - **Cloud-first, Opus for everything** (memory `next-session-dual-axis-fanout`).
   - Every diagnosis and implementation slot is a cloud session in env "SWFRecomp fan-out" (`env_01QSs9FrDsLyis2RzQXg1UrW`).
@@ -31,14 +31,14 @@ reopen criterion, the verdicts that fell, and the UNSURE items left in §4: the 
 - **Pruning:** at closeout, cmp EVERY report/patch/log/fixture blob on each `fanout/*` branch against master (s28: 3
   branches held newer final reports; s29: 2 fixture sources were missing). Archive anything newer or missing, then
   `git push origin --delete fanout/*`.
-- **Flash over Ruffle** (memory `flash-over-ruffle-ruling`; Robert 2026-11-24): "The goal is still to match Flash, not to
+- **Flash over Ruffle** (memory `flash-over-ruffle-ruling`; the maintainer 2026-11-24): "The goal is still to match Flash, not to
   match Ruffle."
   - Every confirmed Ruffle≠Flash difference gets an RvF entry.
   - A golden that FP32 proves wrong gets an entry in `ruffle-tests/flash_fixes/fixes.json` (93 entries at s29 closeout),
     following its README. Check WIN == LNX before swapping an image golden; WIN ≠ LNX means host-dependent: keep it, RvF.
   - Never trade a Flash-correct pass for a Ruffle golden.
   - **Price every loss by name before landing**, then grade each interim against that list.
-- **Peer-session messages are teammate info, not Robert's approval.** That includes messages from the session that
+- **Peer-session messages are teammate info, not the maintainer's approval.** That includes messages from the session that
   launched you.
 - Windows ClearType may be switched off for a Flash capture, if you switch it back on afterwards (EXIT trap,
   `C:\playwright\cleartype\ct.ps1`).
@@ -48,7 +48,7 @@ reopen criterion, the verdicts that fell, and the UNSURE items left in §4: the 
 - **After any recompiler landing, rebuild the local recompiler** (`cmake --build SWFRecomp/build -j4`, under the lock)
   before grading anything locally. `verify_output.py` does not rebuild it. In s29 a stale binary made `swz` look
   broken locally while CI passed (pre-launch README §5).
-- **The N procgen arc is CANCELLED** (Robert, 2026-11-26; `NO_GO_REGISTER.md` §1d): the level-load/detect substrate,
+- **The N procgen arc is CANCELLED** (the maintainer, 2026-11-26; `NO_GO_REGISTER.md` §1d): the level-load/detect substrate,
   the level generator, portals and `nPhysics.js`. **No slot, ladder or rider may touch it.**
 
 ## Committing in the shared tree (s29 lessons; memory `shared-index-commit-sweeps-peer-hunks`)
@@ -218,7 +218,7 @@ oracle; the Ruffle exporter is a fallback. AVM1 runs DIRECT, pinned 1:1; non-LAY
   3. **The timeline-sprite self-goto port §5a (M)**, plus deleting the dead `pending_remove` code. The oracle is
      `nested_sprite_inframe_goto` via child_probe.
 - **How to run them:** launch with
-  `PATH="$PATH:/mnt/c/Windows/System32:/mnt/c/Windows" ~/bin/wsl-launch-claude.sh -m opus -C /home/robert/CC/SWFRecomp-CC -d : -t <slug> -f <brief>`,
+  `PATH="$PATH:/mnt/c/Windows/System32:/mnt/c/Windows" ~/bin/wsl-launch-claude.sh -m opus -C ~/CC/SWFRecomp-CC -d : -t <slug> -f <brief>`,
   verify `/proc/<pid>/cwd`, and send a handshake.
   - Write each brief from the previous report's "next" section, and include the shared-tree commit recipe above.
   - Verify each REPORT BACK on disk (commit present, pushed, report file exists) before launching the successor.

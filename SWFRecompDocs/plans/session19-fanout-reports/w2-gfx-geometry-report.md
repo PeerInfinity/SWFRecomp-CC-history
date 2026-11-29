@@ -9,7 +9,7 @@
 > real (pre-existing) EditText-border gap:
 > **`w2-gfx-geometry-4-caret-adjudication.md`**.
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a27b4023df67469a5` (base `e36bca73e`).
+Worktree: `.claude/worktrees/agent-a27b4023df67469a5` (base `e36bca73e`).
 No commits, no pushes. Everything below was measured in that worktree with the locally built
 recompiler, local Dawn, `--mode=graphics --images`, `SWFRECOMP_COMPILE_TIMEOUT=2400`, never more
 than two test processes at once. Scratch: `<scratch>/w2-gfx-geometry/`.

@@ -5,7 +5,7 @@
 
 Patch: `SWFRecompDocs/plans/session21-fanout-reports/w2-devicefont-a1.patch` (it is a `git diff` taken with the
 new header marked intent-to-add, so `git apply` creates it). Worktree:
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a984e8c2cb85bc74d` (base `263427d08`).
+`.claude/worktrees/agent-a984e8c2cb85bc74d` (base `263427d08`).
 
 ## Verdicts
 

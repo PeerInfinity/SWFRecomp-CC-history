@@ -446,7 +446,7 @@ will mis-scope it exactly the way s15's "no_render" brief would have.
 # APPENDIX — how to reproduce anything above
 
 Scratch artifacts (this session, not committed):
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/b9a79013-0abe-4a85-a932-4fb7420dc877/scratchpad/`
+`<scratchpad>/`
 
 - `image-results/` — extracted `origin/ruffle-image-results` at `30b85f3e7`
 - `board.json` / `board.md` — the raw triage board

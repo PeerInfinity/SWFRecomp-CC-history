@@ -1,7 +1,7 @@
 # w2-fuzz-triage — session 14 wave-2: `from_shumway/fuzz`, the 16 un-triaged rows
 
 **Agent:** wave-2 `fuzz-triage` (triage + implementation, isolated worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a796312c4cd7f7f36`).
+`.claude/worktrees/agent-a796312c4cd7f7f36`).
 **Base:** `0a99be1a9`. **Baseline audited:** CI run `31130292354` at `fb36ba110`
 (trace 4237 effective). **Board item:** wave1-board-audit §3.1 (T1, "up to +16,
 the biggest un-owned block in the corpus").

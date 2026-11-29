@@ -268,7 +268,7 @@ one piece without the others reintroduces the bugs. In particular:
 - Local Ruffle source: `~/CC/ruffle`
 - MTASC: `~/CC/mtasc/bin/mtasc`
 - Probe venv: `/tmp/pong-probe/venv` (activate then run)
-- Working dir: `/home/robert/CC/SWFRecomp-CC`
+- Working dir: `~/CC/SWFRecomp-CC`
 - Latest known-good probes:
   - DJ (cycling fixed, physics fires, buttons broken):
     `/tmp/dj-probe-defer/`

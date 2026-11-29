@@ -10,7 +10,7 @@ SWFRecompDocs/plans/session20-fanout-reports/w2-avm1-nearflips-3-ignore-prune.pa
 SWFRecompDocs/plans/session20-fanout-reports/w2-avm1-nearflips-4-imagetriage-wording.patch
 ```
 
-**Worktree:** `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-afc64f6e81dc579c3`
+**Worktree:** `.claude/worktrees/agent-afc64f6e81dc579c3`
 (branched from `master` @ `574207007`). Scratch: `<scratchpad>/w2-avm1-nearflips/`.
 
 **MODIFIED files (5, all four patches together reproduce the worktree byte-for-byte —

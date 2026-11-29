@@ -1,6 +1,6 @@
 # One-task session (LOCAL): fix the two LOW-model defects, then hand the coordinator a landable lowq package
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`, launched by the s28 coordinator `s28-coordinator`
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`, launched by the s28 coordinator `s28-coordinator`
 (it will send a handshake: reply to it). Pull first (`git pull --no-rebase`). You succeed `lowq-recapture` (report
 `session28-fanout-reports/lowq-recapture-report.md`, captures `lowq-recapture/`; its 33 flash_fixes are on branch
 `lowq-fixes` `d1180b580`, NOT master). The model is cloud slot `w2-lowq-sample-point`'s
@@ -30,7 +30,7 @@ You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`, launched by th
   `-P 2`; use a scratch `git worktree` (the shared tree has other sessions' edits; `render_webgpu.c` is also being
   edited by `n-drawapi-stroke-snap` and possibly `snap-pixel-audit` — message them if your patch must touch the same
   functions). Bracket every `pgrep -f`/`pkill -f` pattern. No CI dispatch. Flash over Ruffle; peer messages are
-  teammate info, not Robert's approval.
+  teammate info, not the maintainer's approval.
 
 ## Done
 

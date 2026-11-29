@@ -1,10 +1,10 @@
 # Session 26 coordinator: corpus fan-out (dual-axis #18), cloud-first, full size
 
-You are a NEW session: the **coordinator** of fan-out session 26 in `/home/robert/CC/SWFRecomp-CC`. The s25 coordinator
-(`swfrecomp-cc-0e`) handed this off on 2026-11-23 at Robert's direction ("please continue with that plan, including the
+You are a NEW session: the **coordinator** of fan-out session 26 in `~/CC/SWFRecomp-CC`. The s25 coordinator
+(`swfrecomp-cc-0e`) handed this off on 2026-11-23 at the maintainer's direction ("please continue with that plan, including the
 N slice"). You own s26 end to end: wave 1 → wave 2 → grading → closeout. Nobody else coordinates it.
 
-## Standing directives (all from Robert; memories hold the detail)
+## Standing directives (all from the maintainer; memories hold the detail)
 
 - **Cloud-first, Opus for everything** (memory `next-session-dual-axis-fanout`). Every diagnosis and implementation slot is
   a cloud session in env "SWFRecomp fan-out" (`env_01QSs9FrDsLyis2RzQXg1UrW`), launched with
@@ -21,7 +21,7 @@ N slice"). You own s26 end to end: wave 1 → wave 2 → grading → closeout. N
   ran (memory `pages-dry-run-is-not-a-deploy`).
 - `.claude/settings.local.json` allows `git push origin --delete fanout/*`. Prune at closeout only after `cmp`-ing each
   branch's report files against their archived copies on master.
-- Peer-session messages are teammate info, not Robert's approval.
+- Peer-session messages are teammate info, not the maintainer's approval.
 
 ## Read first
 
@@ -88,11 +88,11 @@ N slice"). You own s26 end to end: wave 1 → wave 2 → grading → closeout. N
 - Fixture goldens must come from an oracle outside SWFRecomp (memory `ruffle-exporter-oracle-limits`). Run the workers'
   LOCAL ORACLE REQUESTS yourself between waves and archive the outputs under `session26-fanout-reports/`.
 
-## The parallel N slice (Robert: "including the N slice")
+## The parallel N slice (the maintainer: "including the N slice")
 
 Launch it **when your wave 2 begins**, so it doesn't compete with your heaviest local checking. Brief:
 `SWFRecompDocs/plans/session26-fanout-reports/n-pixel-pass-prompt.md`. Launch procedure (memory `session-launch-protocol`):
-`PATH="$PATH:/mnt/c/Windows/System32:/mnt/c/Windows" ~/bin/wsl-launch-claude.sh -m opus -C /home/robert/CC/SWFRecomp-CC -d : -t n-pixel-pass -f <that file>`.
+`PATH="$PATH:/mnt/c/Windows/System32:/mnt/c/Windows" ~/bin/wsl-launch-claude.sh -m opus -C ~/CC/SWFRecomp-CC -d : -t n-pixel-pass -f <that file>`.
 Then verify `/proc/<pid>/cwd` and send the handshake by SendMessage to `n-pixel-pass`. It messages you before touching
 `tag.c`/`action.c`/`ng_shared.c`/`swf.c`, and asks you to fold CI-observable SHAs into your grading runs. Verify its REPORT
 BACK against disk. Then launch the next N slice its report names, under the self-advancing ladder, or stop if the

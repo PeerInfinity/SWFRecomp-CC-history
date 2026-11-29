@@ -41,7 +41,7 @@ acceptable is baking a constant without the evidence chain below.
    the 30.8/18.3 scoreboard numbers were partially intrinsified already.
 2. **Upstream ground truth.** Confirm each title's Flixel version from the
    decompiled `FlxG.as` version constants
-   (`/home/robert/CC/jpexs/output/{robotfishy,icecream}/scripts/org/flixel/`),
+   (`~/CC/jpexs/output/{robotfishy,icecream}/scripts/org/flixel/`),
    then clone upstream Flixel (github.com/AdamAtomic/flixel) and locate the
    2.21-line and 2.35-line source of FlxQuadTree/FlxList — anchor by diffing
    candidate revisions against RWK's clean 418-line decompile (known-good

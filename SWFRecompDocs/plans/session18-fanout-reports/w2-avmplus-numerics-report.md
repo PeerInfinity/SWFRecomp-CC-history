@@ -1,6 +1,6 @@
 # w2-avmplus-numerics — wave-2 report (session 18)
 
-Worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ac6a3f14ec9dbfac4`,
+Worktree `.claude/worktrees/agent-ac6a3f14ec9dbfac4`,
 rebased onto **`4722335a5`** (the worktree was created from `8f68a5fea`; I reset it to
 current master so the patch applies on top of the five landed session patches — including
 w2-avm2-new-smalls' `avm2_e4x.c` #1104 change, which is why `xml_duplicate_attribute`

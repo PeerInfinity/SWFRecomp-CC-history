@@ -1,6 +1,6 @@
 # w2-coerce — ONE AVM1 display-property coercion gate: SetMember / `with`-scope / SetVariable now agree with the SetProperty opcode
 
-**Worktree**: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a4f0acd56be3a70d3`
+**Worktree**: `.claude/worktrees/agent-a4f0acd56be3a70d3`
 **Base**: `ff94b2338` (the worktree's actual base — a docs-only commit on top of
 the brief's `4b05de6ef`; `action.c` is byte-identical at both).
 **Sibling collision**: none. Only `SWFModernRuntime/src/actionmodern/action.c` is

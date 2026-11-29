@@ -4,7 +4,7 @@
 **Baseline:** HEAD `cd04f80b9`; grading run `31748059158` at `3db858cbc`
 (graphics / full / images=true).
 **Probe worktree (scratch, detached, NOT for merging as-is):**
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/b9a79013-0abe-4a85-a932-4fb7420dc877/scratchpad/wt-avm1child`
+`<scratchpad>/wt-avm1child`
 **Probe patch (86 lines, measured, three legs):**
 `SWFRecompDocs/plans/session16-fanout-reports/wave1-avm1-child-probe.patch`
 (no new files; touches `SWFModernRuntime/src/actionmodern/action.c` and

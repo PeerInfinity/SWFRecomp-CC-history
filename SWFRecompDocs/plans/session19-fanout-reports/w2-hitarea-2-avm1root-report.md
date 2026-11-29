@@ -3,7 +3,7 @@
 Follow-up to `w2-hitarea-report.md` / commit `8072df940`. Branched from **CURRENT master
 `304bb4df4`** (which contains `8072df940` plus the unrelated SWF4 coercion gate `abb3faee3`
 and the merged results). Worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a56288bb3a7a1f23a`. No commits, no pushes.
+`.claude/worktrees/agent-a56288bb3a7a1f23a`. No commits, no pushes.
 Logs: `<scratchpad>/w2-hitarea/*2_*.log`, saved raw outputs in `<scratchpad>/w2-hitarea/a2_*/`.
 
 ## NEW files (coordinator stages by name)

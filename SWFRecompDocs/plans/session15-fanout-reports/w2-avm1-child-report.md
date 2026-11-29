@@ -1,7 +1,7 @@
 # w2-avm1-child — AVM1 child under an AVM2 parent (dual-VM), session 15 wave 2
 
 **Agent:** `w2-avm1-child`, wave-2 implementation, isolated worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a787e37019857b0c4`.
+`.claude/worktrees/agent-a787e37019857b0c4`.
 **Patch:** `w2-avm1-child.patch` in that worktree.
 **Baseline:** `42a324cef`, CI run `31647430265` (graphics / full), per-suite
 `results_graphics.json` merged at `b15b9cbdf`.

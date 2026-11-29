@@ -87,14 +87,14 @@ efficient: no full suites, no idle polling loops, no re-diagnosing what a prior 
 10. Deliverable = a report file named in your brief. Wave 2 also delivers a patch
     (`git diff > file`, plus new files listed at the top of the report). Write deliverables under
     `SWFRecompDocs/plans/session19-fanout-reports/` in your tree, and ALSO copy them to
-    `/home/robert/CC/SWFRecomp-CC/SWFRecompDocs/plans/session19-fanout-reports/`. If the isolation
+    `SWFRecompDocs/plans/session19-fanout-reports/`. If the isolation
     guard blocks the copy, state the worktree path prominently in your final message.
 11. Report format: lead with GO/NO-GO verdicts and priced flips (test names), then mechanism,
     evidence, refutations, and (wave 2) exact patch scope plus tests run. Every HOLD/NO-GO must
     name its completion mechanism. Close with a "new unclaimed leads" section.
 12. Upstream drift: a changed expected-line total, or a test dir on disk but absent from
     `_results/results_graphics.json`, is upstream movement, not a regression. Name it.
-13. Scratchpad root: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/ed45c93d-c950-4337-9a9c-c19db4d81e44/scratchpad/`.
+13. Scratchpad root: `<scratchpad>/`.
     Create a PRIVATE subdirectory named after your agent label and keep everything in it (the
     scratchpad is shared by every agent in this session; same-basename files collide).
 

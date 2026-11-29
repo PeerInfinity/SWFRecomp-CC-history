@@ -1,6 +1,6 @@
 # w2-loaders — session 19 wave 2: the three GO items from `w1-loaders-report.md`
 
-Worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a6bd1c9f0084e76da`, branch
+Worktree `.claude/worktrees/agent-a6bd1c9f0084e76da`, branch
 `worktree-agent-af491cbcaed487092`, base `e36bca73e`. No commits, no pushes. Three independent
 patches, each of which applies to a clean `e36bca73e` on its own and to the others in any order
 (verified: 1→2→3 and 3→2→1 both apply clean).

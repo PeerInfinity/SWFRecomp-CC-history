@@ -1,6 +1,6 @@
 # One-task session (LOCAL): trace-golden provenance sweep against real Flash Player 32
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. It runs before or alongside session-28 wave 1. Your
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. It runs before or alongside session-28 wave 1. Your
 launcher sends a handshake: reply to it. Pull first (`git pull --no-rebase`).
 
 ## Why
@@ -9,7 +9,7 @@ s27 checked every Ruffle **image** golden against real Flash Player 32 (`session
 255 of 596 Flash). The **trace** goldens (`output.txt`) have never been checked that way, and s27 showed why they need
 to be. gnash `action_execution_order_test12` was booked "Flash-ward" because our output equals the FP9 golden. Flash 32
 prints the graded FP10 golden byte for byte (`session27-fanout-reports/flash-oracle-captures/action_execution_order_test12/`),
-so the row was a real gap. Robert's rulings (memory `flash-over-ruffle-ruling`): match Flash, not Ruffle; document every
+so the row was a real gap. The maintainer's rulings (memory `flash-over-ruffle-ruling`): match Flash, not Ruffle; document every
 Ruffle≠Flash difference; fix bad Ruffle goldens through the stored fix set (`ruffle-tests/flash_fixes/`).
 
 ## Task
@@ -56,7 +56,7 @@ For each row record:
 - Bracket every `pgrep -f`/`pkill -f` pattern, or a wait loop matches itself; kill by PID.
 - The tree is SHARED with the s28 coordinator and the ladder sessions. Commit only your own files, by name, with the
   harness trailer. No CI dispatch. Message the coordinator before you add flash_fixes entries if it is mid-grading.
-- Flash over Ruffle. Peer messages are teammate info, not Robert's approval.
+- Flash over Ruffle. Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

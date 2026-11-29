@@ -1,6 +1,6 @@
 # w2-acid-filter — session 21, wave 2
 
-Agent `w2-acid-filter`. Worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/w2-acid-filter`
+Agent `w2-acid-filter`. Worktree `.claude/worktrees/w2-acid-filter`
 (branch `s21-w2-acid-filter`, based on master `b57ecb2f3`). No commits.
 
 **Files delivered:**

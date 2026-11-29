@@ -1,6 +1,6 @@
 # w2-avm1-events — wave-2 implementation report
 
-Worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-aa2477bb253c4c74d`, branched at
+Worktree `.claude/worktrees/agent-aa2477bb253c4c74d`, branched at
 `e36bca73e`. No commits, no pushes. All runs single-test, `SWFRECOMP_COMPILE_TIMEOUT=2400`,
 two sequential streams (never more than 2 concurrent). Logs:
 `<scratchpad>/w2-avm1-events/` (`{A,B,C,D,E,F}_*.log`, `*.summary`).
@@ -22,7 +22,7 @@ two sequential streams (never more than 2 concurrent). Logs:
   `SWFRecompDocs/plans/session19-fanout-reports/w2-avm1-events-2-fixture/` in the MAIN tree
   (see its `PLACEMENT.txt`); move them to the path above before staging. They also exist in
   place in the worktree at
-  `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-aa2477bb253c4c74d/ruffle-tests/tests/swfs/regression/ctor_before_first_call_locals/`.
+  `.claude/worktrees/agent-aa2477bb253c4c74d/ruffle-tests/tests/swfs/regression/ctor_before_first_call_locals/`.
 
 Both patches reverse-apply cleanly and are independent (disjoint hunks); apply patch 1 then
 patch 2, or either alone.

@@ -1,6 +1,6 @@
 # impl-fonts — child-movie font tables (TASK A steps 1 + 2)
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-af39d603f5f670ff2`
+Worktree: `.claude/worktrees/agent-af39d603f5f670ff2`
 Patch: `../patches/fonts.patch` (runtime-only, 3 files, +117/−6)
 Base: `master` @ `46dcf3a06`. Nothing committed, nothing pushed.
 

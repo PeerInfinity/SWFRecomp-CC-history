@@ -1,6 +1,6 @@
 # Fonts scoping + uncaught-error re-land re-measurement
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ac64f04cc32d4e748`
+Worktree: `.claude/worktrees/agent-ac64f04cc32d4e748`
 Base commit: `46dcf3a06` (docs: polish session 6 closeout — 4129/4422).
 Nothing committed, nothing pushed. Local experimental state only.
 
@@ -420,7 +420,7 @@ Neither is a precondition for the bundle being net-positive.
 ## B.6 Worktree state (nothing committed, nothing pushed)
 
 - `git revert -n ac2325c6f` is **staged but uncommitted** in
-  `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ac64f04cc32d4e748`
+  `.claude/worktrees/agent-ac64f04cc32d4e748`
   (`avm2_error.c` +17, `avm2_function.c` +18).
 - `SWFRecomp/build/` was configured and built there (fresh worktree).
 - The specific test fixtures used were copied in from the main checkout

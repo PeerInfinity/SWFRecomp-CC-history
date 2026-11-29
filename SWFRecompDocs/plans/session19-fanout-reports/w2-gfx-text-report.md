@@ -1,6 +1,6 @@
 # w2-gfx-text — wave-2 implementation: at-point probes, glyph offset order, auto_size border corner
 
-Worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a275fac2f5148a572` at `e36bca73e`.
+Worktree `.claude/worktrees/agent-a275fac2f5148a572` at `e36bca73e`.
 No commits, no pushes. Scratch: `<scratchpad>/w2-gfx-text/`.
 
 ## 0. Deliverables

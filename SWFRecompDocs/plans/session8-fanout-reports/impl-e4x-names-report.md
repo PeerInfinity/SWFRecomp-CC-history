@@ -1,6 +1,6 @@
 # Session 8 · Wave 2 · Cluster C1 — "E4X: the three parts of a name"
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a5ded442df06952b6`
+Worktree: `.claude/worktrees/agent-a5ded442df06952b6`
 Patch: `scratchpad/wave2/e4x-names.patch` (runtime only — no recompiler rebuild)
 Files touched: `SWFModernRuntime/src/avm2/avm2_ops.c`, `SWFModernRuntime/src/avm2/avm2_xml.c`
 (deliberately NOT `avm2_e4x.c` / `avm2_nsqname.c` — the sibling name-validity

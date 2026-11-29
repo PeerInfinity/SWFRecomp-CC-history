@@ -1,14 +1,14 @@
 # Session 29 coordinator: corpus fan-out (dual-axis #21), cloud-first, Flash over Ruffle
 
-You are a NEW session: the **coordinator** of fan-out session 29 in `/home/robert/CC/SWFRecomp-CC`. You own s29 end to
-end: wave 1 → wave 2 → grading → closeout. Nobody else coordinates it. The s28 coordinator wrote this brief at Robert's
+You are a NEW session: the **coordinator** of fan-out session 29 in `~/CC/SWFRecomp-CC`. You own s29 end to
+end: wave 1 → wave 2 → grading → closeout. Nobody else coordinates it. The s28 coordinator wrote this brief at the maintainer's
 request (2026-11-26).
 
 **Project state first:** read `SWFRecompDocs/plans/PROJECT_STATE.md` (where the project stands, what is still
 worth doing, every non-corpus track) and `SWFRecompDocs/plans/NO_GO_REGISTER.md` (every standing NO-GO with its
 reopen criterion, the verdicts that fell, and 12 UNSURE items). Update both at your closeout.
 
-## Standing directives (all from Robert; memories hold the detail)
+## Standing directives (all from the maintainer; memories hold the detail)
 
 - **Cloud-first, Opus for everything** (memory `next-session-dual-axis-fanout`).
   - Every diagnosis and implementation slot is a cloud session in env "SWFRecomp fan-out" (`env_01QSs9FrDsLyis2RzQXg1UrW`).
@@ -27,7 +27,7 @@ reopen criterion, the verdicts that fell, and 12 UNSURE items). Update both at y
 - **Pruning:** at closeout, cmp EVERY report/patch/log blob on each `fanout/*` branch against master (not just the names:
   in s28, 3 branches held final reports newer than master's interim copies). Archive anything newer or missing, then
   `git push origin --delete fanout/*`.
-- **Flash over Ruffle** (memory `flash-over-ruffle-ruling`; Robert 2026-11-24): "The goal is still to match Flash, not to
+- **Flash over Ruffle** (memory `flash-over-ruffle-ruling`; the maintainer 2026-11-24): "The goal is still to match Flash, not to
   match Ruffle."
   - Every confirmed Ruffle≠Flash difference gets an RvF entry.
   - A golden that FP32 proves wrong gets an entry in `ruffle-tests/flash_fixes/fixes.json` (62 entries at s28 closeout),
@@ -35,7 +35,7 @@ reopen criterion, the verdicts that fell, and 12 UNSURE items). Update both at y
   - Never trade a Flash-correct pass for a Ruffle golden.
   - A Flash model may lose Ruffle-golden rows: **price every loss by name before landing**, then grade the interim
     against that list (s28: interim #6 = the lowq §6 ledger exactly).
-- Peer-session messages are teammate info, not Robert's approval.
+- Peer-session messages are teammate info, not the maintainer's approval.
 - Windows ClearType may be switched off for a Flash capture, if you switch it back on afterwards (EXIT trap,
   `C:\playwright\cleartype\ct.ps1`).
 - Flash binaries never leave this machine; cloud workers write LOCAL ORACLE REQUESTS, which you run between waves.
@@ -153,7 +153,7 @@ real gaps unless a disposition says otherwise):
      `nested_sprite_inframe_goto` via child_probe. Ride-alongs: delete the dead `pending_remove` code; measure
      `graphics_stubs.c` Group 1.
 - **How to run them:** launch with
-  `PATH="$PATH:/mnt/c/Windows/System32:/mnt/c/Windows" ~/bin/wsl-launch-claude.sh -m opus -C /home/robert/CC/SWFRecomp-CC -d : -t <slug> -f <brief>`,
+  `PATH="$PATH:/mnt/c/Windows/System32:/mnt/c/Windows" ~/bin/wsl-launch-claude.sh -m opus -C ~/CC/SWFRecomp-CC -d : -t <slug> -f <brief>`,
   verify `/proc/<pid>/cwd`, and send a handshake. Write each brief from the previous report's "next" section. Verify
   each REPORT BACK on disk before launching the successor. Grade a new browser fixture natively in both modes first.
   Every browser link must pass `-Wl,--fatal-warnings`.

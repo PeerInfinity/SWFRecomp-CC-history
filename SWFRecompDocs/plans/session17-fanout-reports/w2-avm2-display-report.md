@@ -1,7 +1,7 @@
 # w2-avm2-display — session 17 wave-2 report
 
 **Agent:** `w2-avm2-display`. Worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-acf15cf558cf11d5d`.
+`.claude/worktrees/agent-acf15cf558cf11d5d`.
 Baseline HEAD `88ebde665`; grading run `31877239992` at `aeebf9ede`
 (trace 4317/4453 effective, pixels 338/569).
 All measurements `verify_output.py --mode=graphics --diff --verbose`,

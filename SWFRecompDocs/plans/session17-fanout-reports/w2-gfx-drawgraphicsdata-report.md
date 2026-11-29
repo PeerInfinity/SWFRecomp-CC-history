@@ -1,7 +1,7 @@
 # w2-gfx-drawgraphicsdata — `Graphics.drawGraphicsData` + `lineBitmapStyle`
 
 **Session 17, wave 2 (PIXEL axis). Worktree:**
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a9ac135756f7ae47d`
+`.claude/worktrees/agent-a9ac135756f7ae47d`
 
 ## NEW FILES (stage these by name — `git add -u` will drop them)
 

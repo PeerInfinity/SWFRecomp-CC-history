@@ -1,7 +1,7 @@
 # Session 17 · wave 2 · T4 `all_classes/events` — implementation report
 
 **Agent:** `w2-all-classes-events` (worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a0fd280ab98c26b00`).
+`.claude/worktrees/agent-a0fd280ab98c26b00`).
 **Base:** `88ebde665`. **Briefs of record:** `wave1-trace-board.md` §T4 +
 `wave1-trace-board.leads.json` `T4-all-classes-events`; method of record =
 `session16-fanout-reports/w2-all-classes-display-report.md`.

@@ -2,7 +2,7 @@
 
 **New files:** none. The patch only modifies tracked files, so `git apply` + `git add -u` is enough.
 Deliverables: `w2-removed-scope.patch` and this report.
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a13d0a46a8c6887e4`. It was rebased onto
+Worktree: `.claude/worktrees/agent-a13d0a46a8c6887e4`. It was rebased onto
 master `0fd566061`, which includes `7c91e4727`, and every result below was re-run on the rebased tree.
 
 ## Verdict: GO, +1 trace (`avm1/removed_clip_function_scope`), 0 regressions

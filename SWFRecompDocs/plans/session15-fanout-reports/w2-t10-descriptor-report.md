@@ -1,7 +1,7 @@
 # Session 15 · wave 2 · T10 `playerglobal-descriptor` — implementation report
 
 **Agent:** `w2-t10-descriptor`, worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ac40f187a7e1a0d31`
+`.claude/worktrees/agent-ac40f187a7e1a0d31`
 (branched from `42a324cef`).
 **Brief:** `SESSION15/wave1-t10-descriptor.md` §3, slices 1–5.
 **Deliverable patch:** `w2-t10-descriptor.patch` (worktree root).

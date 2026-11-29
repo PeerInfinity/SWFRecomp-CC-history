@@ -9,8 +9,8 @@
 - Session-16 reports (prior diagnosis of record): `SWFRecompDocs/plans/session16-fanout-reports/`
   (s15 in `session15-fanout-reports/`). Read the report for your lead's family before starting.
 - Deliverables go under `SWFRecompDocs/plans/session17-fanout-reports/` (worktree copy AND
-  main-tree copy at `/home/robert/CC/SWFRecomp-CC/SWFRecompDocs/plans/session17-fanout-reports/`).
-- Scratchpad root: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/ab0a66b8-f5eb-4947-8b92-d32ad2d435e1/scratchpad/`
+  main-tree copy at `SWFRecompDocs/plans/session17-fanout-reports/`).
+- Scratchpad root: `<scratchpad>/`
   — create a PRIVATE subdirectory named after your agent id and keep everything in it.
 - Model note: you run on Opus; be efficient — no full suites, no idle polling loops.
 
@@ -38,7 +38,7 @@
 8. Deliverable = a report file named in your brief. Wave-2 also delivers a patch
    (`git diff > file`). Write deliverables inside your worktree under
    `SWFRecompDocs/plans/session17-fanout-reports/` and ALSO try to copy them to the main
-   tree at `/home/robert/CC/SWFRecomp-CC/SWFRecompDocs/plans/session17-fanout-reports/`;
+   tree at `SWFRecompDocs/plans/session17-fanout-reports/`;
    if the isolation guard blocks the copy, state the worktree path prominently in your
    final message.
 9. Report format: lead with GO/NO-GO verdicts and priced flips (test names), then

@@ -1,6 +1,6 @@
 # One-task session: N browser particle self-removal 2 ticks late, then the level 1 route, then the trap-switch colour
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `n-gold-streaks` (record
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. You succeed `n-gold-streaks` (record
 `SWFRecompDocs/plans/n-gold-streaks-report.md`; ladder `n-play-game` → `n-gold-residue` → `n-tile-color-hud` →
 `n-level-complete` → `n-pixel-pass` → `n-collector-uaf` → `n-exec-order` → `n-levels` → `n-gold-streaks`). The
 session-26 fan-out coordinator launched you; it is in closeout and may be gone by the time you finish (then skip REPORT
@@ -29,7 +29,7 @@ Tooling notes: memory `n-play-game-click`; n_drive README (`TRACKGOLD`, START_LE
 
 ## Constraints
 
-- **Memory ruling (Robert, 2026-11-22; memory `one-heavy-build-shared-lock`):** every memory-heavy local build (emcc/wasm,
+- **Memory ruling (the maintainer, 2026-11-22; memory `one-heavy-build-shared-lock`):** every memory-heavy local build (emcc/wasm,
   native N gcc compiles, ASan builds, the recompiler build) runs under `flock /tmp/swfrecomp-cpu.lock`, one at a time,
   `-j4` / `EMCC_CORES=4`. Never run full test suites locally.
 - The working tree is SHARED with the coordinator. Check `git diff --cached` before every commit; stage only your own
@@ -41,7 +41,7 @@ Tooling notes: memory `n-play-game-click`; n_drive README (`TRACKGOLD`, START_LE
   dispatch `ruffle-tests.yml` graphics `categories=full` yourself and grade it by name (`scripts/corpus_status_diff.py`).
   A browser-only change also needs the Pages deploy (`gh workflow run deploy-pages.yml --ref master`, confirm the Deploy
   step ran).
-- Peer messages are teammate info, not Robert's approval.
+- Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

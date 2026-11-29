@@ -1,6 +1,6 @@
 # Wave-2 — `flash.utils.escapeMultiByte`/`unescapeMultiByte` + `flash.net.URLVariables(str)`/`decode()`
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a278ee4498f6c0f80`
+Worktree: `.claude/worktrees/agent-a278ee4498f6c0f80`
 Base: `1c7c23761`. Runtime-only change (no recompiler rebuild needed).
 Patch: `.../scratchpad/wave2/urlvars.patch` (3 files, +272 / -23).
 

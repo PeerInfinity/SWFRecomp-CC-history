@@ -1,6 +1,6 @@
 # One-task session (LOCAL): browser timeline-sprite self-goto port + dead pending_remove code (browser ladder, s30 #3)
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `browser-nested-swapdepths-remove` (record
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. You succeed `browser-nested-swapdepths-remove` (record
 `SWFRecompDocs/plans/session30-fanout-reports/browser-nested-swapdepths-remove-report.md` §7, code `92f7d5e8a`). The s30
 coordinator `s30-coordinator` launched you and will send a handshake: reply to it. Pull first (`git pull --no-rebase`).
 Read memories `browser-attached-timeline-shared-pump`, `browser-wasm-gate-inventory`, `browser-child-probe-harness`,
@@ -41,7 +41,7 @@ Read memories `browser-attached-timeline-shared-pump`, `browser-wasm-gate-invent
      `git add`. Never `git add -A` / `commit -a`.
   3. **Never `git commit -- <paths>`**. Check `git diff --cached --name-only` = your list, then plain `git commit`.
   4. Push to master. No CI dispatch: send SHAs + a ledger in your report.
-- Name every function you touch. Flash over Ruffle. Peer messages are teammate info, not Robert's approval.
+- Name every function you touch. Flash over Ruffle. Peer messages are teammate info, not the maintainer's approval.
 - The N procgen arc is CANCELLED: don't touch it.
 
 ## Done

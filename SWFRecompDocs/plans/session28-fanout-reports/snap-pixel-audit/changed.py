@@ -4,7 +4,7 @@ import sys, os, json
 import numpy as np
 from PIL import Image
 S = os.path.dirname(os.path.abspath(__file__))
-R = "/home/robert/CC/SWFRecomp-CC"
+R = os.environ.get("SWFRECOMP_DIR", os.path.expanduser("~/CC/SWFRecomp-CC"))  # main-repo checkout
 F = R + "/SWFRecompDocs/plans/session28-fanout-reports/snap-pixel-audit/flash/png"
 A, B = sys.argv[1], sys.argv[2]
 rows = json.load(open(S + "/grade.json"))

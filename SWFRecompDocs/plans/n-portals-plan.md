@@ -1,6 +1,6 @@
 # N portals — plan (future session)
 
-> **CANCELLED (Robert, 2026-11-26).** The whole N procgen substrate arc (level generator, portals, JS physics) is
+> **CANCELLED (the maintainer, 2026-11-26).** The whole N procgen substrate arc (level generator, portals, JS physics) is
 > cancelled. Kept for the record only; do not fund. See `SWFRecompDocs/plans/NO_GO_REGISTER.md` §1d.
 
 

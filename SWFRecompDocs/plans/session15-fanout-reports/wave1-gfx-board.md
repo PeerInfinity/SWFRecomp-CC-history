@@ -643,7 +643,7 @@ Cluster × band and the ranked top-40 are in `wave1-gfx-board.rawboard.md`.
 
 ## Scratch artifacts (this session, not committed)
 
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/4887379b-7447-4810-a394-1c76f24b1248/scratchpad/`
+`<scratchpad>/`
 — `board.json`, `board.md`, `image-results/` (extracted branch), `swfscan.py`
 (SWF tag + ABC constant-pool scanner used for the video and BitmapData scans),
 `corpus/from_shumway/acid/*` (scratch copies used for the P1/P4 measurements —

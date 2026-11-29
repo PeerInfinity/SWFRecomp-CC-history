@@ -1,6 +1,6 @@
 # w2-blend — wave-2 implementation report
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a2d49b872500a491b`
+Worktree: `.claude/worktrees/agent-a2d49b872500a491b`
 Base commit: `b007ee50d`. **No commits, no pushes.** Deliverable patch:
 `<scratch>/w2-blend.patch` (`git diff -- SWFModernRuntime`, 6 files, +640/-40).
 

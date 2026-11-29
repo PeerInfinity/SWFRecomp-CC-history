@@ -1,7 +1,7 @@
 # w2-avm1-child — AVM1-child-under-AVM2, slots 1 + 2 (session 16, wave 2)
 
 **Agent:** `w2-avm1-child` (wave-2).
-**Worktree:** `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-adfa0869c0c8fb974`
+**Worktree:** `.claude/worktrees/agent-adfa0869c0c8fb974`
 **Base:** `cd04f80b9`; baseline statuses from run `31748059158` @ `3db858cbc`.
 **Mode:** `--mode=graphics`, `-P 2`.
 

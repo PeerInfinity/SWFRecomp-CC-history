@@ -10,7 +10,7 @@ import sys, os
 import numpy as np
 from PIL import Image
 
-S = "/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/3723b0cd-94f4-4a46-bec2-939e57820ae3/scratchpad"
+S = os.environ.get("SCRATCH", "/tmp/rwk_tas")  # scratch dir (was a session scratchpad)
 RUN = sys.argv[1] if len(sys.argv) > 1 else f"{S}/rwk_run"
 T0 = int(sys.argv[2]) if len(sys.argv) > 2 else 276
 T1 = int(sys.argv[3]) if len(sys.argv) > 3 else None

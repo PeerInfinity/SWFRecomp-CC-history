@@ -1,6 +1,6 @@
 # w2-avm1-function — FIX for the `Number-v5` regression from `32651c856`
 
-Worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ae699268626606b03`, detached at
+Worktree `.claude/worktrees/agent-ae699268626606b03`, detached at
 **`9ce3c9134`** (current master, contains `32651c856`). No commits, no pushes.
 `SWFRECOMP_COMPILE_TIMEOUT=2400`, `xargs -P 4` (machine idle), no-graphics.
 

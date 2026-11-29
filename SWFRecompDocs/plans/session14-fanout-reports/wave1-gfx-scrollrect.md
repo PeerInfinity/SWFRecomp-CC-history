@@ -6,7 +6,7 @@ stash, no full suites.** Baseline: CI run `31130292354` at `fb36ba110`
 (one ungraded runtime-only commit, AVM2 Math.random state — cannot touch this).
 
 Scratch (probe artefacts, PNGs, sims):
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/51dca5de-f4b8-4d85-ad88-d07fc0624450/scratchpad/gfx-scrollrect/`
+`<scratchpad>/gfx-scrollrect/`
 
 ---
 

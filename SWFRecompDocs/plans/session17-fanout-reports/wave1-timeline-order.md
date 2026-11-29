@@ -578,7 +578,7 @@ so it needs per-entry cancellation tracking, not a predicate flip.
 
 ## 9. Method notes / reusable artefacts
 
-- Scratchpad: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/ab0a66b8-…/scratchpad/w1timeline/`
+- Scratchpad: `<scratchpad>/w1timeline/`
   - `swfdump.py` / `swfdump2.py` / `swfdump3.py` — SWF tag-stream dumpers that
     print, per DefineSprite, the **declared header frame count**, the **ShowFrame
     count**, whether the body terminates on an **End tag**, and how many tags

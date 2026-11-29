@@ -1,9 +1,9 @@
 # w1-filters-snap — session 21, wave 1 (prototype in a throwaway worktree)
 
 Agent `w1-filters-snap`. HEAD `263427d08`. **No main-tree source edits, no commits.**
-Throwaway worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/w1-filters-snap`
+Throwaway worktree: `.claude/worktrees/w1-filters-snap`
 (branch `s21-filters-snap-proto`). Scratch:
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/95edbfc6-8c64-421c-a520-00c101a9b3ea/scratchpad/w1-filters-snap/`.
+`<scratchpad>/w1-filters-snap/`.
 
 **Files delivered** (no new source files; the patch touches two existing files):
 - `SWFRecompDocs/plans/session21-fanout-reports/w1-filters-snap-report.md` (this file)

@@ -6,7 +6,7 @@ Every test in this report was run locally with `--mode=graphics --diff --verbose
 `SWFRECOMP_COMPILE_TIMEOUT=2400`, against the main tree. Most runs were at `263427d08`. Runs after
 13:13 local time also include the coordinator's mid-run landings `4077fc4dc`, `a3e7d2858` and
 `835d9f539` (see §3). I made no source edits. The logs and the saved actual outputs are in
-`/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/95edbfc6-8c64-421c-a520-00c101a9b3ea/scratchpad/w1-drift/`.
+`<scratchpad>/w1-drift/`.
 
 ## 0. Exporter
 

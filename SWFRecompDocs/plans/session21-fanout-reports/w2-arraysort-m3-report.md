@@ -10,7 +10,7 @@ There are no new source files. The patch edits three tracked files:
 - `ruffle-tests/tests/swfs/from_gnash/actionscript.all/ignored_tests.txt`: the `array-v5` entry is pruned because its own PRUNE CRITERION is now met.
 - `ruffle-tests/tests/swfs/from_gnash/_investigation/ACCEPTED_DIFFS.md`: the `array-v5` entry is marked RESOLVED, with the old text kept as history.
 
-The change is runtime-only. Landing it needs no `--recompile`. The patch was built from worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-ab5549fbce3bd8255`, based on `263427d08`. `git apply --check -R` against the worktree is clean.
+The change is runtime-only. Landing it needs no `--recompile`. The patch was built from worktree `.claude/worktrees/agent-ab5549fbce3bd8255`, based on `263427d08`. `git apply --check -R` against the worktree is clean.
 
 ---
 

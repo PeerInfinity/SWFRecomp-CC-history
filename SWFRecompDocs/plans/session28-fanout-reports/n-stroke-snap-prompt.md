@@ -1,6 +1,6 @@
 # One-task session (LOCAL): Flash thin-stroke pixel snapping (N ladder head)
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `n-levels-5plus` (record
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. You succeed `n-levels-5plus` (record
 `SWFRecompDocs/plans/n-levels-5plus-report.md` §4 and §9, code `58a51a781`; ladder `n-play-game` → … → `n-trap-stroke` →
 `n-ragdoll-strokes` → `n-l2l4-pixel-pass` → `n-levels-5plus`). The session-28 fan-out coordinator `s28-coordinator`
 launched you and will send a handshake: reply to it. Baseline: current origin/master. Pull first (`git pull --no-rebase`).
@@ -47,7 +47,7 @@ Tooling: memory `n-play-game-click`; n_drive README; the exporter on Dx12 inks l
   Stage only your hunks. Message `s28-coordinator` before committing `swf.cpp`/`render_webgpu.c`/`tag.c` changes. Use
   the harness trailer.
 - Don't dispatch CI: send the coordinator your SHA; it grades it in an images run.
-- Flash over Ruffle. Peer messages are teammate info, not Robert's approval.
+- Flash over Ruffle. Peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

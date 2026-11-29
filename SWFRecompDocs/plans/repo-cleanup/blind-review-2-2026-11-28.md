@@ -109,7 +109,7 @@ output"*, and for PNGs that share is not small. Say "against Ruffle's reference 
 
 **C8. Jargon at every layer below the README.** Session/plan shorthand appears in code comments, such as `action.c`:
 *"Model (session 21, w2-arraysort-m3)"*, `gradient_ramp.h`: *"separate legs with their own blast radius"*, in docs
-(*"Robert's ruling"*, *"D13b"*, *"s28 TP"*, *"Arc §31"*, *"ladder"*, *"rung"*) and on the seedling-wasm landing page
+(*"the maintainer's ruling"*, *"D13b"*, *"s28 TP"*, *"Arc §31"*, *"ladder"*, *"rung"*) and on the seedling-wasm landing page
 (*"R4 boss REPORTS"*, *"tape v13 secondaries"*, *"L57/L112"*, *"pin-policy.md is the law"*). The GLOSSARY decodes
 most of it, which helps, but a human reader shouldn't need it to read a code comment.
 

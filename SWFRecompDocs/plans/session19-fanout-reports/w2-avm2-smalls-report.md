@@ -1,6 +1,6 @@
 # w2-avm2-smalls — ByteArray #2136 predicate, BitmapFilter abstract gate, Matrix3D #2004 (G3, G4, Q1/Q2)
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a3fc94693a65863b8`
+Worktree: `.claude/worktrees/agent-a3fc94693a65863b8`
 Patch: `SWFRecompDocs/plans/session19-fanout-reports/w2-avm2-smalls.patch`
 (also copied to the main tree's `session19-fanout-reports/`).
 

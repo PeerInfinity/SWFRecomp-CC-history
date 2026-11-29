@@ -1,7 +1,7 @@
 # w2-avm2-loader — session 18 wave 2: loaded-child boot order + loadBytes event ordering
 
 Agent `w2-avm2-loader`, isolated worktree
-`/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a769df571adcf4019`, base
+`.claude/worktrees/agent-a769df571adcf4019`, base
 `8f68a5fea`. Runtime-only change; `SWFRecomp/build` copied from the main tree.
 
 ## NEW files delivered

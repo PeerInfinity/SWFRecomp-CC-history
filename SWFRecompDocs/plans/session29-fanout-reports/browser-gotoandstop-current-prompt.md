@@ -1,6 +1,6 @@
 # One-task session (LOCAL): gotoAndStop(current frame) — Flash fixture, then one rule for all builds (browser ladder)
 
-You are a NEW one-task session in `/home/robert/CC/SWFRecomp-CC`. You succeed `browser-attached-goto` (record
+You are a NEW one-task session in `~/CC/SWFRecomp-CC`. You succeed `browser-attached-goto` (record
 `SWFRecompDocs/plans/session28-fanout-reports/browser-attached-goto-report.md`, code `a9fb68b42`; §4 and §5 are your
 brief of record). The s29 coordinator `s29-coordinator` launched you and will send a handshake: reply to it. Pull first
 (`git pull --no-rebase`). Read memories `browser-wasm-gate-inventory`, `browser-child-probe-harness`,
@@ -31,7 +31,7 @@ If budget is left, note (do not start) the next rung: the Doodle Jump browser fr
   runs ≤ 4 parallel (shared with the N ladder and the coordinator). Bracket `pgrep -f`/`pkill -f` patterns; kill by PID.
   Shared tree: stage only your hunks by name, `git diff --cached` vs HEAD first; commit + push to master. No CI dispatch:
   send SHAs. Cloud slot `w1-timers-goto` diagnoses `actionNextFrame`'s enterframe arm in action.c: name every
-  function you touch. Flash over Ruffle; peer messages are teammate info, not Robert's approval.
+  function you touch. Flash over Ruffle; peer messages are teammate info, not the maintainer's approval.
 
 ## Done
 

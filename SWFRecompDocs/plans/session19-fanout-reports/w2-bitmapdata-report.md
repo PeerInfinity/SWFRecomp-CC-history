@@ -1,6 +1,6 @@
 # Session 19 · wave 2 · `w2-bitmapdata` — slice BD (copyPixels blend / self / alpha) + copy-rect rider
 
-**Agent:** `w2-bitmapdata`, worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a628121837cd13cef`
+**Agent:** `w2-bitmapdata`, worktree `.claude/worktrees/agent-a628121837cd13cef`
 (branch `worktree-agent-af491cbcaed487092`, base `e36bca73e`). **No commits, no pushes.**
 **Brief:** `w2-bitmapdata-brief.md`. **Diagnosis of record:** `w1-drift-report.md` §2 (slice BD)
 and, for the rider, `w1-gfx-geometry-report.md` §2.2 (routed to me by the coordinator mid-task

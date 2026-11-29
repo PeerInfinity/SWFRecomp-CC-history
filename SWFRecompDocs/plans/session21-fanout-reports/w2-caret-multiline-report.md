@@ -2,7 +2,7 @@
 
 **New files: NONE** (the patch only modifies tracked files). Deliverables:
 `SWFRecompDocs/plans/session21-fanout-reports/w2-caret-multiline.patch` + this report.
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a007a90196d9ee8c6`.
+Worktree: `.claude/worktrees/agent-a007a90196d9ee8c6`.
 
 ## Verdict: GO — +6 pixel comparisons, 0 moves elsewhere in a 48-comparison A/B
 

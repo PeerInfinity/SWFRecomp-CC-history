@@ -1,6 +1,6 @@
 # Session 8 · wave 2 · target A — AVM2 `transformed_by_script` gate
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a2e46834e05bf2c2c`
+Worktree: `.claude/worktrees/agent-a2e46834e05bf2c2c`
 Base: HEAD `1c7c23761`. Patch: `.../scratchpad/wave2/tbs.patch` (2 files, +40 −1).
 Nothing committed, nothing pushed, no CI dispatched.
 
@@ -239,6 +239,6 @@ Claude-Session: https://claude.ai/code/session_01TQjLqdJcGxSfyAFAhSECvA
 
 ## 6. Artifacts
 
-* Patch: `/tmp/claude-1000/-home-robert-CC-SWFRecomp-CC/fc353b12-21e0-448b-a078-5acd5f22bb2e/scratchpad/wave2/tbs.patch`
+* Patch: `<scratchpad>/wave2/tbs.patch`
 * Per-test logs + `summary.txt`: `…/scratchpad/wave2/patched/`
 * Canary list / runner: `…/scratchpad/wave2/tbs/`

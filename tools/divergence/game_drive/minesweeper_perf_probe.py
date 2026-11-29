@@ -1,7 +1,7 @@
 import asyncio, http.server, socketserver, threading, time, os, json
 from pathlib import Path
 from playwright.async_api import async_playwright
-ROOT=Path("/home/robert/CC/SWFRecomp-CC"); DOCS=ROOT/"docs2"
+ROOT=Path(os.environ.get("SWFRECOMP_DIR", Path.home()/"CC"/"SWFRecomp-CC"))  # main-repo checkout (docs2/ lives there); DOCS=ROOT/"docs2"
 def serve(d,p):
     os.chdir(d); h=http.server.SimpleHTTPRequestHandler
     socketserver.TCPServer.allow_reuse_address=True

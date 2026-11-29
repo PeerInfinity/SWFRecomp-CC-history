@@ -1,6 +1,6 @@
 # w2-gfx-glyph-twips — wave 2 PROBE: glyph vertex quantisation
 
-Worktree `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a5142341c03ed064f`, base
+Worktree `.claude/worktrees/agent-a5142341c03ed064f`, base
 `cdafe1be9`. No commits, no pushes. Scratch:
 `<scratchpad>/w2-gfx-glyph-twips/`.
 

@@ -1,6 +1,6 @@
 # w2-trace-smalls — session 16, dual-axis fan-out #8 (WAVE 2, worktree)
 
-Worktree: `/home/robert/CC/SWFRecomp-CC/.claude/worktrees/agent-a67464a268863eda4`
+Worktree: `.claude/worktrees/agent-a67464a268863eda4`
 Base: `cd04f80b9`. Every flip and canary measured with `--mode=graphics` (the CI mode).
 Brief of record: `wave1-trace-board.md` lead **L3** (trace-smalls #2), plus one
 relayed row from `wave1-avm1-child.md` §5.2 (`import_assets/avm1_imports_avm1`).
