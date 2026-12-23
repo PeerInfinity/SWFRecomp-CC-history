@@ -18,3 +18,16 @@ All AVM1 slots share `SWFModernRuntime/src/actionmodern/action.c`: keep edits in
 | w1-lowq-pixels | `render_webgpu.c` LOW paths, LOW glyph path in `tag.c`, recompiler glyph flattening |
 | w1-fonts-embed | embedded-font lookup, `SWFRecomp/src` DefineFontInfo parsing |
 | local browser ladder (if launched) | browser arms of `tagPlaceObject2` / `tagSetInstanceName` in `tag.c` / `tag_stubs.c` |
+
+## Wave 2
+
+| slot | files / functions |
+|---|---|
+| w2-init-action-order | recompiler `swf.cpp` DoInitAction emission; `tag.c` / `swf.c` / `swf_core.c` placement, init and goto replay; `ng_loopback_*` |
+| w2-high-sample-bias | `render_webgpu.c` / `render_webgpu_web.c` HIGH vertex path, stroke builders, `render_canary_tests.txt`; no `action.c` edit except the AVM1 drawing close |
+| w2-avm1-rows | `action.c`: `swapDepths` on levels, `Transform` / ColorTransform, BitmapData filters, `sandboxType` (both VMs); recompiler tag reader for the jump rows |
+| w2-avm1-text | `action.c` TextSnapshot, embedded-font measuring and drawing per run (`ng_findEmbeddedFontId` callers), SWF5 string bytes (recompiler `escape_c_string`) |
+| w2-avm2-display | `avm2_bitmap.c`, `avm2_display.c` graphics bounds and hit test, `rotationZ`, `getObjectsUnderPoint`, `avm2_filters.c` |
+| w2-avm2-core | `avm2_array.c`, `avm2_number.c`, `avm2_xml.c`, `avm2_regexp.c`, `avm2_bytearray.c`, describeType in `avm2_globals.c`, recompiler ABC emission |
+| w2-avm2-text | `avm2_text.c` only |
+| w2-version-gating-land (after w1-avm1-lazy-proto lands) | the `min_swf` column and its lookup, native member tables |

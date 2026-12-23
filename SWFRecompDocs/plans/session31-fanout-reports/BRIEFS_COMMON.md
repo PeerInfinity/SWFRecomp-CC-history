@@ -207,3 +207,14 @@ what you and CI grade against (the original is kept as `<file>.upstream`). Read 
 - **Never `git add -f` a SWF.** `ruffle-tests/tests/swfs/regression/<test>/*.swf` and
   `session31-fanout-reports/**/*.swf` paths are the only places for them. New regression fixtures go under
   `regression/` as real files on your branch, not only inside the patch (a text patch loses binaries).
+
+## Wave 2 update (2026-12-23; overrides anything above that disagrees)
+
+- **Code baseline: SWFRecomp-CC master `dcdf7534c` or later.** It holds every wave-1 patch except lazy accessors (`w1-avm1-lazy-proto`) and version gating. Your *before* leg is
+  `origin/master` as you fetch it. The wave-1 ledgers (`interim1-expected-ledger.md`, `interim2-expected-ledger.md`) say which baseline rows should already pass; the CI runs that check them
+  were still going when this was written, so read a row's own status on your box and never quote a total.
+- **Read each oracle directory's `VERDICTS.md`** under `w1-local-oracles/`. The newest, `w1-local-oracles/w2-prep/`, holds FP32 answers for BitmapData, drawTriangles, perlin noise, TextField edits,
+  E4X notifications and filters, with the sources and the traces. A capture overrules a wave-1 report where they differ.
+- New `regression/` fixtures: a capture there can become one (copy the SWF and the trace, 1 tick or as captured). Name the capture in the fixture's README line.
+- **Recompiler emission changes and AVM2 changes are graded with `categories=full`.** Say so in your report.
+- Write every placeholder out before you push the report. A report with an unfilled `@NAME@` is treated as not delivered.
