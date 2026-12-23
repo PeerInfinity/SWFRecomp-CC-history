@@ -30,7 +30,7 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | 10 | w1-rm-avm1-gnash | diagnosis | session_018CoDi6THSLq4Phic9HdpeG |
 | 11 | w1-version-gating | diagnosis | session_018CoDi49wrH84YXaez1vq3N |
 | 12 | w1-exec-order | diagnosis | session_018CoDi3P2sRQPoPgAgbCdS5 |
-| 13 | w1-lowq-pixels | diagnosis | waits for the graphics baseline |
+| 13 | w1-lowq-pixels | diagnosis | session_018CoDi6iD7Nor1Zjrq8YXBL |
 
 ## Grading runs
 
