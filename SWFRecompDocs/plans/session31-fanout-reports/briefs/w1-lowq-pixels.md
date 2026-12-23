@@ -8,10 +8,12 @@ Grade only against FP32 goldens or `flash_fixes` rows, never a Ruffle-made golde
    Candidates: parent offset, autoSize, run sharing, leading. Diff the fields' DefineEditText records first; then one probe SWF as an oracle request.
 2. **The LOW glyph chord rule** (recompiler, M): Flash flattens small LOW glyphs to coarser chords; s30 left the measurement in
    `w1-lowq-residues-report.md`. Includes the `morph_test1` xtrace residue after the 3rd glyph (198 ch on frames 2–6) and `place_object_test`.
-3. **Drifted goldens**: `acid-{bitmap-fill-2,child,clip-3,gc,image,scale}`, `bitmapdata-clone`, `visual/cache_as_bitmap/{drawing_api,avm2_button}`,
-   `visual/gradient_nonsequential_ratios`, `avm2/{away3d_advanced_shallow_water_demo,pixelbender_dithering}` changed upstream. The coordinator re-captures them
-   with FP32; you: for each one that now FAILS, locate our residue against the NEW golden (diff map, owner), as upstream moved several to Flash references.
-4. `scroll_rect_scaled`, `acid-small` (timeline flatten made them slightly worse), and new failing image comparisons of the 155 new rows
-   (`visual/{drawing_api/lines_in_open_fill,mask_far_translation,edittext/edittext_selection_color,filters/color_matrix_transparent,video/vp6_inter_frames}`).
+3. **HIGH rows whose goldens are now FP32-exact** (upstream re-baked them in December; the coordinator checked each against FP32, see
+   `pre-launch-oracles/upstream-images-fp32/`). These are the best flip candidates of the slot, so do them FIRST. Failing at the baseline run `51429328803`:
+   `from_shumway/acid/acid-scale` (excess only 44), `visual/cache_as_bitmap/drawing_api` (excess 79), `from_shumway/acid/acid-image` (724),
+   `visual/cache_as_bitmap/avm2_button` (1310), and new rows `visual/drawing_api/lines_in_open_fill`, `visual/filters/color_matrix_transparent`,
+   `visual/mask_far_translation`. Locate each residue (diff map, owner), fix what is geometry or a rule, and price the rest.
+   Not yours: `visual/{avm1_beginfill_undefined,avm2_fill_u32max}` (w1-bitmap-filters) and the 8 AIR comparisons of `visual/edittext/edittext_selection_color`.
+4. `scroll_rect_scaled` and `acid-small` (the timeline flatten made them slightly worse).
 NO-GO, do not reopen: Flash-exact HIGH AA, convex stroke excess, FlashType text, pen-y per font kind. Never `MSAA_SAMPLES` as a literal 4.
 Deliver `w1-lowq-pixels-prototype.patch` with a before/after channel table vs FP32 and the status ledger over all LOW rows with a Flash golden.
