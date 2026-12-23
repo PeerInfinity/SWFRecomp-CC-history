@@ -1,0 +1,770 @@
+diff --git a/SWFModernRuntime/src/avm2/avm2_bitmap.c b/SWFModernRuntime/src/avm2/avm2_bitmap.c
+index 04592f61..144fe21b 100644
+--- a/SWFModernRuntime/src/avm2/avm2_bitmap.c
++++ b/SWFModernRuntime/src/avm2/avm2_bitmap.c
+@@ -3544,6 +3544,19 @@ static Avm2Value bd_noop(Avm2Activation* act)
+ // re-premultiply.
+ static uint32_t color_matrix_pixel(uint32_t straight, const float* m)
+ {
++	if ((straight >> 24) == 0)
++	{
++		// s31 w1-lowq-pixels: a transparent pixel takes the offsets, but Flash
++		// adds the GREEN offset into red, wrapping at 256, and leaves green 0
++		// (FP32: visual/filters/color_matrix_transparent, both the Shape and
++		// the BitmapData.applyFilter column).
++		double rg = (double) m[4] + (double) m[9], b = m[14], a = m[19];
++		if (rg >= 256.0) rg -= 256.0 * floor(rg / 256.0);
++		rg = rg < 0.0 ? 0.0 : rg > 255.0 ? 255.0 : rg;
++		b = b < 0.0 ? 0.0 : b > 255.0 ? 255.0 : b;
++		a = a < 0.0 ? 0.0 : a > 255.0 ? 255.0 : a;
++		return ((uint32_t) (a + 0.5) << 24) | ((uint32_t) (rg + 0.5) << 16) | (uint32_t) (b + 0.5);
++	}
+ 	double c[4];
+ 	c[0] = (double) CR(straight) / 255.0;
+ 	c[1] = (double) CG(straight) / 255.0;
+diff --git a/SWFModernRuntime/src/avm2/avm2_display.c b/SWFModernRuntime/src/avm2/avm2_display.c
+index 5620aedd..0a8b1852 100644
+--- a/SWFModernRuntime/src/avm2/avm2_display.c
++++ b/SWFModernRuntime/src/avm2/avm2_display.c
+@@ -9178,7 +9178,8 @@ static int gfx_stroke_seam_caps_on(void)
+ 
+ static void gfx_build_stroke(Avm2GfxPath* path, const float* poly,
+                              uint32_t poly_count, const uint32_t* cstarts,
+-                             uint32_t ccount, int filled, float half_w)
++                             uint32_t ccount, int filled, float half_w,
++                             int keep_first, int keep_last)
+ {
+ 	const uint8_t joints = path->ljoints;
+ 	const uint8_t caps = path->lcaps;
+@@ -9190,7 +9191,8 @@ static void gfx_build_stroke(Avm2GfxPath* path, const float* poly,
+ 	path->soup_n = 0;
+ 	path->lemit_twips = 2.0f * half_w;
+ 	if (poly == NULL || ccount == 0) return;
+-	#define _GNEEDCLOSE(cs, ce) (filled && ((ce)-(cs)) >= 3 && ( \
++	#define _GNEEDCLOSE(cs, ce) (filled && ((ce)-(cs)) >= 3 && \
++		!(keep_first && (cs) == cstarts[0]) && !(keep_last && (ce) == poly_count) && ( \
+ 		fabsf(poly[((ce)-1)*2]   - poly[(cs)*2])   > 0.01f || \
+ 		fabsf(poly[((ce)-1)*2+1] - poly[(cs)*2+1]) > 0.01f))
+ 	#define _GEXPLCLOSED(cs, ce) (((ce)-(cs)) >= 3 && \
+@@ -9578,13 +9580,42 @@ static void gfx_union_translucent_stroke(Avm2GfxPath* path)
+ // which are emitted AFTER the fill) and straight to `paths` otherwise.
+ // `to_pending = 0` forces the direct form, which is what gfx_finalize_path
+ // wants for the LAST run once it has already emitted the fill.
+-static void gfx_flush_stroke_run(Avm2GraphicsExt* g, int to_pending)
++// s31 w1-lowq-pixels: `ends_fill` = the fill itself is being closed. Flash
++// closes an open fill's contour with a LINE from its last point to the
++// contour's start, drawn in the line style current AT THAT MOMENT, however
++// many styles the contour went through; a lineStyle() call by itself closes
++// nothing (FP32: visual/drawing_api/lines_in_open_fill). So a run that ends at
++// a style change leaves its last contour open, and the run in which a contour
++// ends carries the closing edge back to the contour's real start.
++// SWF_AVM2_OPEN_FILL_CLOSE=0 restores the per-run closing (Ruffle).
++static int gfx_open_fill_close_on(void)
++{
++	static int on = -1;
++	if (on < 0) { const char* e = getenv("SWF_AVM2_OPEN_FILL_CLOSE"); on = !(e != NULL && e[0] == '0'); }
++	return on;
++}
++
++static void gfx_flush_stroke_run(Avm2GraphicsExt* g, int to_pending, int ends_fill)
+ {
+ 	uint32_t from = g->stroke_start, to = g->cmd_count;
+ 	if (from > to) from = to;              // defensive: cmds was reset under us
+-	if (g->cur_line && to > from)
+-	{
+-		int seed = (from > 0 && g->cmds[from].type != 0);
++	const int rule = g->cur_fill != 0 && gfx_open_fill_close_on();
++	// The contour open when this run began (its start lies in an earlier run).
++	int carried = 0;
++	float csx = 0.0f, csy = 0.0f, cex = 0.0f, cey = 0.0f;
++	if (rule && from > 0)
++	{
++		uint32_t b = from;
++		while (b > 0 && g->cmds[b - 1].type != 0) b--;
++		if (b > 0) { csx = g->cmds[b - 1].x; csy = g->cmds[b - 1].y; carried = 1; }
++		cex = g->cmds[from - 1].x; cey = g->cmds[from - 1].y;
++	}
++	// A style set after the contour's last edge still draws the closing edge.
++	const int close_only = carried && (cex != csx || cey != csy)
++	                       && ((to > from) ? g->cmds[from].type == 0 : ends_fill);
++	if (g->cur_line && (to > from || close_only))
++	{
++		int seed = to > from && (from > 0 && g->cmds[from].type != 0);
+ 		float* poly = NULL; uint32_t poly_count = 0;
+ 		uint32_t* cstarts = NULL, ccount = 0;
+ 		gfx_flatten_cmds(g, from, to, seed,
+@@ -9593,10 +9624,40 @@ static void gfx_flush_stroke_run(Avm2GraphicsExt* g, int to_pending)
+ 		                 &poly, &poly_count, &cstarts, &ccount);
+ 		Avm2GfxPath* p = to_pending ? gfx_push_pend(g) : gfx_push_path(g);
+ 		gfx_snapshot_line(g, p);
++		int keep_first = 0;
++		if (rule && close_only)
++		{
++			// Prepend the two-point closing contour.
++			poly = realloc(poly, (poly_count + 2) * 2 * sizeof(float));
++			cstarts = realloc(cstarts, (ccount + 1) * sizeof(uint32_t));
++			memmove(poly + 4, poly, poly_count * 2 * sizeof(float));
++			memmove(cstarts + 1, cstarts, ccount * sizeof(uint32_t));
++			for (uint32_t i = 1; i <= ccount; i++) cstarts[i] += 2;
++			poly[0] = cex; poly[1] = cey; poly[2] = csx; poly[3] = csy;
++			cstarts[0] = 0; poly_count += 2; ccount++;
++			keep_first = 1;
++		}
++		else if (rule && carried && seed)
++		{
++			// The seeded contour closes to the REAL start, if it ends here.
++			uint32_t ce = ccount > 1 ? cstarts[1] : poly_count;
++			if ((ccount > 1 || ends_fill)
++			    && (poly[(ce - 1) * 2] != csx || poly[(ce - 1) * 2 + 1] != csy))
++			{
++				poly = realloc(poly, (poly_count + 1) * 2 * sizeof(float));
++				memmove(poly + (ce + 1) * 2, poly + ce * 2,
++				        (poly_count - ce) * 2 * sizeof(float));
++				poly[ce * 2] = csx; poly[ce * 2 + 1] = csy;
++				poly_count++;
++				for (uint32_t i = 1; i < ccount; i++) cstarts[i]++;
++			}
++			keep_first = 1;
++		}
+ 		// `filled` auto-closes each contour, which is what Ruffle's
+ 		// close_path() does to the current line whenever a fill is open.
+ 		gfx_build_stroke(p, poly, poly_count, cstarts, ccount,
+-		                 g->cur_fill != 0, g->clw * 0.5f * 20.0f);
++		                 g->cur_fill != 0, g->clw * 0.5f * 20.0f,
++		                 keep_first, rule && !ends_fill);
+ 		gfx_union_translucent_stroke(p);
+ 		free(poly); free(cstarts);
+ 	}
+@@ -9666,6 +9727,15 @@ static void gfx_finalize_path(Avm2GraphicsExt* g)
+ 		{
+ 			tw[i*2] = poly[i*2] * 20.0f; tw[i*2+1] = poly[i*2+1] * 20.0f;
+ 		}
++		// s31 w1-lowq-pixels: libtess2 finds no triangles at |coord| ~ 2e9
++		// twips (f32 areas; visual/mask_far_translation), so a contour that
++		// far out is tessellated relative to its first vertex. Exact in f32
++		// for nearby vertices; everything nearer keeps its bits.
++		float ox = 0.0f, oy = 0.0f;
++		if (fabsf(tw[0]) > 1.0e7f) ox = tw[0];
++		if (fabsf(tw[1]) > 1.0e7f) oy = tw[1];
++		if (ox != 0.0f || oy != 0.0f)
++			for (uint32_t i = 0; i < poly_count; i++) { tw[i*2] -= ox; tw[i*2+1] -= oy; }
+ 		TESStesselator* tess = tessNewTess(NULL);
+ 		if (tess)
+ 		{
+@@ -9694,8 +9764,8 @@ static void gfx_finalize_path(Avm2GraphicsExt* g)
+ 					for (int j = 0; j < 3; j++)
+ 					{
+ 						TESSindex idx = el[i*3 + j];
+-						path->fill_verts[i*6 + j*2]   = v[idx*2];
+-						path->fill_verts[i*6 + j*2+1] = v[idx*2+1];
++						path->fill_verts[i*6 + j*2]   = v[idx*2] + ox;
++						path->fill_verts[i*6 + j*2+1] = v[idx*2+1] + oy;
+ 					}
+ 			}
+ 			tessDeleteTess(tess);
+@@ -9712,7 +9782,7 @@ static void gfx_finalize_path(Avm2GraphicsExt* g)
+ 	for (uint32_t i = 0; i < g->pend_count; i++)
+ 		*gfx_push_path(g) = g->pend[i];
+ 	g->pend_count = 0;
+-	gfx_flush_stroke_run(g, 0);
++	gfx_flush_stroke_run(g, 0, 1);
+ 
+ 	g->cmd_count = 0;
+ 	g->stroke_start = 0;
+@@ -10214,7 +10284,7 @@ static Avm2Value gfx_line_style(Avm2Activation* act)
+ 	Avm2Context* ctx = act->ctx;
+ 	Avm2GraphicsExt* g = gfx_self_ext(act);
+ 	if (g == NULL) return avm2_undefined();
+-	gfx_flush_stroke_run(g, g->cur_fill != 0);
++	gfx_flush_stroke_run(g, g->cur_fill != 0, 0);
+ 	// A fresh LineStyle: any lineBitmapStyle/lineGradientStyle fill attached to
+ 	// the previous one is gone (Ruffle set_line_style replaces the whole style).
+ 	free(g->clsty.bmp_px);
+@@ -10784,7 +10854,7 @@ static Avm2Value gfx_line_bitmap_style(Avm2Activation* act)
+ 	if (!gfx_build_bitmap_style(act->ctx, act->args, act->argc, &st))
+ 		return avm2_undefined();
+ 	// Ruffle set_line_fill_style -> set_line_style: a STROKE boundary only.
+-	gfx_flush_stroke_run(g, g->cur_fill != 0);
++	gfx_flush_stroke_run(g, g->cur_fill != 0, 0);
+ 	gfx_commit_line_style(g, &st, 3);
+ 	return avm2_undefined();
+ }
+@@ -10798,7 +10868,7 @@ static Avm2Value gfx_line_gradient_style(Avm2Activation* act)
+ 	if (!gfx_build_gradient_style(act->ctx, act->args, act->argc, &st))
+ 		return avm2_undefined();
+ 	// Ruffle set_line_fill_style -> set_line_style: a STROKE boundary only.
+-	gfx_flush_stroke_run(g, g->cur_fill != 0);
++	gfx_flush_stroke_run(g, g->cur_fill != 0, 0);
+ 	gfx_commit_line_style(g, &st, 2);
+ 	return avm2_undefined();
+ }
+@@ -10811,7 +10881,7 @@ static Avm2Value gfx_line_fill_style(Avm2Activation* act)
+ {
+ 	Avm2GraphicsExt* g = gfx_self_ext(act);
+ 	if (g == NULL) return avm2_undefined();
+-	gfx_flush_stroke_run(g, g->cur_fill != 0);
++	gfx_flush_stroke_run(g, g->cur_fill != 0, 0);
+ 	g->cur_line = 0;
+ 	return avm2_undefined();
+ }
+@@ -11378,7 +11448,7 @@ static void gfx_apply_stroke_carrier(Avm2Context* ctx, Avm2GraphicsExt* g,
+ 	// Ruffle's graphicsstroke arm is set_line_style(..): a STROKE boundary,
+ 	// so a GraphicsStroke between two GraphicsPaths of the same fill must not
+ 	// split that fill either.
+-	gfx_flush_stroke_run(g, g->cur_fill != 0);
++	gfx_flush_stroke_run(g, g->cur_fill != 0, 0);
+ 	free(g->clsty.bmp_px);
+ 	memset(&g->clsty, 0, sizeof(g->clsty));
+ 	if (isnan(th))
+@@ -21041,6 +21111,35 @@ static double avm2_filter_reach_px(const Avm2FilterVal* const* list,
+ 	return g + 2.0;
+ }
+ 
++// s31 w1-lowq-pixels: the AVM2 twin of tag.c cm_cache_rect_px. A matrix with an
++// alpha offset paints the EMPTY texels too, but only inside the object's cache
++// bitmap, whose device rect is floor(min)..floor(max) inclusive (FP32:
++// visual/filters/color_matrix_transparent, an 8 px shape at whole px fills
++// 9 x 9). Our layer is the whole stage, so without the rect the offset floods
++// it. `k` = the entry's index: the filters before it have grown the cache.
++// SWF_AVM2_CM_RECT=0 restores the unbounded pass.
++static void avm2_cm_set_cache_rect(Avm2Context* ctx, Avm2Object* obj,
++                                   Avm2DisplayObjectExt* ext, const Mat* parent_world,
++                                   const Avm2FilterVal* const* list, uint32_t k)
++{
++	static int on = -1;
++	if (on < 0) { const char* e = getenv("SWF_AVM2_CM_RECT"); on = !(e != NULL && e[0] == '0'); }
++	if (!on || !(list[k]->cm[19] > 0.0f)) return;
++	renderer_set_cm_keep_empty(context, 1);
++	Mat own = ext_matrix(ext);
++	Mat w = mat_mul(parent_world, &own);
++	Rect acc = { 0, 0, 0, 0, 0 };
++	bounds_with_transform(ctx, obj, &w, &acc);
++	if (!acc.valid) return;
++	double vs = context->stage_scale > 0.0f ? (double) context->stage_scale : 1.0;
++	double grow = k > 0 ? avm2_filter_reach_px(list, k, vs, 0) - 2.0 : 0.0;
++	renderer_set_cm_bias_rect(context,
++		(int) floor(acc.xmin / 20.0 * vs - grow + 1e-6),
++		(int) floor(acc.ymin / 20.0 * vs - grow + 1e-6),
++		(int) floor(acc.xmax / 20.0 * vs + grow + 1e-6),
++		(int) floor(acc.ymax / 20.0 * vs + grow + 1e-6));
++}
++
+ // Run ONE filter IN PLACE on the layer already in filter_tex_a, leaving the
+ // filtered result there (no framebuffer composite). A composed filter (glow /
+ // drop shadow / bevel) snapshots its input as its composite source, blurs,
+@@ -21345,6 +21444,7 @@ static void avm2_render_filtered(Avm2Context* ctx, Avm2Object* obj,
+ 		// legacy blit-back (no composition flags), like a blur.
+ 		if (f->kind == AVM2_FILTER_COLOR_MATRIX)
+ 		{
++			avm2_cm_set_cache_rect(ctx, obj, ext, parent_world, list, i);
+ 			renderer_run_color_matrix(context, f->cm);
+ 			continue;
+ 		}
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index 28cb6930..0f8e8d6e 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -3740,7 +3740,8 @@ static struct { const DisplayObject* obj; u32 slot; float m[16]; } g_cm_world[CM
+ static int g_cm_world_next = 0;
+ static void cm_world_note(const DisplayObject* obj, const float composed[16])
+ {
+-	if (!obj_live_cm_only(obj)) return;
++	// + cached entries with an opaqueBackground (cab_bg_rect_local).
++	if (!obj_live_cm_only(obj) && !(obj->cache_as_bitmap && obj->opaque_bg_set)) return;
+ 	int k;
+ 	for (k = 0; k < CM_WORLD_NOTES; k++)
+ 		if (g_cm_world[k].obj == obj) break;
+@@ -4565,7 +4566,26 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
+ 					crop_m[11] = 1.0f;
+ 					renderer_write_transform(context, crop_slot, crop_m);
+ #else
+-					renderer_write_transform(context, crop_slot, composed);
++					// s31 w1-lowq-pixels: at HIGH, Flash cuts an unfiltered
++					// cacheAsBitmap clip's scrollRect at whole device pixels
++					// (FP32 visual/cache_as_bitmap/scroll_rect_scaled: crop
++					// origin 33.4 px, edges exactly 33 and 233) while the
++					// content keeps its sub-pixel place (its arc).
++					// SWF_CAB_CROP_SNAP=0 off.
++					float crop_m[16];
++					memcpy(crop_m, composed, sizeof(crop_m));
++					static int crop_snap = -1;
++					if (crop_snap < 0) {
++						const char* e = getenv("SWF_CAB_CROP_SNAP");
++						crop_snap = !(e != NULL && e[0] == '0');
++					}
++					if (crop_snap && obj->cache_as_bitmap && obj->filter_type == 0) {
++						const double px = 20.0 / ((context != NULL && context->stage_scale > 0.0f)
++							? (double) context->stage_scale : 1.0);
++						crop_m[12] = (float) (round((double) crop_m[12] / px) * px);
++						crop_m[13] = (float) (round((double) crop_m[13] / px) * px);
++					}
++					renderer_write_transform(context, crop_slot, crop_m);
+ #endif
+ 					have_crop_slot = 1;
+ 				}
+@@ -5029,6 +5049,33 @@ static int opaque_bg_local_bounds(DisplayObject* obj, float* b)
+ 	return 1;
+ }
+ 
++#if !defined(MSAA_SAMPLES) || MSAA_SAMPLES > 1
++// s31 w1-lowq-pixels: at quality HIGH a cacheAsBitmap entry's background is the
++// CLEAR colour of its cache bitmap, so it fills whole device pixels
++// floor(min)..floor(max) inclusive (FP32 visual/cache_as_bitmap/avm2_button:
++// bounds 12.5..112.5, solid 12..112), the rect cm_cache_rect_px derives for the
++// ColorMatrix pass. Returns the rect in the entry's local twips; axis-aligned
++// matrices only. SWF_CAB_BG_RECT=0 restores the antialiased rect.
++static int cm_cache_rect_px(SWFAppContext* app_context, DisplayObject* obj, int r[4]);
++static const float* entry_world_matrix(SWFAppContext* app_context, DisplayObject* obj);
++static int cab_bg_rect_local(SWFAppContext* app_context, DisplayObject* obj, float b[4])
++{
++	static int on = -1;
++	if (on < 0) { const char* e = getenv("SWF_CAB_BG_RECT"); on = !(e != NULL && e[0] == '0'); }
++	if (!on || !obj->cache_as_bitmap || obj_filter_routed(obj)) return 0;
++	const float* w = entry_world_matrix(app_context, obj);
++	int r[4];
++	if (w == NULL || w[1] != 0.0f || w[4] != 0.0f || w[0] == 0.0f || w[5] == 0.0f) return 0;
++	if (!cm_cache_rect_px(app_context, obj, r)) return 0;
++	double k = 20.0 / (context->stage_scale > 0.0f ? (double) context->stage_scale : 1.0);
++	double x0 = (r[0] * k - w[12]) / w[0], x1 = ((r[2] + 1) * k - w[12]) / w[0];
++	double y0 = (r[1] * k - w[13]) / w[5], y1 = ((r[3] + 1) * k - w[13]) / w[5];
++	b[0] = (float) (x0 < x1 ? x0 : x1); b[1] = (float) (x0 < x1 ? x1 : x0);
++	b[2] = (float) (y0 < y1 ? y0 : y1); b[3] = (float) (y0 < y1 ? y1 : y0);
++	return 1;
++}
++#endif
++
+ static void draw_entry_opaque_background(SWFAppContext* app_context,
+                                          DisplayObject* obj)
+ {
+@@ -5037,6 +5084,9 @@ static void draw_entry_opaque_background(SWFAppContext* app_context,
+ 	if (g_clip_mask_capture) return;
+ 	float b[4];
+ 	if (!opaque_bg_local_bounds(obj, b)) return;
++#if !defined(MSAA_SAMPLES) || MSAA_SAMPLES > 1
++	(void) cab_bg_rect_local(app_context, obj, b);
++#endif
+ 	float w = b[1] - b[0], h = b[3] - b[2];
+ 	if (w <= 0.0f || h <= 0.0f) return;
+ 	u32 rgb = obj->opaque_bg_rgb;
+@@ -5603,10 +5653,10 @@ static void render_filtered_object(SWFAppContext* app_context, DisplayObject* ob
+ // Reads the entry's world matrix back from the renderer's CPU slot mirror.
+ // A baked root slot reads transform_data (as cab_snap_root_leaf does); a
+ // composed slot the note above (or the renderer's CPU mirror, when present).
+-static int cm_cache_rect_px(SWFAppContext* app_context, DisplayObject* obj, int r[4])
++static const float* entry_world_matrix(SWFAppContext* app_context, DisplayObject* obj)
+ {
+ #if !defined(NO_GRAPHICS)
+-	if (context == NULL) return 0;
++	if (context == NULL) return NULL;
+ 	u32 t = obj->transform_id;
+ 	u32 baked = (u32)(app_context->transform_data_size / (16 * sizeof(float)));
+ 	const float* w;
+@@ -5620,8 +5670,18 @@ static int cm_cache_rect_px(SWFAppContext* app_context, DisplayObject* obj, int
+ 	else if (context->xform_mirror != NULL && context->xform_mirror_valid != NULL
+ 	         && t < context->xform_slot_count && context->xform_mirror_valid[t])
+ 		w = &context->xform_mirror[(size_t) t * 16];
+-	else
+-		return 0;
++	return w;
++#else
++	(void) app_context; (void) obj;
++	return NULL;
++#endif
++}
++
++static int cm_cache_rect_px(SWFAppContext* app_context, DisplayObject* obj, int r[4])
++{
++#if !defined(NO_GRAPHICS)
++	const float* w = entry_world_matrix(app_context, obj);
++	if (w == NULL) return 0;
+ 	float b[4];
+ 	if (!opaque_bg_local_bounds(obj, b)) return 0;
+ 	const float xs[4] = { b[0], b[1], b[0], b[1] };
+@@ -8981,6 +9041,37 @@ static float tf_tab_stop(float line_x, s16 ascent, s16 descent, int em, u16 fh,
+ // s30 w2b-lowq-text: the em square of the glyph run being snapped (the
+ // caller's run_em), read by the LOW field-local pen arm.
+ static int g_tf_low_pen_run_em = 1024;
++#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
++// s31 w1-lowq-pixels: at LOW, Flash flattens a glyph's curves coarsely, into
++// ceil(d / 0.5 px) lines for a curve d device px off its chord (FP32: gnash
++// morph_test1's text line, lowq_glyph_probe_df2 / _df3, style_changes_in_html).
++// The recompiler's glyph_low_data holds coarser tessellations per glyph
++// (swf.hpp); weak, so older generated code links. SWF_TF_LOW_GLYPH_TOL = the
++// 0.5 (0 = off).
++extern u32 __attribute__((weak)) glyph_low_data[];
++extern u32 __attribute__((weak)) glyph_low_count;
++extern u32 __attribute__((weak)) glyph_low_tiers;
++extern float __attribute__((weak)) glyph_low_tier[];
++static void tf_low_glyph_soup(size_t global_idx, float px_per_em, size_t* off, size_t* size)
++{
++	static float tol = -1.0f;
++	if (tol < 0.0f) {
++		const char* e = getenv("SWF_TF_LOW_GLYPH_TOL");
++		tol = (e != NULL) ? (float) atof(e) : 0.5f;
++	}
++	if (tol <= 0.0f || &glyph_low_count == NULL || global_idx >= glyph_low_count) return;
++	const u32* row = (const u32*) glyph_low_data + global_idx * (1 + 2 * glyph_low_tiers);
++	union { u32 u; float f; } dev;
++	dev.u = row[0];
++	for (u32 k = 0; k < glyph_low_tiers; k++) {
++		if (row[2 * k + 2] == 0 || dev.f * px_per_em > 1.001f * tol * glyph_low_tier[k]) continue;
++		*off = row[2 * k + 1];
++		*size = row[2 * k + 2];
++		return;
++	}
++}
++#endif
++static int g_tf_low_pen_align = 0;   // s31: the glyph's paragraph align (3 = justify)
+ static void tf_glyph_quarter_snap(float* xy, const TextFieldGlyphInfo* info,
+ 	const u32 (*sd)[4], size_t g_offset, size_t g_size, float scale,
+ 	float x_pos, float y_pos)
+@@ -9052,8 +9143,29 @@ static void tf_glyph_quarter_snap(float* xy, const TextFieldGlyphInfo* info,
+ 	if (pen_local_on && !info->has_matrix) {
+ 		const float ox = info->x * 20.0f, oy = info->y * 20.0f;
+ 		const float sox = rintf(ox / q) * q, soy = rintf(oy / q) * q;
+-		dx = sox + rintf((x_pos - ox) / q) * q - x_pos;
+-		if (pen_local_y_all || g_tf_low_pen_run_em == 1024)
++		float penx = rintf((x_pos - ox) / q);
++		// s31 w1-lowq-pixels: a DefineFont/DefineFont2 run (em 1024) rounds its
++		// .5 pens UP (FP32: morph_test1's 'a' at 68.5 -> 69, swfver_ceil_probe
++		// v5 / v6); the half-even evidence above is all DefineFont3.
++		// SWF_TF_LOW_PEN_DF2_UP=0 off.
++		static int pen_df2_up = -1;
++		if (pen_df2_up < 0) {
++			const char* e = getenv("SWF_TF_LOW_PEN_DF2_UP");
++			pen_df2_up = !(e != NULL && e[0] == '0');
++		}
++		if (pen_df2_up && g_tf_low_pen_run_em == 1024)
++			penx = floorf((x_pos - ox) / q + 0.5f);
++		dx = sox + penx * q - x_pos;
++		// s31 w1-lowq-pixels: a JUSTIFIED field keeps the world y (FP32 LOW
++		// style_changes_in_html field 5: of the three fields' records only its
++		// align differs, 3 vs 0). SWF_TF_LOW_PEN_JUSTIFY=0 off.
++		static int pen_justify_on = -1;
++		if (pen_justify_on < 0) {
++			const char* e = getenv("SWF_TF_LOW_PEN_JUSTIFY");
++			pen_justify_on = !(e != NULL && e[0] == '0');
++		}
++		if (pen_justify_on && g_tf_low_pen_align == 3) { }
++		else if (pen_local_y_all || g_tf_low_pen_run_em == 1024)
+ 			dy = soy + rintf((y_pos - oy) / q) * q - y_pos;
+ 	}
+ 	for (size_t v = 0; v < g_size; v++) {
+@@ -9778,6 +9890,12 @@ static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void*
+ 		if (_sd == NULL) _sd = (const u32 (*)[4]) shape_data;
+ 		size_t g_offset = (size_t)_gd[4 * global_idx][0];
+ 		size_t g_size = (size_t)_gd[4 * global_idx + 1][0];
++#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
++		if (!tf_mm && !info->device_font && !info->csm_advanced)
++			tf_low_glyph_soup(global_idx, scale / 20.0f
++				* ((context != NULL && context->stage_scale > 0.0f) ? context->stage_scale : 1.0f),
++				&g_offset, &g_size);
++#endif
+ 
+ 		if (g_size > 0 && g_size <= TF_GLYPH_MAX_VERTS) {
+ 			// Transform glyph vertices: scale from EM space + translate to position
+@@ -9790,6 +9908,7 @@ static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void*
+ 				xy_buf[2 * v + 1] = vy.f * scale + y_pos;
+ 			}
+ 			g_tf_low_pen_run_em = run_em;
++			g_tf_low_pen_align = (par_idx < par_count) ? pars[par_idx].align : 0;
+ 			tf_glyph_quarter_snap(xy_buf, info, _sd, g_offset, g_size, scale, x_pos, y_pos);
+ 			} else {
+ 				// s27 w2-avm1-text-layout: stage = M2 * T(lbox origin) *
+diff --git a/SWFModernRuntime/src/rendering/render_webgpu.c b/SWFModernRuntime/src/rendering/render_webgpu.c
+index da4ece26..f6736cb8 100644
+--- a/SWFModernRuntime/src/rendering/render_webgpu.c
++++ b/SWFModernRuntime/src/rendering/render_webgpu.c
+@@ -103,6 +103,15 @@ EM_JS(void, swf_render_stats, (double wb_calls, double wb_bytes, double draws, d
+ // Embedded WGSL shader sources
+ // ---------------------------------------------------------------------------
+ 
++// s31 w1-lowq-pixels: WGSL `stage * transform * pos` multiplies the MATRICES
++// first, and stage * transform rounds a huge translation to f32 after scaling
++// it, so geometry drawn back near the origin (visual/mask_far_translation:
++// x = +-1e8 px, FP32) lost its remainder. transform * pos cancels the two
++// exactly, so take that order when the translation is past 1e7 twips (where an
++// f32 ulp reaches a twip); every other draw keeps its bits.
++#define FAR_TRANSLATION_FIX(S) \
++"  if (max(abs(transform[3].x), abs(transform[3].y)) > 1.0e7) { out.position = " S " * (transform * pos); }\n"
++
+ // s28 w2-lowq-sample-point: Flash Player's quality=LOW vector rasteriser
+ // (Flash 32 captures: SWFRecomp-CC-history:SWFRecompDocs/plans/session28-fanout-reports/w1-local-oracles/
+ // w1-avm2-vector-flash/lowq_sample_point.low.png and
+@@ -182,7 +191,7 @@ EM_JS(void, swf_render_stats, (double wb_calls, double wb_bytes, double draws, d
+ "  let lq_ey = select(abs(lq_eps), 0.0, (in.style.x & 0x10000u) != 0u || transform[2].z > 1.5);\n" \
+ "  let lq_ex = select(0.0, lq_ey, lq_eps < 0.0 && (in.style.x & 0x20000u) == 0u);\n" \
+ "  lq_stage[2] = vec4f(0.0, 0.0, 1.0, 0.0);\n" \
+-"  out.position = lq_stage * transform * pos;\n" \
++"  out.position = lq_stage * transform * pos;\n" FAR_TRANSLATION_FIX("lq_stage") \
+ "  var lq_paint = pos;\n" \
+ "  if (lq_wh.x > 0.0) {\n" \
+ "    let p = out.position;\n" \
+@@ -224,7 +233,19 @@ EM_JS(void, swf_render_stats, (double wb_calls, double wb_bytes, double draws, d
+ "    }\n"
+ #else
+ #define LOWQ_POS_DECL "let"
+-#define LOWQ_VS_POSITION "  out.position = stage_transform.matrix * transform * pos;\n"
++// s31 w1-lowq-pixels PROTOTYPE, off (0): Flash's 4x4 HIGH sample grid sits up /
++// left of the pixel centre, ours is centred. Moving every HIGH vertex by this
++// many TWIPS (right and down) takes the difference out on average; edges on
++// the quarter pixel are unaffected below 2.5. 1.25 (= 1/16 px at 1:1) brings
++// 13 of 15 HIGH rows closer. It moves every HIGH row, so it needs a full
++// images run before it becomes the default.
++#ifndef HIGH_SAMPLE_BIAS_TWIPS
++#define HIGH_SAMPLE_BIAS_TWIPS 0.0
++#endif
++#define HSB_STR2(x) #x
++#define HSB_STR(x) HSB_STR2(x)
++#define LOWQ_VS_POSITION "  out.position = stage_transform.matrix * transform * pos;\n" FAR_TRANSLATION_FIX("stage_transform.matrix") \
++"  out.position += vec4f(abs(stage_transform.matrix[0].x), -abs(stage_transform.matrix[1].y), 0.0, 0.0) * " HSB_STR(HIGH_SAMPLE_BIAS_TWIPS) ";\n"
+ #define LOWQ_PAINT_POS "pos"
+ #define LOWQ_SPREAD_FIX ""
+ #endif
+@@ -4010,6 +4031,84 @@ static u32 lowq_stroke_tie_bit(void)
+ // render_webgpu_stroke_snap (consumed by that draw; cleared by the gradient /
+ // bitmap tris draws, which carry no such bit).
+ static int g_lowq_stroke_soup_next = 0;
++// s31 w1-lowq-pixels: at HIGH, Flash rounds the corners of a straight stroke
++// segment's OUTLINE to the quarter pixel (visual/cache_as_bitmap/drawing_api,
++// FP32: a 1-px 2:1 diagonal covers 1.25 px per column). Not the points of a
++// join / cap arc, and not a run with a flattened curve in it: Flash rounds the
++// curve's control points, not our chord points (all-vertex rounding loses
++// acid-shapes and seven stroke fixtures). SWF_STROKE_OUTLINE_Q=0 turns it off.
++#if MSAA_SAMPLES > 1
++static u8* stroke_oq = NULL;
++static u32* stroke_oq_hash = NULL;
++static size_t stroke_oq_cap = 0;
++#endif
++static inline void stroke_outline_round(double* x, double* y)
++{
++	*x = floor(4.0 * *x + 0.5) * 0.25;
++	*y = floor(4.0 * *y + 0.5) * 0.25;
++}
++
++// Per soup vertex, 1 = round it; NULL = round none. xy (stride xs floats) and
++// cen (stride 2) are the n vertex positions and their centres in local twips.
++static const u8* stroke_outline_select(const float* xy, int xs, const float* cen, size_t n)
++{
++#if MSAA_SAMPLES > 1
++	static int on = -1;
++	if (on < 0)
++	{
++		const char* e = getenv("SWF_STROKE_OUTLINE_Q");
++		on = !(e != NULL && e[0] == '0');
++	}
++	if (!on || n < 3) return NULL;
++	// Whole-twip centres only: a flattened curve's inner points are not.
++	for (size_t v = 0; v < 2 * n; v++)
++		if (cen[v] != floorf(cen[v])) return NULL;
++	size_t cap = 64;
++	while (cap < 2 * n) cap *= 2;
++	if (cap > stroke_oq_cap)
++	{
++		u8* q = (u8*) realloc(stroke_oq, cap);
++		if (q != NULL) stroke_oq = q;
++		u32* h = (u32*) realloc(stroke_oq_hash, cap * sizeof(u32));
++		if (h != NULL) stroke_oq_hash = h;
++		if (q == NULL || h == NULL) return NULL;
++		stroke_oq_cap = cap;
++	}
++	memset(stroke_oq_hash, 0, cap * sizeof(u32));
++	// Triangle with one centre = join / cap fan; the others are segment quads.
++	#define SOQ_FAN(t) (cen[6*(t)] == cen[6*(t)+2] && cen[6*(t)] == cen[6*(t)+4] \
++	                    && cen[6*(t)+1] == cen[6*(t)+3] && cen[6*(t)+1] == cen[6*(t)+5])
++	#define SOQ_SLOT(v) ((((u32) (s32) cen[2*(v)] * 73856093u) ^ ((u32) (s32) cen[2*(v)+1] * 19349663u)) \
++	                     * 2654435761u >> 7 & (u32) (cap - 1))
++	#define SOQ_SAME(v, w) (cen[2*(w)] == cen[2*(v)] && cen[2*(w)+1] == cen[2*(v)+1] \
++	                        && fabsf(xy[xs*(w)] - xy[xs*(v)]) < 0.05f \
++	                        && fabsf(xy[xs*(w)+1] - xy[xs*(v)+1]) < 0.05f)
++	memset(stroke_oq, 1, n);
++	for (int pass = 0; pass < 2; pass++)
++	{
++		for (size_t t = 0; t < n / 3; t++)
++		{
++			if (SOQ_FAN(t) != pass) continue;
++			for (size_t v = 3 * t; v < 3 * t + 3; v++)
++			{
++				u32 h = SOQ_SLOT(v);
++				while (stroke_oq_hash[h] != 0 && !SOQ_SAME(v, stroke_oq_hash[h] - 1))
++					h = (h + 1) & (u32) (cap - 1);
++				if (pass == 0) { if (stroke_oq_hash[h] == 0) stroke_oq_hash[h] = (u32) v + 1; }
++				else stroke_oq[v] = stroke_oq_hash[h] != 0;  // on a quad corner
++			}
++		}
++	}
++	#undef SOQ_FAN
++	#undef SOQ_SLOT
++	#undef SOQ_SAME
++	return stroke_oq;
++#else
++	(void) xy; (void) xs; (void) cen; (void) n;
++	return NULL;
++#endif
++}
++
+ static size_t hairline_restage(WebGPURenderContext* ctx, size_t offset,
+                                size_t num_verts, u32 transform_id)
+ {
+@@ -4166,6 +4265,9 @@ static size_t hairline_restage(WebGPURenderContext* ctx, size_t offset,
+ 		const double kx = (sdx > 1e-12) ? target_px / (emitted * sdx) : k_uni;
+ 		const double ky = (sdy > 1e-12) ? target_px / (emitted * sdy) : k_uni;
+ 
++		const u8* oq = (rs >= offset && rs + rn <= end)
++			? stroke_outline_select((const float*) ctx->shape_data + rs * 4, 4,
++			                        (const float*) hairline_centres + (size_t) hairline_runs[r][2] * 2, rn) : NULL;
+ 		for (size_t v = 0; v < rn; v++)
+ 		{
+ 			const size_t gv = rs + v;
+@@ -4219,7 +4321,9 @@ static size_t hairline_restage(WebGPURenderContext* ctx, size_t offset,
+ 			else
+ #endif
+ 			if (snap_ok) stroke_snap_place(&cdx, &cdy, &odx, &ody, W, fx, fy, sf, hinted);
+-			const double ndx = cdx + odx - Cx, ndy = cdy + ody - Cy;
++			double ndx = cdx + odx, ndy = cdy + ody;
++			if (oq != NULL && oq[v]) stroke_outline_round(&ndx, &ndy);
++			ndx -= Cx; ndy -= Cy;
+ 			// Back to local.
+ 			vx.f = (float) (( By * ndx - Bx * ndy) / det);
+ 			vy.f = (float) ((-Ay * ndx + Ax * ndy) / det);
+@@ -4372,6 +4476,7 @@ const float* render_webgpu_stroke_snap(WebGPURenderContext* ctx, const StrokeSna
+ 	}
+ 	float* out = (float*) malloc((size_t) src->n * 2 * sizeof(float));
+ 	if (out == NULL) return NULL;
++	const u8* oq = stroke_outline_select(src->xy, 2, src->cen, src->n);
+ 	for (unsigned v = 0; v < src->n; v++)
+ 	{
+ 		const double vx = src->xy[v * 2], vy = src->xy[v * 2 + 1];
+@@ -4418,7 +4523,9 @@ const float* render_webgpu_stroke_snap(WebGPURenderContext* ctx, const StrokeSna
+ 		else
+ #endif
+ 		if (snap_ok) stroke_snap_place(&cdx, &cdy, &odx, &ody, W, fx, fy, sf, hinted);
+-		const double ndx = cdx + odx - Cx, ndy = cdy + ody - Cy;
++		double ndx = cdx + odx, ndy = cdy + ody;
++		if (oq != NULL && oq[v]) stroke_outline_round(&ndx, &ndy);
++		ndx -= Cx; ndy -= Cy;
+ 		out[v * 2]     = (float) (( By * ndx - Bx * ndy) / det);
+ 		out[v * 2 + 1] = (float) ((-Ay * ndx + Ax * ndy) / det);
+ 	}
+@@ -8528,6 +8635,11 @@ static const char* color_matrix_wgsl =
+ 	"  var s = vec4f(0.0, 0.0, 0.0, src.a);\n"
+ 	"  if (src.a > 0.0) { s = vec4f(src.rgb / src.a, src.a); }\n"
+ 	"  var bias = p.bias;\n"
++	// s31 w1-lowq-pixels: on a transparent texel Flash adds the GREEN offset
++	// into red (wrapping at 256) and leaves green 0 (FP32: every cell of
++	// visual/filters/color_matrix_transparent; twin of avm2_bitmap.c
++	// color_matrix_pixel).
++	"  if (src.a <= 0.0) { let rg = bias.x + bias.y; bias.x = rg - 256.0 * max(floor(rg / 256.0), 0.0); bias.y = 0.0; }\n"
+ 	"  if (bias.w > 32768.0) { bias.w = bias.w - 65536.0; }\n"
+ 	"  let c = clamp(vec4f(dot(p.r, s), dot(p.g, s), dot(p.b, s), dot(p.a, s))\n"
+ 	"                + bias / 255.0, vec4f(0.0), vec4f(1.0));\n"
+diff --git a/SWFRecomp/include/swf.hpp b/SWFRecomp/include/swf.hpp
+index cd3ae26a..37035d34 100644
+--- a/SWFRecomp/include/swf.hpp
++++ b/SWFRecomp/include/swf.hpp
+@@ -253,6 +253,20 @@ namespace SWFRecomp
+ 		size_t current_bitmap;
+ 		std::stringstream glyph_data;
+ 		size_t current_glyph;
++		// s31 w1-lowq-pixels: Flash's LOW rasteriser flattens a glyph's curves
++		// coarsely: a quadratic whose largest deviation from its chord is d
++		// device px becomes ceil(d / 0.5) equal-parameter lines (fit on FP32).
++		// Per glyph: D = its largest d in em units (float bits), then for every
++		// tier r of GLYPH_LOW_TIER a tessellation {shape offset, size} with
++		// ceil(d / (D / r)) lines per curve (r = 1: every curve is its chord).
++		// The runtime takes the first tier fine enough at the drawn size.
++		// glyph_low_tol: D / r of the pass interpretShape is on, < 0 = the
++		// normal flattening.
++		static constexpr u32 GLYPH_LOW_TIERS = 4;
++		static constexpr float GLYPH_LOW_TIER[GLYPH_LOW_TIERS] = { 1.0f, 2.0f, 4.0f, 8.0f };
++		std::stringstream glyph_low_data;
++		float glyph_low_tol = -1.0f;
++		float glyph_max_dev = 0.0f;
+ 		std::stringstream text_data;
+ 		std::stringstream text_char_codes;  // parallel to text_data: Unicode code point per glyph
+ 		size_t current_text;
+diff --git a/SWFRecomp/src/swf.cpp b/SWFRecomp/src/swf.cpp
+index ea96a29e..2fd8847f 100644
+--- a/SWFRecomp/src/swf.cpp
++++ b/SWFRecomp/src/swf.cpp
+@@ -1483,6 +1483,15 @@ namespace SWFRecomp
+ 						  << (current_glyph ? glyph_data.str() : "\t0\n")
+ 						  << "};" << endl
+ 						  << endl
++						  << "u32 glyph_low_count = " << to_string(current_glyph) << ";" << endl
++						  << "u32 glyph_low_tiers = " << to_string(GLYPH_LOW_TIERS) << ";" << endl
++						  << "float glyph_low_tier[] = { " << [] { std::string t; for (float r : GLYPH_LOW_TIER) t += to_string(r) + "f, "; return t; }() << "};" << endl
++						  << "u32 glyph_low_data[" << to_string(current_glyph ? current_glyph : 1) << "]["
++						  << to_string(1 + 2 * GLYPH_LOW_TIERS) << "] =" << endl
++						  << "{" << endl
++						  << (current_glyph ? glyph_low_data.str() : "\t{ 0 }\n")
++						  << "};" << endl
++						  << endl
+ 						  << "u32 text_data[" << to_string(current_text ? current_text : 1) << "] =" << endl
+ 						  << "{" << endl
+ 						  << (current_text ? text_data.str() : "\t0\n")
+@@ -3034,9 +3043,11 @@ namespace SWFRecomp
+ 				// Collect glyph entries — device font fallback may patch empty ones later
+ 				std::vector<std::pair<size_t, size_t>> font_glyph_entries;
+ 				std::vector<std::pair<size_t, size_t>> font_glyph_path_entries;
++				std::vector<std::array<u32, 1 + 2 * GLYPH_LOW_TIERS>> font_glyph_low;   // see glyph_low_data
+ 				for (u16 i = 0; i < num_entries; ++i)
+ 				{
+ 					size_t glyph_start = 3*current_tri;
++					glyph_max_dev = 0.0f;
+ 
+ 					cur_pos = offset_table + entry_offsets[i];
+ 					interpretShape(context, tag);
+@@ -3044,6 +3055,22 @@ namespace SWFRecomp
+ 					size_t glyph_size = 3*current_tri - glyph_start;
+ 					font_glyph_entries.push_back({glyph_start, glyph_size});
+ 					font_glyph_path_entries.push_back({0, 0}); // filled by device font fallback
++
++					// s31 w1-lowq-pixels: the LOW tessellations (glyph_low_data).
++					std::array<u32, 1 + 2 * GLYPH_LOW_TIERS> low{};
++					const float max_dev = glyph_max_dev;
++					low[0] = VAL(u32, &max_dev);
++					for (u32 k = 0; glyph_size > 0 && max_dev > 0.0f && k < GLYPH_LOW_TIERS; ++k)
++					{
++						const size_t low_start = 3*current_tri;
++						glyph_low_tol = max_dev / GLYPH_LOW_TIER[k];
++						cur_pos = offset_table + entry_offsets[i];
++						interpretShape(context, tag);
++						low[2*k + 1] = (u32) low_start;
++						low[2*k + 2] = (u32) (3*current_tri - low_start);
++					}
++					glyph_low_tol = -1.0f;
++					font_glyph_low.push_back(low);
+ 				}
+ 
+ 				// Read code table for DefineFont2/3
+@@ -3410,6 +3437,10 @@ namespace SWFRecomp
+ 							   << "\t" << to_string(font_glyph_entries[i].second) << "," << endl
+ 							   << "\t" << to_string(font_glyph_path_entries.size() > i ? font_glyph_path_entries[i].first : 0) << "," << endl
+ 							   << "\t" << to_string(font_glyph_path_entries.size() > i ? font_glyph_path_entries[i].second : 0) << "," << endl;
++					glyph_low_data << "\t{ ";
++					for (u32 k = 0; k < 1 + 2 * GLYPH_LOW_TIERS; ++k)
++						glyph_low_data << to_string(font_glyph_low.size() > i ? font_glyph_low[i][k] : 0) << "u, ";
++					glyph_low_data << "}," << endl;
+ 					current_glyph += 1;
+ 				}
+ 
+@@ -10007,6 +10038,18 @@ namespace SWFRecomp
+ 							                           shapeCurveTolTwips(is_font));
+ 							levien_active = true;
+ 							num_passes = (levien_params.count < 1) ? 1 : levien_params.count;
++							if (is_font)
++							{
++								float dev_x = (float) control.x - 0.5f * ((float) current.x + (float) anchor.x);
++								float dev_y = (float) control.y - 0.5f * ((float) current.y + (float) anchor.y);
++								float dev = 0.5f * sqrtf(dev_x*dev_x + dev_y*dev_y);
++								glyph_max_dev = std::max(glyph_max_dev, dev);
++								if (glyph_low_tol > 0.0f)
++								{
++									levien_active = false;
++									num_passes = (u32) std::max(1.0f, ceilf(dev / glyph_low_tol - 1e-3f));
++								}
++							}
+ 						}
+ 
+ 						else

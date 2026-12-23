@@ -1,0 +1,2896 @@
+diff --git a/SWFModernRuntime/include/actionmodern/action.h b/SWFModernRuntime/include/actionmodern/action.h
+index f04bb71f..c5485891 100644
+--- a/SWFModernRuntime/include/actionmodern/action.h
++++ b/SWFModernRuntime/include/actionmodern/action.h
+@@ -319,8 +319,8 @@ void actionDrainPendingLoadInits(SWFAppContext* app_context);
+ // Same, but for the final tick / loop exit: no next tick exists, so entries
+ // queued by THIS tick fire too instead of being dropped.
+ void actionDrainPendingLoadInitsFinal(SWFAppContext* app_context);
+-// Non-zero while at least one onLoadInit is parked — an exit-condition reason
+-// to keep ticking, like a pending MCL load.
++// Non-zero while an onLoadInit is parked or a LocalConnection message is
++// undelivered — an exit-condition reason to keep ticking, like a pending MCL load.
+ int actionHasPendingLoadInits(void);
+ // ImportAssets: load an imported SWF's init function in the current context
+ void actionImportAssets(SWFAppContext* app_context, const char* url);
+diff --git a/SWFModernRuntime/include/actionmodern/avm1_amf.h b/SWFModernRuntime/include/actionmodern/avm1_amf.h
+index acb3ac36..e4b7d114 100644
+--- a/SWFModernRuntime/include/actionmodern/avm1_amf.h
++++ b/SWFModernRuntime/include/actionmodern/avm1_amf.h
+@@ -6,10 +6,9 @@
+ // Three subsystems that all sit on one AMF0 codec, carved out of action.c the
+ // same way math.c / date.c / registered_class.c were:
+ //
+-//   * writer/reader — ActionVar <-> AMF0. Two writer modes: the WIRE mode used
+-//     by LocalConnection.send and NetConnection.call, and the LSO mode used for
+-//     SharedObject.getSize()/flush() byte counting. They differ only in how
+-//     arrays are shaped (see avm1_amf.c).
++//   * writer/reader — ActionVar <-> AMF0, one codec for LocalConnection,
++//     NetConnection and SharedObject. The channels differ in how arrays are
++//     shaped and in how the reference table is scoped (see avm1_amf.c).
+ //   * SharedObject — a same-run getLocal cache, plus .sol files read and written
+ //     through the test harness's store when there is one (amf_lso.h).
+ //   * NetConnection.call/addHeader — a per-connection message queue drained
+@@ -30,28 +29,47 @@
+ // Writer / reader
+ // ------------------------------------------------------------------
+ 
+-typedef enum
++// The first exception an XML attribute conversion raised while a value was
++// being written. The value is completed and queued regardless; the caller then
++// raises the error with avm1Rethrow.
++typedef struct
++{
++	int set;
++	ActionVar value;
++} Avm1AmfError;
++
++// Script-defined Dates a read produced, waiting for their constructor.
++typedef struct
+ {
+-	AVM1_AMF_WIRE = 0,   // LocalConnection.send / NetConnection.call
+-	AVM1_AMF_LSO = 1,    // SharedObject .sol body (getSize / flush)
+-} Avm1AmfMode;
+-
+-// Serialize one value. Returns a malloc'd buffer (NULL on failure) and writes
+-// its length to *out_len. Each call starts a fresh reference table, which is
+-// what Flash does per top-level value.
+-unsigned char* avm1AmfWriteValue(SWFAppContext* app_context, ActionVar* v,
+-                                 Avm1AmfMode mode, size_t* out_len);
+-
+-// Serialize the `data` bag of a SharedObject as an LSO body (bare name/value
+-// pairs, no object header or terminator).
++	ASFunction* ctor;
++	ASObject* obj;
++} Avm1AmfDate;
++
++typedef struct
++{
++	Avm1AmfDate* items;
++	int count, cap;
++} Avm1AmfDates;
++
++// Serialize the `data` bag of a SharedObject as an LSO body: for each property
++// a u16-prefixed name, the value and a zero byte. Malloc'd. The first form
++// raises an XML attribute error itself; the second leaves it in *err so the
++// caller can store the body first, as flush() does.
+ unsigned char* avm1AmfWriteLsoBody(SWFAppContext* app_context, ASObject* data,
+                                    size_t* out_len);
++unsigned char* avm1AmfWriteLsoBodyDeferred(SWFAppContext* app_context, ASObject* data,
++                                           size_t* out_len, Avm1AmfError* err);
+ 
+-// Deserialize one value. Malformed input yields UNDEFINED. The reference table
+-// starts empty per call, so a reference into an earlier sibling value resolves
+-// to undefined — Flash behaves the same way.
+-ActionVar avm1AmfReadValue(SWFAppContext* app_context,
+-                           const unsigned char* p, size_t n);
++// Read such a body (the bytes after the .sol header) into a new `data` object.
++typedef enum
++{
++	AVM1_AMF_LSO_OK,
++	AVM1_AMF_LSO_MALFORMED,  // treat as if nothing was saved
++	AVM1_AMF_LSO_DECLINED,   // holds a Date while `Date` is a script function:
++	                         // getLocal returns undefined and caches nothing
++} Avm1AmfLsoResult;
++Avm1AmfLsoResult avm1AmfReadLsoBody(SWFAppContext* app_context, const unsigned char* p,
++                                    size_t n, ASObject** out_data);
+ 
+ // ------------------------------------------------------------------
+ // SharedObject
+@@ -88,8 +106,30 @@ int avm1AmfNetConnectionsPending(void);
+ // LocalConnection is a wire channel: arguments are serialized at send() time
+ // and deserialized at delivery, so the receiver gets a deep copy with Flash's
+ // own type translations (display objects become undefined, functions become
+-// plain objects, and so on).
+-unsigned char* avm1AmfSerializeArg(SWFAppContext* app_context, ActionVar* v,
+-                                   size_t* out_len);
+-ActionVar avm1AmfDeserializeArg(SWFAppContext* app_context,
+-                                const unsigned char* p, size_t n);
++// plain objects, and so on). Arguments are processed last to first and share
++// one reference table; `shared_refs = 0` gives each its own, which is how the
++// AVM2 half of the registry encodes and decodes them.
++void avm1AmfSerializeArgs(SWFAppContext* app_context, ActionVar* args, int count,
++                          int shared_refs, unsigned char** out, size_t* out_len,
++                          Avm1AmfError* err);
++void avm1AmfDeserializeArgs(SWFAppContext* app_context, unsigned char* const* data,
++                            const size_t* len, int count, int shared_refs,
++                            ActionVar* out, Avm1AmfDates* dates);
++
++// Run the constructors a read deferred, newest first (`run` = 0 only frees
++// them, for when the receiving callback threw).
++void avm1AmfFinishDates(SWFAppContext* app_context, Avm1AmfDates* dates, int run);
++
++// ------------------------------------------------------------------
++// Runtime hooks the codec calls (action.c)
++// ------------------------------------------------------------------
++
++typedef void (*Avm1ProtectedFn)(SWFAppContext* app_context, void* env);
++int avm1ProtectedCall(SWFAppContext* app_context, Avm1ProtectedFn fn, void* env, ActionVar* exc);
++void avm1Rethrow(SWFAppContext* app_context, Avm1AmfError* err);
++void avm1ReportUncaught(SWFAppContext* app_context, ActionVar* exc);
++char* avm1AmfXmlMarkup(SWFAppContext* app_context, ASObject* doc, Avm1AmfError* err, u32* out_len);
++int avm1AmfDateBinding(SWFAppContext* app_context, int ignore_hidden, ActionVar* out, ActionVar* exc);
++int avm1AmfIsNativeFunction(const ASFunction* fn);
++ActionVar avm1AmfConstructNative(SWFAppContext* app_context, ASFunction* ctor);
++int avm1AmfRunDeferredDate(SWFAppContext* app_context, ASFunction* ctor, ASObject* obj);
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index d85b6fdc..7dafedc8 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -794,6 +794,7 @@ char g_stage_quality[16] = "HIGH"; // _quality / _highquality — stage-wide, no
+ int g_use_network = 0;       // UseNetwork flag from FileAttributes tag
+ u32 g_max_call_depth = 256;  // Default; overridden by tagScriptLimits()
+ u8 g_execution_halted = 0;   // Set when recursion limit is hit; halts all further script execution
++static u8 g_avm1_stopped = 0; // Sticky halt: unlike the flag above, survives into later scripts
+ 
+ // --- Execution timeout mechanism ---
+ // Mirrors Ruffle's max_execution_duration: checks wall-clock time every N actions
+@@ -3830,6 +3831,7 @@ typedef struct {
+ 	unsigned char* arg_data[MAX_LC_MSG_ARGS];
+ 	size_t arg_len[MAX_LC_MSG_ARGS];
+ 	int num_args;
++	int shared_refs;      // 1: the arguments share one AMF0 reference table
+ 	ASObject* sender;
+ 	int had_receiver;     // 1 if channel had listener at send time
+ } LCMessage;
+@@ -4022,30 +4024,42 @@ static ActionVar builtin_lc_send(SWFAppContext* app_context, ActionVar* args, u3
+ 
+ 	// Check if channel has a receiver at send time — in either VM.
+ 	int had_receiver = (lc_find_receiver(key) != NULL) ? 1 : 0;
++	int shared_refs = 1;
+ #ifdef SWF_AVM2
+-	if (!had_receiver) had_receiver = avm2_net_local_connection_has_channel(key);
++	if (!had_receiver)
++	{
++		had_receiver = avm2_net_local_connection_has_channel(key);
++		// The AVM2 half decodes every argument on its own.
++		if (had_receiver) shared_refs = 0;
++	}
+ #endif
+ 
+-	// Queue message
+-	if (g_lc_message_count >= MAX_LC_MESSAGES) { ret.data.numeric_value = 1; return ret; }
+-	LCMessage* msg = &g_lc_messages[g_lc_message_count++];
+-	strncpy(msg->channel_key, key, 255); msg->channel_key[255] = '\0';
+-	strncpy(msg->method, method_buf, 255); msg->method[255] = '\0';
+-	msg->sender = lc;
+-	msg->had_receiver = had_receiver;
+-
+-	// Serialize the extra args (everything past channel_name and method_name).
+-	// Each argument gets its own reference table — Flash starts a fresh one per
+-	// top-level value, so a cross-argument reference does not resolve.
+-	msg->num_args = 0;
+-	for (u32 i = 2; i < arg_count && msg->num_args < MAX_LC_MSG_ARGS; i++)
+-	{
+-		size_t n = 0;
+-		msg->arg_data[msg->num_args] = avm1AmfSerializeArg(app_context, &args[i], &n);
+-		msg->arg_len[msg->num_args] = n;
+-		msg->num_args++;
++	// Serialize the extra args (everything past channel_name and method_name)
++	// into locals first: an XML attribute's toString can run script, and that
++	// script may itself send(). The message is queued even when a conversion
++	// threw; the error surfaces afterwards.
++	LCMessage built;
++	memset(&built, 0, sizeof(built));
++	u32 extra = arg_count - 2;
++	built.num_args = (extra > MAX_LC_MSG_ARGS) ? MAX_LC_MSG_ARGS : (int) extra;
++	built.shared_refs = shared_refs;
++	Avm1AmfError err = {0};
++	avm1AmfSerializeArgs(app_context, &args[2], built.num_args, shared_refs,
++	                     built.arg_data, built.arg_len, &err);
++
++	if (g_lc_message_count >= MAX_LC_MESSAGES)
++	{
++		for (int i = 0; i < built.num_args; i++) free(built.arg_data[i]);
++		ret.data.numeric_value = 1;
++		return ret;
+ 	}
++	strncpy(built.channel_key, key, 255);
++	strncpy(built.method, method_buf, 255);
++	built.sender = lc;
++	built.had_receiver = had_receiver;
++	g_lc_messages[g_lc_message_count++] = built;
+ 
++	avm1Rethrow(app_context, &err);
+ 	ret.data.numeric_value = 1; // true
+ 	return ret;
+ }
+@@ -4163,6 +4177,50 @@ static void lc_dispatch_onStatus(SWFAppContext* app_context, ASObject* sender, c
+ 	g_special_depth--;
+ }
+ 
++typedef struct
++{
++	ASObject* target;
++	const char* name;    // receiver method, or the onStatus level when args == NULL
++	ActionVar* args;
++	int num_args;
++	int is_status;
++} LCCall;
++
++static void lc_call_body(SWFAppContext* app_context, void* env)
++{
++	LCCall* c = (LCCall*) env;
++	if (c->is_status) lc_dispatch_onStatus(app_context, c->target, c->name);
++	else lc_dispatch_method(app_context, c->target, c->name, c->args, c->num_args);
++}
++
++// A throw out of one callback is reported and does not stop later deliveries.
++static int lc_call_contained(SWFAppContext* app_context, LCCall* c)
++{
++	ActionVar exc = {0};
++	if (!avm1ProtectedCall(app_context, lc_call_body, c, &exc)) return 1;
++	avm1ReportUncaught(app_context, &exc);
++	return 0;
++}
++
++static void lc_send_status(SWFAppContext* app_context, ASObject* sender, const char* level)
++{
++	LCCall c = { sender, level, NULL, 0, 1 };
++	lc_call_contained(app_context, &c);
++}
++
++// Decode a message's arguments, call the receiver, then run the constructors of
++// any script-defined Date the decoder had to build (skipped if the call threw).
++static void lc_deliver(SWFAppContext* app_context, ASObject* receiver, const char* method,
++                       unsigned char* const* data, const size_t* len, int num_args,
++                       int shared_refs)
++{
++	ActionVar delivered[MAX_LC_MSG_ARGS];
++	Avm1AmfDates dates = {0};
++	avm1AmfDeserializeArgs(app_context, data, len, num_args, shared_refs, delivered, &dates);
++	LCCall c = { receiver, method, num_args > 0 ? delivered : NULL, num_args, 0 };
++	avm1AmfFinishDates(app_context, &dates, lc_call_contained(app_context, &c));
++}
++
+ // Process all queued LocalConnection messages. Called at end of frame.
+ void processLocalConnectionMessages(SWFAppContext* app_context)
+ {
+@@ -4187,7 +4245,7 @@ void processLocalConnectionMessages(SWFAppContext* app_context)
+ 		if (receiver == NULL && !avm2_receiver)
+ 		{
+ 			// No receiver at send time, or it went away before delivery → error
+-			lc_dispatch_onStatus(app_context, msg->sender, "error");
++			lc_send_status(app_context, msg->sender, "error");
+ 		}
+ #ifdef SWF_AVM2
+ 		else if (receiver == NULL)
+@@ -4196,7 +4254,7 @@ void processLocalConnectionMessages(SWFAppContext* app_context)
+ 			// callee dispatch (and its own AMF0 reader, reading the very bytes
+ 			// this send serialized); the sender's status fires first, exactly as
+ 			// in the AVM1-to-AVM1 path below.
+-			lc_dispatch_onStatus(app_context, msg->sender, "status");
++			lc_send_status(app_context, msg->sender, "status");
+ 			avm2_net_local_connection_deliver_from_avm1(
+ 				msg->channel_key, msg->method, msg->arg_data, msg->arg_len,
+ 				msg->num_args);
+@@ -4204,15 +4262,11 @@ void processLocalConnectionMessages(SWFAppContext* app_context)
+ #endif
+ 		else
+ 		{
+-			// Deserialize on delivery, so the receiver sees a deep copy.
+-			ActionVar delivered[MAX_LC_MSG_ARGS];
+-			for (int a = 0; a < msg->num_args; a++)
+-				delivered[a] = avm1AmfDeserializeArg(app_context, msg->arg_data[a],
+-				                                    msg->arg_len[a]);
+-			// Success: fire onStatus status, then call method on receiver
+-			lc_dispatch_onStatus(app_context, msg->sender, "status");
+-			lc_dispatch_method(app_context, receiver, msg->method,
+-			                   msg->num_args > 0 ? delivered : NULL, msg->num_args);
++			// Success: fire onStatus status, then decode (the receiver sees a
++			// deep copy) and call the method.
++			lc_send_status(app_context, msg->sender, "status");
++			lc_deliver(app_context, receiver, msg->method, msg->arg_data, msg->arg_len,
++			           msg->num_args, msg->shared_refs);
+ 		}
+ 		for (int a = 0; a < msg->num_args; a++)
+ 		{
+@@ -22075,6 +22129,12 @@ static void xml_parse_into(SWFAppContext* app_context, ASObject* doc, const char
+ 
+ // ---- XML toString Serializer ----
+ 
++static ASObject* getVersionedArrayProto(SWFAppContext* app_context);
++
++// A function compiled from bytecode records the SWF version it was defined
++// under; natives are zero-initialised (see the ASFunction field docs).
++static int functionIsNative(const ASFunction* fn) { return fn->swf_version == 0; }
++
+ // Appends serialized XML to a dynamic buffer
+ typedef struct { char* buf; u32 len; u32 cap; } XmlBuf;
+ 
+@@ -22093,44 +22153,166 @@ static void xb_append(SWFAppContext* app_context, XmlBuf* xb, const char* s, u32
+ 	xb->buf[xb->len] = '\0';
+ }
+ 
+-static void xml_serialize_attrs(SWFAppContext* app_context, ASObject* node, XmlBuf* xb) {
++// Attribute values are converted to strings while the document is serialized,
++// so a script-defined toString can run (and throw) here. The first error is
++// recorded in `err` and the walk continues without calling back into script:
++// AMF0 channels still send the finished markup, while XML.toString discards it
++// and rethrows (avm1/xml_stringification_error_*,
++// localconnection_serialize_strict_array_xml_stringification_error).
++typedef struct { ActionVar* v; char* out; } XmlAttrConv;
++
++static char* xml_attr_to_wtf8(SWFAppContext* app_context, ActionVar* v)
++{
++	ActionVar copy = *v;
++	char num_buf[17];
++	pushVar(app_context, &copy);
++	convertString(app_context, num_buf);
++	u32 n = STACK_TOP_N;
++	const uint16_t* u16 = (const uint16_t*) (uintptr_t) STACK_TOP_VALUE;
++	int cap = (int) (n * 3 + 1);
++	char* out = (char*) malloc((size_t) cap);
++	if (out != NULL)
++	{
++		out[0] = '\0';
++		if (n > 0 && u16 != NULL) u16_to_wtf8(u16, n, out, cap);
++	}
++	POP();
++	return out;
++}
++
++static void xml_attr_conv_body(SWFAppContext* app_context, void* env)
++{
++	XmlAttrConv* c = (XmlAttrConv*) env;
++	c->out = xml_attr_to_wtf8(app_context, c->v);
++}
++
++#define XML_ATTR_ARRAY_DEPTH 32
++
++// Conversion used once an error has been recorded: primitives and values whose
++// toString is native convert normally, an array joins its elements by this same
++// rule, and anything with a script-defined or non-callable toString reads as
++// its bare type name.
++static char* xml_attr_without_script(SWFAppContext* app_context, ActionVar* v,
++                                     ASArray** stack, int depth)
++{
++	ASObject* chain = NULL;
++	if (v->type == ACTION_STACK_VALUE_FUNCTION) return strdup("[type Function]");
++	if (v->type == ACTION_STACK_VALUE_ARRAY)
++	{
++		ASArray* arr = (ASArray*) (uintptr_t) v->data.numeric_value;
++		chain = (arr != NULL && arr->props != NULL) ? arr->props
++		                                            : getVersionedArrayProto(app_context);
++	}
++	else if (v->type == ACTION_STACK_VALUE_OBJECT)
++	{
++		chain = (ASObject*) (uintptr_t) v->data.numeric_value;
++		if (chain != NULL && (chain->native_type == NATIVE_TEXTFIELD ||
++		                      chain->native_type == NATIVE_BUTTON))
++			return xml_attr_to_wtf8(app_context, v);
++	}
++	else
++		return xml_attr_to_wtf8(app_context, v);
++
++	// Stored value only: an accessor named toString is never called.
++	ActionVar* ts = getPropertyWithPrototype(chain, "toString", 8);
++	ASFunction* fn = (ts != NULL && ts->type == ACTION_STACK_VALUE_FUNCTION)
++	                     ? (ASFunction*) (uintptr_t) ts->data.numeric_value : NULL;
++	if (fn == NULL || !functionIsNative(fn)) return strdup("[type Object]");
++
++	if (v->type == ACTION_STACK_VALUE_ARRAY)
++	{
++		ASArray* arr = (ASArray*) (uintptr_t) v->data.numeric_value;
++		for (int i = 0; i < depth; i++)
++			if (stack[i] == arr) return strdup("");
++		if (depth >= XML_ATTR_ARRAY_DEPTH) return strdup("");
++		stack[depth] = arr;
++		XmlBuf joined = {0};
++		int32_t n = (int32_t) arr->length;
++		for (int32_t i = 0; i < n; i++)
++		{
++			ActionVar el = {0};
++			el.type = ACTION_STACK_VALUE_UNDEFINED;
++			if ((u32) i < arr->capacity && arr->elements[i].type != ACTION_STACK_VALUE_HOLE)
++				el = arr->elements[i];
++			char* part = xml_attr_without_script(app_context, &el, stack, depth + 1);
++			if (i > 0) xb_append(app_context, &joined, ",", 1);
++			if (part != NULL) xb_append(app_context, &joined, part, (u32) strlen(part));
++			free(part);
++		}
++		return (joined.buf != NULL) ? joined.buf : strdup("");
++	}
++
++	// A native toString can still reach script (an XML value's own attributes).
++	XmlAttrConv c = { v, NULL };
++	if (avm1ProtectedCall(app_context, xml_attr_conv_body, &c, NULL)) return strdup("[type Object]");
++	return c.out;
++}
++
++static char* xml_attr_value(SWFAppContext* app_context, ActionVar* v, Avm1AmfError* err)
++{
++	if (err->set)
++	{
++		ASArray* stack[XML_ATTR_ARRAY_DEPTH];
++		return xml_attr_without_script(app_context, v, stack, 0);
++	}
++	if (v->type != ACTION_STACK_VALUE_OBJECT && v->type != ACTION_STACK_VALUE_ARRAY &&
++	    v->type != ACTION_STACK_VALUE_FUNCTION)
++		return xml_attr_to_wtf8(app_context, v);
++	XmlAttrConv c = { v, NULL };
++	if (avm1ProtectedCall(app_context, xml_attr_conv_body, &c, &err->value))
++	{
++		err->set = 1;
++		return strdup("[type Object]");
++	}
++	return c.out;
++}
++
++static void xml_serialize_attrs(SWFAppContext* app_context, ASObject* node, XmlBuf* xb,
++                                Avm1AmfError* err) {
+ 	ActionVar* attrs_prop = getProperty(node, "attributes", 10);
+-	if (attrs_prop != NULL && attrs_prop->type == ACTION_STACK_VALUE_OBJECT) {
+-		ASObject* attrs = (ASObject*) attrs_prop->data.numeric_value;
+-		if (attrs != NULL) {
+-			// Flash serializes attributes in reverse-insertion order (the
+-			// order an AVM1 `for..in` would enumerate them). The XML parser
+-			// inserts parsed attributes reversed, so reverse iteration here
+-			// yields document order for parsed XML and most-recent-first for
+-			// user-set attributes. Phase 9 of XML_XMLNODE_PLAN.
+-			for (u32 i = attrs->num_used; i-- > 0;) {
+-				if (attrs->properties[i].name[0] == '\0') continue;
+-				if (strcmp(attrs->properties[i].name, "__proto__") == 0) continue;
+-				xb_append(app_context, xb, " ", 1);
+-				u32 anl = strlen(attrs->properties[i].name);
+-				xb_append(app_context, xb, attrs->properties[i].name, anl);
+-				xb_append(app_context, xb, "=\"", 2);
+-				if (attrs->properties[i].value.type == ACTION_STACK_VALUE_STRING) {
+-					char _xml_av_buf[512];
+-					const uint16_t* _xml_av_u16 = varGetU16Ptr(&attrs->properties[i].value);
+-					u32 avl = attrs->properties[i].value.str_size;
+-					u16_to_wtf8(_xml_av_u16, avl, _xml_av_buf, sizeof(_xml_av_buf));
+-					if (avl > 0) {
+-						u32 av_utf8_len = (u32)strlen(_xml_av_buf);
+-						u32 el = 0;
+-						char* ev = xml_escape(app_context, _xml_av_buf, av_utf8_len, &el);
+-						xb_append(app_context, xb, ev, el);
+-						free(ev);
+-					}
+-				}
+-				xb_append(app_context, xb, "\"", 1);
+-			}
+-		}
+-	}
+-
+-}
+-
+-static void xml_serialize_node(SWFAppContext* app_context, ASObject* node, XmlBuf* xb) {
++	if (attrs_prop == NULL || attrs_prop->type != ACTION_STACK_VALUE_OBJECT) return;
++	ASObject* attrs = (ASObject*) attrs_prop->data.numeric_value;
++	if (attrs == NULL || attrs->num_used == 0) return;
++
++	// Snapshot first: a toString called below may add or delete attributes.
++	u32 count = attrs->num_used;
++	ActionVar* values = (ActionVar*) malloc(sizeof(ActionVar) * count);
++	char** names = (char**) calloc(count, sizeof(char*));
++	if (values != NULL && names != NULL) {
++		for (u32 i = 0; i < count; i++) {
++			const char* name = attrs->properties[i].name;
++			if (name == NULL || name[0] == '\0' || strcmp(name, "__proto__") == 0) continue;
++			names[i] = strdup(name);
++			values[i] = attrs->properties[i].value;
++		}
++		// Flash serializes attributes in reverse-insertion order (the
++		// order an AVM1 `for..in` would enumerate them). The XML parser
++		// inserts parsed attributes reversed, so reverse iteration here
++		// yields document order for parsed XML and most-recent-first for
++		// user-set attributes. Phase 9 of XML_XMLNODE_PLAN.
++		for (u32 i = count; i-- > 0;) {
++			if (names[i] == NULL) continue;
++			xb_append(app_context, xb, " ", 1);
++			xb_append(app_context, xb, names[i], (u32) strlen(names[i]));
++			xb_append(app_context, xb, "=\"", 2);
++			char* text = xml_attr_value(app_context, &values[i], err);
++			if (text != NULL && text[0] != '\0') {
++				u32 el = 0;
++				char* ev = xml_escape(app_context, text, (u32) strlen(text), &el);
++				xb_append(app_context, xb, ev, el);
++				free(ev);
++			}
++			free(text);
++			xb_append(app_context, xb, "\"", 1);
++			free(names[i]);
++		}
++	}
++	free(names);
++	free(values);
++}
++
++static void xml_serialize_node(SWFAppContext* app_context, ASObject* node, XmlBuf* xb,
++                               Avm1AmfError* err) {
+ 	ActionVar* nt_prop = getProperty(node, "nodeType", 8);
+ 	if (nt_prop == NULL) return;
+ 	int nodeType = (int) varToDoubleSimple(nt_prop);
+@@ -22189,7 +22371,7 @@ static void xml_serialize_node(SWFAppContext* app_context, ASObject* node, XmlBu
+ 		// w1b-rm-gnash prototype: a null-named element still serializes its
+ 		// attributes (FP32, gnash XML.as:494 after `nodeValue = 4` nulled
+ 		// TOPNODE's name: " tna1=... tna3=..." + children, no tags).
+-		xml_serialize_attrs(app_context, node, xb);
++		xml_serialize_attrs(app_context, node, xb, err);
+ 		ActionVar* cn = getProperty(node, "__realChildren", 14);
+ 		if (cn != NULL && cn->type == ACTION_STACK_VALUE_ARRAY) {
+ 			ASArray* children = (ASArray*) cn->data.numeric_value;
+@@ -22197,7 +22379,7 @@ static void xml_serialize_node(SWFAppContext* app_context, ASObject* node, XmlBu
+ 				for (u32 i = 0; i < children->length; i++) {
+ 					if (children->elements[i].type == ACTION_STACK_VALUE_OBJECT) {
+ 						ASObject* child = (ASObject*) children->elements[i].data.numeric_value;
+-						if (child != NULL) xml_serialize_node(app_context, child, xb);
++						if (child != NULL) xml_serialize_node(app_context, child, xb, err);
+ 					}
+ 				}
+ 			}
+@@ -22217,7 +22399,7 @@ static void xml_serialize_node(SWFAppContext* app_context, ASObject* node, XmlBu
+ 	xb_append(app_context, xb, nodeName, name_len);
+ 
+ 	// Attributes
+-	xml_serialize_attrs(app_context, node, xb);
++	xml_serialize_attrs(app_context, node, xb, err);
+ 
+ 	if (!has_children) {
+ 		xb_append(app_context, xb, " />", 3);
+@@ -22226,7 +22408,7 @@ static void xml_serialize_node(SWFAppContext* app_context, ASObject* node, XmlBu
+ 		for (u32 i = 0; i < children->length; i++) {
+ 			if (children->elements[i].type == ACTION_STACK_VALUE_OBJECT) {
+ 				ASObject* child = (ASObject*) children->elements[i].data.numeric_value;
+-				if (child != NULL) xml_serialize_node(app_context, child, xb);
++				if (child != NULL) xml_serialize_node(app_context, child, xb, err);
+ 			}
+ 		}
+ 		xb_append(app_context, xb, "</", 2);
+@@ -22242,7 +22424,15 @@ static ActionVar builtin_xml_toString(SWFAppContext* app_context, ActionVar* arg
+ 	ret.type = ACTION_STACK_VALUE_STRING;
+ 	if (this_obj == NULL) { ret.data.numeric_value = (u64) u16_empty; ret.str_size = 0; return ret; }
+ 	XmlBuf xb = {0};
+-	xml_serialize_node(app_context, (ASObject*) this_obj, &xb);
++	Avm1AmfError err = {0};
++	xml_serialize_node(app_context, (ASObject*) this_obj, &xb, &err);
++	if (err.set) {
++		// Unlike the AMF0 channels, toString has no result to deliver.
++		free(xb.buf);
++		ActionVar undef = {0}; undef.type = ACTION_STACK_VALUE_UNDEFINED;
++		avm1Rethrow(app_context, &err);
++		return undef;
++	}
+ 	if (xb.buf == NULL) { ret.data.numeric_value = (u64) u16_empty; ret.str_size = 0; return ret; }
+ 	// Convert UTF-8 xb.buf to UTF-16
+ 	u32 ts_u16_len = 0;
+@@ -22253,6 +22443,27 @@ static ActionVar builtin_xml_toString(SWFAppContext* app_context, ActionVar* arg
+ 	return ret;
+ }
+ 
++// AMF0 writer hook (avm1_amf.c): the document's markup straight from the native
++// serializer, bypassing any script override of XML.prototype.toString.
++char* avm1AmfXmlMarkup(SWFAppContext* app_context, ASObject* doc, Avm1AmfError* err, u32* out_len)
++{
++	XmlBuf xb = {0};
++	xml_serialize_node(app_context, doc, &xb, err);
++	*out_len = 0;
++	if (xb.buf == NULL) return NULL;
++	// The serializer keeps unpaired surrogates (WTF-8); the wire carries
++	// U+FFFD for them, as for any other string (avm1/amf0_utf8_probe).
++	u32 u16_len = 0;
++	const uint16_t* u16 = utf8_to_u16(app_context, xb.buf, xb.len, &u16_len);
++	free(xb.buf);
++	size_t cap = (size_t) u16_len * 3 + 1;
++	char* out = (char*) malloc(cap);
++	if (out == NULL) return NULL;
++	if (u16_len > 0) *out_len = (u32) u16_to_utf8(u16, u16_len, out, (int) cap);
++	out[*out_len] = '\0';
++	return out;
++}
++
+ static ActionVar builtin_xml_parseXML(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj) {
+ 	ActionVar ret = {0}; ret.type = ACTION_STACK_VALUE_UNDEFINED;
+ 	if (this_obj == NULL || arg_count == 0) return ret;
+@@ -22828,7 +23039,16 @@ static ActionVar builtin_xml_sendAndLoad(SWFAppContext* app_context, ActionVar*
+ 	{
+ 		char* sal_url = actionVarToUtf8Alloc(app_context, &args[0], NULL);
+ 		XmlBuf xb = {0};
+-		xml_serialize_node(app_context, (ASObject*) this_obj, &xb);
++		Avm1AmfError err = {0};
++		xml_serialize_node(app_context, (ASObject*) this_obj, &xb, &err);
++		if (err.set)
++		{
++			// An attribute's toString threw: no request goes out.
++			free(xb.buf);
++			free(sal_url);
++			avm1Rethrow(app_context, &err);
++			return ret;
++		}
+ 		if (sal_url != NULL)
+ 			swf_log_fetch_queue(sal_url, strlen(sal_url), "POST", 4, NULL, 0,
+ 			                    "application/x-www-form-urlencoded", 33,
+@@ -29048,12 +29268,9 @@ int actionAvm1LocalConnectionDeliver(SWFAppContext* app_context, const char* key
+ 	Avm1ChildSwap swap;
+ 	avm1UnderAvm2EnterChild(app_context, &swap);
+ 	// Deserialized on delivery, like the AVM1-to-AVM1 path: the callee gets a
+-	// deep copy carrying Flash's own type translations.
+-	ActionVar delivered[MAX_LC_MSG_ARGS];
+-	for (int i = 0; i < argc; i++)
+-		delivered[i] = avm1AmfDeserializeArg(app_context, args[i], arg_len[i]);
+-	lc_dispatch_method(app_context, receiver, method,
+-	                   argc > 0 ? delivered : NULL, argc);
++	// deep copy carrying Flash's own type translations. AVM2 encodes each
++	// argument with a reference table of its own.
++	lc_deliver(app_context, receiver, method, args, arg_len, argc, 0);
+ 	avm1UnderAvm2LeaveChild(&swap);
+ 	return 1;
+ }
+@@ -44403,9 +44620,15 @@ void actionFirePendingLoadInits(SWFAppContext* app_context)
+ // Called immediately BEFORE actionAdvancePlayingLevels in every tick loop
+ // (swf_core.c, swf.c, and the AVM1-under-AVM2 tick in this file), and once
+ // more after the loop so a load parked on the final tick is not dropped.
++//
++// This is also the tick loops' exit condition for callbacks parked until a
++// later tick, so an undelivered LocalConnection message counts: one a receiver
++// sends from its own callback is delivered on the next tick
++// (avm1/localconnection_deserialize_date_invalid_binding).
++int hasActiveLocalConnections(void);
+ int actionHasPendingLoadInits(void)
+ {
+-    return g_pending_load_init_count > 0;
++    return g_pending_load_init_count > 0 || hasActiveLocalConnections();
+ }
+ 
+ static void drain_pending_load_inits(SWFAppContext* app_context, int force)
+@@ -46036,7 +46259,7 @@ ASObject* actionCreateXmlDocument(SWFAppContext* app_context, const char* utf8,
+ // AMF0 XML read (avm1_amf.c). Ruffle amf.rs `instantiate_amf0_xml` (f6dd758c2):
+ // with the global `XML` binding gone, Flash hands back an object with NO
+ // prototype (no toString, no constructor, no nodes). Otherwise the built-in
+-// document (a monkeypatched XML constructor is not modelled).
++// document.
+ ASObject* avm1AmfCreateXmlForRead(SWFAppContext* app_context, const char* utf8, u32 len)
+ {
+ 	if (global_object != NULL)
+@@ -46046,6 +46269,23 @@ ASObject* avm1AmfCreateXmlForRead(SWFAppContext* app_context, const char* utf8,
+ 		    && gp->value.type != ACTION_STACK_VALUE_FUNCTION
+ 		    && gp->value.type != ACTION_STACK_VALUE_OBJECT)
+ 			return allocObject(app_context, 4);
++		// A script class bound to `XML` lends the document its stored
++		// prototype. Neither its constructor nor any accessor on the binding
++		// or on `prototype` runs (localconnection_deserialize_amf0_constructor_probe).
++		if (gp != NULL && gp->value.type == ACTION_STACK_VALUE_FUNCTION)
++		{
++			ASFunction* fn = (ASFunction*) (uintptr_t) gp->value.data.numeric_value;
++			if (fn != NULL && !functionIsNative(fn) && fn->prototype_obj != NULL)
++			{
++				ASObject* doc = actionCreateXmlDocument(app_context, NULL, 0);
++				ActionVar pv = {0};
++				pv.type = ACTION_STACK_VALUE_OBJECT;
++				pv.data.numeric_value = (u64) (uintptr_t) fn->prototype_obj;
++				setProperty(app_context, doc, "__proto__", 9, &pv);
++				if (utf8 != NULL && len > 0) xml_parse_into(app_context, doc, utf8, len);
++				return doc;
++			}
++		}
+ 	}
+ 	return actionCreateXmlDocument(app_context, utf8, len);
+ }
+@@ -50126,35 +50366,19 @@ static void initArrayProto(SWFAppContext* app_context, ASArray* arr) {
+ 	}
+ }
+ 
+-// AMF0 reader hook (avm1_amf.c): an ECMA array read off the wire gets the same
++static void arrayResolveGlobalCtor(SWFAppContext* app_context, ASArray* arr,
++                                   ASObject* default_proto, u32 proto_flags);
++
++// AMF0 reader hook (avm1_amf.c): an array read off the wire gets the same
+ // props/__proto__ link a script-built array has, so `instanceof Array` holds even
+-// once named keys force a props sidecar (amf0_array_matrix, LC Mixed).
++// once named keys force a props sidecar (amf0_array_matrix, LC Mixed). The
++// prototype comes from the current `_global.Array` binding, read as data
++// (netconnection_deserialize_amf0/{array_constructor_unavailable,constructor_probe}).
+ void avm1AmfInitArrayProto(SWFAppContext* app_context, ASArray* arr)
+ {
+ 	initArrayProto(app_context, arr);
+-}
+-
+-// The Date rule for loading a SharedObject file that holds a Date (avm1_amf.c
+-// so_read_file_into; Ruffle shared_object.rs deserialize_lso, Flash-recorded in
+-// avm1/shared_object_deserialize_amf0_*): one ordinary read of `_global.Date`,
+-// so a getter runs and an ASSetPropFlags-hidden binding is missing.
+-//   1  the native Date constructor: Dates load
+-//   0  missing, not a function, or another native: each Date reads undefined
+-//  -1  a script-defined function: Flash refuses the whole load
+-int avm1SoDatePolicy(SWFAppContext* app_context)
+-{
+-	if (getProperty(global_object, "Date", 4) == NULL) return 0;
+-	ASProperty* p = findPropertyRaw(global_object, "Date", 4);
+-	if (p == NULL) return 0;
+-	ActionVar v = (p->getter != NULL)
+-		? invokeVirtualGetter(app_context, p, global_object) : p->value;
+-	if (v.type != ACTION_STACK_VALUE_FUNCTION) return 0;
+-	ASFunction* fn = (ASFunction*) (uintptr_t) v.data.numeric_value;
+-	if (fn == NULL) return 0;
+-	if (fn->advanced_func != NULL
+-	    && fn->advanced_func == actionDateGetConstructor(app_context)->advanced_func)
+-		return 1;
+-	return (fn->swf_version != 0) ? -1 : 0;   // only script functions carry a version
++	arrayResolveGlobalCtor(app_context, arr, getVersionedArrayProto(app_context),
++	                       PROPERTY_FLAGS_DONTENUM);
+ }
+ 
+ // Filter clone method: shallow-copies all own properties to a new filter object
+@@ -59410,7 +59634,7 @@ void actionResetRegisters(void)
+ 	// Clear per-script halt so uncaught exceptions in a prior script don't
+ 	// suppress later scripts on the same frame. Recursion-limit and watch-loop
+ 	// guards re-arm the flag immediately if they reoccur in the new script.
+-	g_execution_halted = 0;
++	g_execution_halted = g_avm1_stopped;
+ }
+ 
+ // Flash has exactly 4 global registers (r0..r3). Stores to r4+ at global scope
+@@ -67315,6 +67539,18 @@ static void actionGetMemberImpl(SWFAppContext* app_context)
+ 	}
+ }
+ 
++// `new Name(args)` for a constructor whose identity is already settled.
++static void pushNamedConstruct(SWFAppContext* app_context, const char* name,
++                               ActionVar* args, u32 num_args)
++{
++	for (u32 i = num_args; i-- > 0;) pushVar(app_context, &args[i]);
++	ActionVar argc = makeF64((double) num_args);
++	pushVar(app_context, &argc);
++	ActionVar nv = makeStringActionVar(app_context, name, strlen(name));
++	pushVar(app_context, &nv);
++	actionNewObject(app_context);
++}
++
+ void actionNewObject(SWFAppContext* app_context)
+ {
+ 	// Mirror actionNewMethod/actionCallFunction/actionCallMethod: they latch
+@@ -68426,6 +68662,16 @@ void actionNewObject(SWFAppContext* app_context)
+ 			return;
+ 		}
+ 
++		// An alias of the Array constructor (`var A = Array; new A(2)`) builds a
++		// real array too, so it keeps `length` and is an array on the AMF0
++		// channels (avm1/localconnection_deserialize_amf0_constructor_probe).
++		if (ctor_func != NULL &&
++		    (ctor_func == g_array_ctor_registered || ctor_func == &g_array_constructor_static))
++		{
++			pushNamedConstruct(app_context, "Array", args, num_args);
++			return;
++		}
++
+ 		if (ctor_func != NULL)
+ 		{
+ 			// User-defined constructor found
+@@ -71175,6 +71421,214 @@ int avm1_try_run(SWFAppContext* app_context, Avm1TryBodyFn fn, void* env)
+ 	return fn(env);
+ }
+ 
++// Run native code that may call back into script, containing any throw. Returns
++// 1 when it threw (the value goes to *exc), with every piece of per-call state
++// longjmp leaves behind put back. When the handler table is full the body runs
++// uncontained, as it did before this helper existed.
++int avm1ProtectedCall(SWFAppContext* app_context, Avm1ProtectedFn fn, void* env, ActionVar* exc)
++{
++	int ed = g_exception_state.depth;
++	if (ed >= MAX_EXCEPTION_DEPTH) { fn(app_context, env); return 0; }
++
++	const u32 sp = SP, scopes = scope_depth, this_depth = g_this_depth;
++	const u32 calls = g_call_depth, special = g_special_depth;
++	const u32 supers = g_super_stack_pos, accessors = g_active_accessor_count;
++	const int ctor_ctx = g_ctor_context_sp, version = g_swf_version;
++	const bool was_pending = g_exception_state.exception_thrown;
++	const ActionVar pending = g_exception_state.exception_value;
++	MovieClip* const context = g_current_context;
++	MovieClip* const event_this = g_event_this_mc;
++	ASObject* const global = global_object;
++	ASFunction* const exec = g_current_executing_func;
++	ASFunction* const prev_exec = g_prev_executing_func;
++
++	ExceptionFrame* f = &g_exception_state.frames[ed];
++	f->saved_scope_depth = scope_depth;
++	f->saved_sp = SP;
++	f->has_jmp_buf = 1;
++	g_exception_state.depth = ed + 1;
++	if (setjmp(f->handler) == 0)
++	{
++		fn(app_context, env);
++		g_exception_state.frames[ed].has_jmp_buf = 0;
++		g_exception_state.depth = ed;
++		return 0;
++	}
++
++	if (exc != NULL) *exc = g_exception_state.exception_value;
++	g_exception_state.exception_thrown = was_pending;
++	g_exception_state.exception_value = pending;
++	g_exception_state.frames[ed].has_jmp_buf = 0;
++	g_exception_state.depth = ed;
++	SP = sp;
++	scope_depth = scopes;
++	g_this_depth = this_depth;
++	g_call_depth = calls;
++	g_special_depth = special;
++	g_super_stack_pos = supers;
++	g_active_accessor_count = accessors;
++	g_ctor_context_sp = ctor_ctx;
++	g_swf_version = version;
++	g_current_context = context;
++	g_event_this_mc = event_this;
++	global_object = global;
++	g_current_executing_func = exec;
++	g_prev_executing_func = prev_exec;
++	g_override_this_set = 0;
++	return 1;
++}
++
++// Throw a recorded error, if there is one. Does not return when it is caught.
++void avm1Rethrow(SWFAppContext* app_context, Avm1AmfError* err)
++{
++	if (!err->set) return;
++	err->set = 0;
++	pushVar(app_context, &err->value);
++	actionThrow(app_context);
++}
++
++typedef struct { ActionVar* v; char* out; } Avm1ExcText;
++static void avm1ExcTextBody(SWFAppContext* app_context, void* env)
++{
++	Avm1ExcText* t = (Avm1ExcText*) env;
++	t->out = actionVarToUtf8Alloc(app_context, t->v, NULL);
++}
++
++// The player's report for an exception that escapes a host callback. Unlike
++// uncaughtException this does not halt: later callbacks and frames still run.
++void avm1ReportUncaught(SWFAppContext* app_context, ActionVar* exc)
++{
++	Avm1ExcText t = { exc, NULL };
++	int threw = avm1ProtectedCall(app_context, avm1ExcTextBody, &t, NULL);
++	printf("Warning: Uncaught exception, %s\n",
++	       (threw || t.out == NULL) ? "[type Object]" : t.out);
++	free(t.out);
++}
++
++// ---- Date hooks for the AMF0 reader (avm1_amf.c) ----
++
++typedef struct { ASProperty prop; ASObject* holder; ActionVar out; } Avm1DateGet;
++static void avm1DateGetBody(SWFAppContext* app_context, void* env)
++{
++	Avm1DateGet* g = (Avm1DateGet*) env;
++	g->out = invokeVirtualGetter(app_context, &g->prop, g->holder);
++}
++
++// Resolve the `_global.Date` binding. A virtual binding runs its getter and the
++// getter's RETURN value is what counts, even if the getter replaced the
++// property. An own data binding is read ignoring SWF-version visibility when
++// `ignore_hidden` is set (LocalConnection / NetConnection) and honours it
++// otherwise (SharedObject). Returns 0, with *exc filled, when a getter threw.
++int avm1AmfDateBinding(SWFAppContext* app_context, int ignore_hidden, ActionVar* out, ActionVar* exc)
++{
++	ensureGlobalInit(app_context);
++	out->type = ACTION_STACK_VALUE_UNDEFINED;
++	out->str_size = 0;
++	out->data.numeric_value = 0;
++	ASObject* g = getActiveGlobal();
++	ASProperty* p = findPropertyRaw(g, "Date", 4);
++	if (p != NULL && p->getter == NULL && ignore_hidden)
++	{
++		*out = p->value;
++		return 1;
++	}
++	if (p == NULL || getProperty(g, "Date", 4) == NULL)
++	{
++		ActionVar* inherited = getPropertyWithPrototype(g, "Date", 4);
++		if (inherited != NULL) *out = *inherited;
++		return 1;
++	}
++	if (p->getter == NULL)
++	{
++		*out = p->value;
++		return 1;
++	}
++	// Copied: the getter may delete the property it belongs to.
++	Avm1DateGet get = { *p, g, *out };
++	if (avm1ProtectedCall(app_context, avm1DateGetBody, &get, exc)) return 0;
++	*out = get.out;
++	return 1;
++}
++
++int avm1AmfIsNativeFunction(const ASFunction* fn) { return functionIsNative(fn); }
++
++typedef struct { ASFunction* ctor; ASObject* obj; ActionVar out; } Avm1Construct;
++static void avm1ConstructNativeBody(SWFAppContext* app_context, void* env)
++{
++	Avm1Construct* c = (Avm1Construct*) env;
++	// actionNewMethod's function-value path has no primitive wrappers.
++	static const char* const wrappers[] = { "Number", "String", "Boolean", "Object", "Array" };
++	for (int i = 0; i < 5; i++)
++	{
++		if (strcmp(c->ctor->name, wrappers[i]) != 0) continue;
++		ActionVar name = makeStringActionVar(app_context, wrappers[i], strlen(wrappers[i]));
++		PUSH(ACTION_STACK_VALUE_F64, 0);
++		pushVar(app_context, &name);
++		actionNewObject(app_context);
++		popVar(app_context, &c->out);
++		return;
++	}
++	PUSH(ACTION_STACK_VALUE_F64, 0);                            // no arguments (0.0)
++	PUSH(ACTION_STACK_VALUE_FUNCTION, (u64) (uintptr_t) c->ctor);
++	PUSH(ACTION_STACK_VALUE_UNDEFINED, 0);                      // blank method name
++	actionNewMethod(app_context);
++	popVar(app_context, &c->out);
++}
++
++// `new ctor()` for a native constructor other than Date.
++ActionVar avm1AmfConstructNative(SWFAppContext* app_context, ASFunction* ctor)
++{
++	Avm1Construct c = { ctor, NULL, {0} };
++	c.out.type = ACTION_STACK_VALUE_UNDEFINED;
++	avm1ProtectedCall(app_context, avm1ConstructNativeBody, &c, NULL);
++	return c.out;
++}
++
++static void avm1ConstructDeferredBody(SWFAppContext* app_context, void* env)
++{
++	Avm1Construct* c = (Avm1Construct*) env;
++	ActionVar cv = {0};
++	cv.type = ACTION_STACK_VALUE_FUNCTION;
++	cv.data.numeric_value = (u64) (uintptr_t) c->ctor;
++	if (g_swf_version < 7)
++		setPropertyWithFlags(app_context, c->obj, "constructor", 11, &cv, PROPERTY_FLAGS_DONTENUM);
++	setPropertyWithFlags(app_context, c->obj, "__constructor__", 15, &cv, PROPERTY_FLAGS_DONTENUM);
++
++	ActionVar tv = {0};
++	tv.type = ACTION_STACK_VALUE_OBJECT;
++	tv.data.numeric_value = (u64) (uintptr_t) c->obj;
++	InvokeOpts opts = {0};
++	opts.flags = INV_DEPTH_GUARD | INV_SUPER_CTX | INV_CAPTURED_SCOPE | INV_LOCAL_SCOPE |
++	             INV_BASE_CLIP | INV_VERSION_SWITCH | INV_EXEC_FUNC;
++	opts.super_depth = 1;
++	opts.act_flags = INV_ACT_THIS | INV_ACT_ARGUMENTS | INV_ACT_SUPER;
++	pushCtorContext(1);
++	(void) invokeFunctionValue(app_context, c->ctor, &tv, NULL, 0, &opts);
++	popCtorContext();
++}
++
++// Run a script Date constructor on an object the callback has already seen.
++// Returns 0 when the remaining constructors must not run. Flash reports the
++// thrown value as undefined whatever it was, and a runaway recursion stops
++// AVM1 for good (*_date_constructor_throws).
++int avm1AmfRunDeferredDate(SWFAppContext* app_context, ASFunction* ctor, ASObject* obj)
++{
++	if (g_execution_halted) return 0;
++	Avm1Construct c = { ctor, obj, {0} };
++	if (avm1ProtectedCall(app_context, avm1ConstructDeferredBody, &c, NULL))
++	{
++		printf("Warning: Uncaught exception, undefined\n");
++		return 0;
++	}
++	if (g_execution_halted)
++	{
++		printf("Warning: Stack overflow\n");
++		g_avm1_stopped = 1;
++		return 0;
++	}
++	return 1;
++}
++
+ void actionCatchEnter(SWFAppContext* app_context)
+ {
+ 	// Disable current handler so a throw inside catch propagates to parent
+diff --git a/SWFModernRuntime/src/actionmodern/avm1_amf.c b/SWFModernRuntime/src/actionmodern/avm1_amf.c
+index 79eac1cb..9b649d4e 100644
+--- a/SWFModernRuntime/src/actionmodern/avm1_amf.c
++++ b/SWFModernRuntime/src/actionmodern/avm1_amf.c
+@@ -15,6 +15,10 @@
+ //      element, which is why Ruffle emits `07 003A` where Flash emits
+ //      `07 000F`.
+ //
++// The reference table is per transport: LocalConnection shares one across all
++// arguments of a send (written and read last to first), NetConnection starts a
++// fresh one per argument, and SharedObject reserves slot 0 for `data`.
++//
+ // Two writer paths, both here:
+ //   * top-level values (each NetConnection.call / LocalConnection.send
+ //     argument, each addHeader value) — a Function serializes as a plain
+@@ -22,7 +26,7 @@
+ //   * nested values, which includes the whole SharedObject `data` tree —
+ //     function-valued properties are omitted entirely, and getters are NEVER
+ //     invoked (a virtual property serializes as undefined).
+-// Both share w0_value; the difference is that w0_object_body drops
++// Both share w0_value; the difference is that w0_object_pairs drops
+ // function-valued properties, while a top-level Function reaches w0_value
+ // directly.
+ 
+@@ -51,11 +55,10 @@ enum
+ 	M0_XML = 0x0F, M0_TYPED = 0x10, M0_AMF3 = 0x11,
+ };
+ 
+-#define AMF_MAX_DEPTH 48
+-#define AMF_MAX_REFS 256
+-#define AMF_MAX_ENTRIES 512
+-#define AMF_MAX_ENUM_NAMES 512
++#define AMF_MAX_DEPTH 256
++#define AMF_MAX_REFS 65536        // a 0x07 index is 16 bits wide
+ #define AMF_MAX_STRICT_COUNT 65536
++#define AMF_MAX_PROTO_LINKS 65536 // only a cyclic __proto__ chain gets near this
+ 
+ // ==================================================================
+ // Small helpers
+@@ -114,17 +117,48 @@ static int amf_is_display_object(ASObject* obj)
+ // Writer
+ // ==================================================================
+ 
++// The three AVM1 channels share this codec but not every rule; each difference
++// below is pinned by goldens on the channel it names.
++typedef enum
++{
++	AMF_CH_NC,   // NetConnection: index-keyed arrays are Strict, holes filled
++	AMF_CH_LC,   // LocalConnection: only genuinely dense arrays are Strict
++	AMF_CH_SO,   // SharedObject: arrays always ECMA, XML outside the ref table
++} AmfChannel;
++
+ typedef struct
+ {
+ 	SWFAppContext* app;
+ 	AmfBuf* out;
+-	int lso_mode;
+-	int lc_mode;   // LocalConnection: Flash's dense-only StrictArray rule
++	AmfChannel channel;
+ 	int depth;
+-	const void* refs[AMF_MAX_REFS];
+-	int ref_count;
++	Avm1AmfError* err;      // first XML attribute conversion error
++	// Reference table: refs in slot order, plus an open-addressed index.
++	const void** refs;
++	int ref_count, ref_cap;
++	int* slots;             // slot number + 1, 0 = empty
++	int slot_cap;           // power of two
+ } Amf0Wr;
+ 
++static void wr_init(Amf0Wr* w, SWFAppContext* app, AmfBuf* out, AmfChannel channel,
++                    Avm1AmfError* err)
++{
++	memset(w, 0, sizeof(*w));
++	w->app = app;
++	w->out = out;
++	w->channel = channel;
++	w->err = err;
++}
++
++static void wr_free(Amf0Wr* w)
++{
++	free(w->refs);
++	free(w->slots);
++	w->refs = NULL;
++	w->slots = NULL;
++	w->ref_count = w->ref_cap = w->slot_cap = 0;
++}
++
+ static void w0_value(Amf0Wr* w, ActionVar* v);
+ 
+ static void w0_str_bytes(Amf0Wr* w, const char* s, size_t n)
+@@ -149,6 +183,35 @@ static void w0_key(Amf0Wr* w, const char* s, u32 n)
+ 	amf_buf_short_str(w->out, s, n);
+ }
+ 
++static u32 ref_hash(const void* p)
++{
++	u64 v = (u64) (uintptr_t) p;
++	v = (v >> 4) * 0x9E3779B97F4A7C15ULL;
++	return (u32) (v >> 32);
++}
++
++static int wr_ref_grow(Amf0Wr* w)
++{
++	int cap = (w->ref_cap > 0) ? w->ref_cap * 2 : 32;
++	const void** refs = (const void**) realloc(w->refs, (size_t) cap * sizeof(*refs));
++	if (refs == NULL) return 0;
++	w->refs = refs;
++	int slot_cap = cap * 2;
++	int* slots = (int*) calloc((size_t) slot_cap, sizeof(int));
++	if (slots == NULL) return 0;
++	for (int i = 0; i < w->ref_count; i++)
++	{
++		u32 h = ref_hash(w->refs[i]) & (u32) (slot_cap - 1);
++		while (slots[h] != 0) h = (h + 1) & (u32) (slot_cap - 1);
++		slots[h] = i + 1;
++	}
++	free(w->slots);
++	w->slots = slots;
++	w->slot_cap = slot_cap;
++	w->ref_cap = cap;
++	return 1;
++}
++
+ // Reference table: returns 1 when the value was already written and a 0x07
+ // back-reference has been emitted instead. Only referenceable kinds get slotted
+ // (see the header comment), and the slot is claimed BEFORE the body is written
+@@ -156,42 +219,135 @@ static void w0_key(Amf0Wr* w, const char* s, u32 n)
+ static int w0_ref_or_claim(Amf0Wr* w, const void* p)
+ {
+ 	if (p == NULL) return 0;
+-	for (int i = 0; i < w->ref_count; i++)
++	if (w->slot_cap > 0)
+ 	{
+-		if (w->refs[i] == p)
++		u32 mask = (u32) (w->slot_cap - 1);
++		for (u32 h = ref_hash(p) & mask; w->slots[h] != 0; h = (h + 1) & mask)
+ 		{
++			int i = w->slots[h] - 1;
++			if (w->refs[i] != p) continue;
+ 			amf_buf_u8(w->out, M0_REF);
+ 			amf_buf_u16be(w->out, (unsigned) i);
+ 			return 1;
+ 		}
+ 	}
+-	if (w->ref_count < AMF_MAX_REFS)
+-		w->refs[w->ref_count++] = p;
++	if (w->ref_count >= AMF_MAX_REFS) return 0;
++	if (w->ref_count >= w->ref_cap && !wr_ref_grow(w)) return 0;
++	u32 mask = (u32) (w->slot_cap - 1);
++	u32 h = ref_hash(p) & mask;
++	while (w->slots[h] != 0) h = (h + 1) & mask;
++	w->refs[w->ref_count] = p;
++	w->slots[h] = ++w->ref_count;
+ 	return 0;
+ }
+ 
+ // --- object bodies ---
+ 
++// An ordered, name-deduplicated snapshot of the properties to write. Names are
++// copied because writing an XML value can run script, which may delete them.
++typedef struct
++{
++	size_t name_off;   // into AmfView.names
++	u32 len;
++	ActionVar val;
++} AmfEntry;
++
+ typedef struct
+ {
+-	const char* names[AMF_MAX_ENUM_NAMES];
+-	u32 lens[AMF_MAX_ENUM_NAMES];
+-	int count;
+-} NameSet;
++	AmfEntry* e;
++	int count, cap;
++	char* names;
++	size_t names_len, names_cap;
++	int* slots;            // entry number + 1, 0 = empty
++	int slot_cap;          // power of two
++	// Array shape (av_note_key)
++	int has_non_index;
++	long max_index;        // -1 when no index key exists
++	int length_readable;   // 0 when `length` is virtual (getter never invoked)
++	double length_val;
++} AmfView;
+ 
+-static int nameset_has(const NameSet* s, const char* n, u32 len)
++static void view_init(AmfView* v)
+ {
+-	for (int i = 0; i < s->count; i++)
+-		if (s->lens[i] == len && memcmp(s->names[i], n, len) == 0) return 1;
+-	return 0;
++	memset(v, 0, sizeof(*v));
++	v->max_index = -1;
++}
++
++static void view_free(AmfView* v)
++{
++	free(v->e);
++	free(v->names);
++	free(v->slots);
++}
++
++static const char* view_name(const AmfView* v, const AmfEntry* e)
++{
++	return v->names + e->name_off;
++}
++
++static u32 view_hash(const char* s, u32 len)
++{
++	u32 h = 2166136261u;
++	for (u32 i = 0; i < len; i++) h = (h ^ (unsigned char) s[i]) * 16777619u;
++	return h;
++}
++
++static AmfEntry* view_find(const AmfView* v, const char* name, u32 len)
++{
++	if (v->slot_cap == 0) return NULL;
++	u32 mask = (u32) (v->slot_cap - 1);
++	for (u32 h = view_hash(name, len) & mask; v->slots[h] != 0; h = (h + 1) & mask)
++	{
++		AmfEntry* e = &v->e[v->slots[h] - 1];
++		if (e->len == len && memcmp(view_name(v, e), name, len) == 0) return e;
++	}
++	return NULL;
+ }
+ 
+-static void nameset_add(NameSet* s, const char* n, u32 len)
++// Append one entry (the caller has checked the name is new). NULL on OOM.
++static AmfEntry* view_add(AmfView* v, const char* name, u32 len, const ActionVar* val)
+ {
+-	if (s->count >= AMF_MAX_ENUM_NAMES) return;
+-	s->names[s->count] = n;
+-	s->lens[s->count] = len;
+-	s->count++;
++	if (v->count >= v->cap)
++	{
++		int cap = (v->cap > 0) ? v->cap * 2 : 16;
++		AmfEntry* e = (AmfEntry*) realloc(v->e, (size_t) cap * sizeof(AmfEntry));
++		if (e == NULL) return NULL;
++		v->e = e;
++		int* slots = (int*) calloc((size_t) cap * 2, sizeof(int));
++		if (slots == NULL) return NULL;
++		u32 mask = (u32) (cap * 2 - 1);
++		for (int i = 0; i < v->count; i++)
++		{
++			u32 h = view_hash(view_name(v, &v->e[i]), v->e[i].len) & mask;
++			while (slots[h] != 0) h = (h + 1) & mask;
++			slots[h] = i + 1;
++		}
++		free(v->slots);
++		v->slots = slots;
++		v->slot_cap = cap * 2;
++		v->cap = cap;
++	}
++	if (v->names_len + len + 1 > v->names_cap)
++	{
++		size_t cap = (v->names_cap > 0) ? v->names_cap * 2 : 256;
++		while (cap < v->names_len + len + 1) cap *= 2;
++		char* names = (char*) realloc(v->names, cap);
++		if (names == NULL) return NULL;
++		v->names = names;
++		v->names_cap = cap;
++	}
++	AmfEntry* e = &v->e[v->count];
++	e->name_off = v->names_len;
++	e->len = len;
++	e->val = *val;
++	memcpy(v->names + v->names_len, name, len);
++	v->names[v->names_len + len] = '\0';
++	v->names_len += (size_t) len + 1;
++	u32 mask = (u32) (v->slot_cap - 1);
++	u32 h = view_hash(name, len) & mask;
++	while (v->slots[h] != 0) h = (h + 1) & mask;
++	v->slots[h] = ++v->count;
++	return e;
+ }
+ 
+ // Resolve the value an AMF writer sees for one property. A virtual property
+@@ -209,42 +365,30 @@ static void amf_prop_value(const ASProperty* p, ActionVar* out)
+ 	*out = p->value;
+ }
+ 
++// Collect enumerable properties the way AVM1 for-in does: own ones in insertion
++// order, then the whole __proto__ chain (however deep: a property 255 links up
++// still arrives, localconnection_serialize_deep_prototype_error), deduplicated
++// by name, with `constructor` suppressed on inherited levels.
++static void view_add_properties(AmfView* v, ASObject* obj, int is_inherited, int is_array);
++
+ // Write the name/value pairs of an object plus the "" + ObjectEnd terminator.
+-// Enumeration mirrors AVM1 for-in — own properties in insertion order, then the
+-// __proto__ chain, deduplicated by name, with `constructor` suppressed on
+-// inherited levels — except that function-valued properties are dropped.
+-static void w0_object_pairs(Amf0Wr* w, ASObject* obj, int with_terminator)
++// Function-valued properties are dropped: they do not appear in the stream at
++// all. In an LSO body (`lso_root`) every pair is followed by a zero byte and
++// there is no terminator.
++static void w0_object_pairs(Amf0Wr* w, ASObject* obj, int lso_root)
+ {
+-	NameSet seen;
+-	seen.count = 0;
+-	ASObject* cur = obj;
+-	int is_inherited = 0;
+-	for (int depth = 0; cur != NULL && depth < 100; depth++)
++	AmfView v;
++	view_init(&v);
++	view_add_properties(&v, obj, 0, 0);
++	for (int i = 0; i < v.count; i++)
+ 	{
+-		for (u32 i = 0; i < cur->num_used; i++)
+-		{
+-			const ASProperty* p = &cur->properties[i];
+-			const char* name = p->name;
+-			u32 len = p->name_length;
+-			if (name == NULL || (uintptr_t) name < 4096) continue;
+-			if (!(p->flags & PROPERTY_FLAG_ENUMERABLE)) continue;
+-			if (amf_name_eq(name, len, "__proto__")) continue;
+-			if (is_inherited && amf_name_eq(name, len, "constructor")) continue;
+-			if (nameset_has(&seen, name, len)) continue;
+-			nameset_add(&seen, name, len);
+-
+-			ActionVar val;
+-			amf_prop_value(p, &val);
+-			// Nested functions are omitted entirely — the property does not
+-			// appear in the stream at all.
+-			if (val.type == ACTION_STACK_VALUE_FUNCTION) continue;
+-			w0_key(w, name, len);
+-			w0_value(w, &val);
+-		}
+-		cur = amf_proto_of(cur);
+-		is_inherited = 1;
++		if (v.e[i].val.type == ACTION_STACK_VALUE_FUNCTION) continue;
++		w0_key(w, view_name(&v, &v.e[i]), v.e[i].len);
++		w0_value(w, &v.e[i].val);
++		if (lso_root) amf_buf_u8(w->out, 0);
+ 	}
+-	if (with_terminator)
++	view_free(&v);
++	if (!lso_root)
+ 	{
+ 		amf_buf_u16be(w->out, 0);
+ 		amf_buf_u8(w->out, M0_OBJEND);
+@@ -270,7 +414,7 @@ static ASFunction* amf_resolve_ctor(ASObject* obj)
+ 		return (ASFunction*) (uintptr_t) p->value.data.numeric_value;
+ 
+ 	ASObject* cur = obj;
+-	for (int depth = 0; cur != NULL && depth < 100; depth++)
++	for (int depth = 0; cur != NULL && depth < AMF_MAX_PROTO_LINKS; depth++)
+ 	{
+ 		ASProperty* q = findPropertyRaw(cur, "__constructor__", 15);
+ 		if (q != NULL)
+@@ -295,66 +439,50 @@ static const char* amf_type_alias(ASObject* obj)
+ 
+ // --- array-like collection ---
+ 
+-typedef struct
+-{
+-	const char* name;
+-	u32 len;
+-	ActionVar val;
+-	char idxbuf[12];
+-} AmfEntry;
+-
+-typedef struct
+-{
+-	AmfEntry e[AMF_MAX_ENTRIES];
+-	int count;
+-	int has_non_index;
+-	long max_index;        // -1 when no index key exists
+-	int length_readable;   // 0 when `length` is virtual (getter never invoked)
+-	double length_val;
+-} ArrayView;
++static void av_note_key(AmfView* v, const AmfEntry* e);
+ 
+-static AmfEntry* av_find(ArrayView* v, const char* name, u32 len)
++static void view_add_level(AmfView* v, ASObject* cur, int is_inherited, int is_array)
+ {
+-	for (int i = 0; i < v->count; i++)
+-		if (v->e[i].len == len && memcmp(v->e[i].name, name, len) == 0)
+-			return &v->e[i];
+-	return NULL;
+-}
+-
+-static AmfEntry* av_add(ArrayView* v, const char* name, u32 len)
+-{
+-	if (v->count >= AMF_MAX_ENTRIES) return NULL;
+-	AmfEntry* e = &v->e[v->count++];
+-	e->name = name;
+-	e->len = len;
+-	e->val.type = ACTION_STACK_VALUE_UNDEFINED;
+-	e->val.str_size = 0;
+-	e->val.data.numeric_value = 0;
+-	return e;
++	for (u32 i = 0; i < cur->num_used; i++)
++	{
++		const ASProperty* p = &cur->properties[i];
++		const char* name = p->name;
++		u32 len = p->name_length;
++		if (name == NULL || (uintptr_t) name < 4096) continue;
++		if (!(p->flags & PROPERTY_FLAG_ENUMERABLE)) continue;
++		if (amf_name_eq(name, len, "__proto__")) continue;
++		if (is_inherited && amf_name_eq(name, len, "constructor")) continue;
++		if (is_array && amf_name_eq(name, len, "length")) continue;
++		if (view_find(v, name, len) != NULL) continue;
++		ActionVar val;
++		amf_prop_value(p, &val);
++		AmfEntry* e = view_add(v, name, len, &val);
++		if (e == NULL) return;
++		if (is_array) av_note_key(v, e);
++	}
+ }
+ 
+-static AmfEntry* av_add_index(ArrayView* v, unsigned long idx)
++static void view_add_properties(AmfView* v, ASObject* obj, int is_inherited, int is_array)
+ {
+-	if (v->count >= AMF_MAX_ENTRIES) return NULL;
+-	AmfEntry* e = &v->e[v->count++];
+-	int n = snprintf(e->idxbuf, sizeof(e->idxbuf), "%lu", idx);
+-	e->name = e->idxbuf;
+-	e->len = (n > 0) ? (u32) n : 0;
+-	e->val.type = ACTION_STACK_VALUE_UNDEFINED;
+-	e->val.str_size = 0;
+-	e->val.data.numeric_value = 0;
+-	return e;
++	ASObject* cur = obj;
++	for (int link = 0; cur != NULL && link < AMF_MAX_PROTO_LINKS; link++)
++	{
++		view_add_level(v, cur, is_inherited, is_array);
++		cur = amf_proto_of(cur);
++		is_inherited = 1;
++		if (cur == obj) break;   // __proto__ cycle
++	}
+ }
+ 
+ // Fold one collected key into the shape decision. A function-valued property is
+ // omitted from the stream entirely, so it cannot demote an array to an
+ // ECMAArray: `demotedArray.__constructor__ = Object` leaves a real array
+ // serializing as a StrictArray (amf_strict_array_serialization).
+-static void av_note_key(ArrayView* v, const AmfEntry* e)
++static void av_note_key(AmfView* v, const AmfEntry* e)
+ {
+ 	if (e->val.type == ACTION_STACK_VALUE_FUNCTION) return;
+ 	unsigned long idx;
+-	if (amf_key_is_index(e->name, e->len, &idx))
++	if (amf_key_is_index(view_name(v, e), e->len, &idx))
+ 	{
+ 		if ((long) idx > v->max_index) v->max_index = (long) idx;
+ 	}
+@@ -367,13 +495,11 @@ static void av_note_key(ArrayView* v, const AmfEntry* e)
+ // Build the ordered key/value view of a real ASArray. Order follows Flash's
+ // insertion order (arr->enum_keys), with any index that predates the tracking
+ // appended in ascending order and any untracked string property after that.
+-static void av_from_asarray(ArrayView* v, ASArray* arr)
++static void av_from_asarray(AmfView* v, ASArray* arr, ASObject* inherited)
+ {
+-	v->count = 0;
+-	v->has_non_index = 0;
+-	v->max_index = -1;
++	view_init(v);
+ 	v->length_readable = 1;
+-	v->length_val = (double) arr->length;
++	v->length_val = (double) (int32_t) arr->length;
+ 
+ 	ASObject* props = arr->props;
+ 	if (props != NULL)
+@@ -408,7 +534,7 @@ static void av_from_asarray(ArrayView* v, ASArray* arr)
+ 			u32 klen = (u32) strlen(key);
+ 			if (amf_name_eq(key, klen, "__proto__")) continue;
+ 			if (amf_name_eq(key, klen, "length")) continue;
+-			if (av_find(v, key, klen) != NULL) continue;
++			if (view_find(v, key, klen) != NULL) continue;
+ 
+ 			unsigned long idx;
+ 			int is_idx = amf_key_is_index(key, klen, &idx);
+@@ -417,9 +543,8 @@ static void av_from_asarray(ArrayView* v, ASArray* arr)
+ 				int live;
+ 				AV_INDEX_LIVE((u32) idx, live);
+ 				if (!live) continue;
+-				AmfEntry* e = av_add(v, key, klen);
++				AmfEntry* e = view_add(v, key, klen, &arr->elements[idx]);
+ 				if (e == NULL) break;
+-				e->val = arr->elements[idx];
+ 				av_note_key(v, e);
+ 				continue;
+ 			}
+@@ -429,9 +554,10 @@ static void av_from_asarray(ArrayView* v, ASArray* arr)
+ 				if (ps != NULL)
+ 				{
+ 					if (!(ps->flags & PROPERTY_FLAG_ENUMERABLE)) continue;
+-					AmfEntry* e = av_add(v, key, klen);
++					ActionVar val;
++					amf_prop_value(ps, &val);
++					AmfEntry* e = view_add(v, key, klen, &val);
+ 					if (e == NULL) break;
+-					amf_prop_value(ps, &e->val);
+ 					av_note_key(v, e);
+ 				}
+ 			}
+@@ -447,45 +573,28 @@ static void av_from_asarray(ArrayView* v, ASArray* arr)
+ 		if (!live) continue;
+ 		char b[12];
+ 		int n = snprintf(b, sizeof(b), "%u", i);
+-		if (av_find(v, b, (u32) n) != NULL) continue;
+-		AmfEntry* e = av_add_index(v, i);
++		if (view_find(v, b, (u32) n) != NULL) continue;
++		AmfEntry* e = view_add(v, b, (u32) n, &arr->elements[i]);
+ 		if (e == NULL) break;
+-		e->val = arr->elements[i];
+ 		av_note_key(v, e);
+ 	}
+ 
+-	// Untracked string properties (and out-of-range numeric keys).
+-	if (props != NULL)
+-	{
+-		for (u32 i = 0; i < props->num_used; i++)
+-		{
+-			ASProperty* p = &props->properties[i];
+-			const char* name = p->name;
+-			u32 len = p->name_length;
+-			if (name == NULL || (uintptr_t) name < 4096) continue;
+-			if (!(p->flags & PROPERTY_FLAG_ENUMERABLE)) continue;
+-			if (amf_name_eq(name, len, "__proto__")) continue;
+-			if (amf_name_eq(name, len, "length")) continue;
+-			if (av_find(v, name, len) != NULL) continue;
+-			AmfEntry* e = av_add(v, name, len);
+-			if (e == NULL) break;
+-			amf_prop_value(p, &e->val);
+-			av_note_key(v, e);
+-		}
+-	}
++	// Untracked string properties (and out-of-range numeric keys), then the
++	// inherited ones: Flash enumerates an array's keys through the prototype
++	// chain, so a hole whose index the prototype defines is written with the
++	// inherited value (localconnection_serialize_inherited_array_indices).
++	if (props != NULL) view_add_level(v, props, 0, 1);
++	view_add_properties(v, inherited, 1, 1);
+ 	#undef AV_INDEX_LIVE
+ }
+ 
+ // Same view over an ASObject that a native Array constructor upgraded in place
+ // (native_type == NATIVE_ARRAY): its indices live as ordinary string-keyed
+ // properties alongside `length`.
+-static void av_from_asobject_array(ArrayView* v, ASObject* obj)
++static void av_from_asobject_array(AmfView* v, ASObject* obj)
+ {
+-	v->count = 0;
+-	v->has_non_index = 0;
+-	v->max_index = -1;
++	view_init(v);
+ 	v->length_readable = 1;
+-	v->length_val = 0.0;
+ 
+ 	ASProperty* lp = findPropertyRaw(obj, "length", 6);
+ 	if (lp != NULL)
+@@ -501,66 +610,20 @@ static void av_from_asobject_array(ArrayView* v, ASObject* obj)
+ 		v->length_readable = 0;
+ 	}
+ 
+-	for (u32 i = 0; i < obj->num_used; i++)
+-	{
+-		ASProperty* p = &obj->properties[i];
+-		const char* name = p->name;
+-		u32 len = p->name_length;
+-		if (name == NULL || (uintptr_t) name < 4096) continue;
+-		if (!(p->flags & PROPERTY_FLAG_ENUMERABLE)) continue;
+-		if (amf_name_eq(name, len, "__proto__")) continue;
+-		if (amf_name_eq(name, len, "length")) continue;
+-		if (av_find(v, name, len) != NULL) continue;
+-		AmfEntry* e = av_add(v, name, len);
+-		if (e == NULL) break;
+-		amf_prop_value(p, &e->val);
+-		av_note_key(v, e);
+-	}
++	view_add_properties(v, obj, 0, 1);
+ }
+ 
+ // The prototype an ASArray inherits from (its own `__proto__`, else the
+ // version's Array.prototype). Defined in action.c.
+ extern ASObject* actionArrayProtoForAmf(SWFAppContext* app_context, ASArray* arr);
+ 
+-// Append the enumerable properties an array INHERITS (for-in order: nearest
+-// prototype first, names already present skipped, `constructor` suppressed),
+-// exactly as w0_object_pairs does for an object. Flash enumerates the array's
+-// keys through the prototype chain, so a hole whose index the prototype
+-// defines is written with the inherited value
+-// (avm1/localconnection_serialize_inherited_array_indices; Ruffle's
+-// serialize_array runs get_keys, which walks the chain).
+-static void av_add_inherited(ArrayView* v, ASObject* proto)
+-{
+-	ASObject* cur = proto;
+-	for (int depth = 0; cur != NULL && depth < 100; depth++)
+-	{
+-		for (u32 i = 0; i < cur->num_used; i++)
+-		{
+-			ASProperty* p = &cur->properties[i];
+-			const char* name = p->name;
+-			u32 len = p->name_length;
+-			if (name == NULL || (uintptr_t) name < 4096) continue;
+-			if (!(p->flags & PROPERTY_FLAG_ENUMERABLE)) continue;
+-			if (amf_name_eq(name, len, "__proto__")) continue;
+-			if (amf_name_eq(name, len, "constructor")) continue;
+-			if (amf_name_eq(name, len, "length")) continue;
+-			if (av_find(v, name, len) != NULL) continue;
+-			AmfEntry* e = av_add(v, name, len);
+-			if (e == NULL) return;
+-			amf_prop_value(p, &e->val);
+-			av_note_key(v, e);
+-		}
+-		cur = amf_proto_of(cur);
+-	}
+-}
+-
+ // Write an array-like value. On a wire channel Flash picks StrictArray whenever
+ // every key is an index (densifying holes to 0x06) and ECMAArray otherwise; in
+ // an LSO body nested arrays always take the ECMAArray form and sparse writes
+ // emit only the keys that are present.
+-static void w0_array_view(Amf0Wr* w, ArrayView* v)
++static void w0_array_view(Amf0Wr* w, AmfView* v)
+ {
+-	int strict = !v->has_non_index && !w->lso_mode;
++	int strict = !v->has_non_index && w->channel != AMF_CH_SO;
+ 	long count = 0;
+ 	// LocalConnection (Ruffle 5b29f2e73, Flash-confirmed): StrictArray only
+ 	// for a genuinely dense array -- every key canonical, one per index, and
+@@ -569,7 +632,7 @@ static void w0_array_view(Amf0Wr* w, ArrayView* v)
+ 	// the keys verbatim, omits functions, and declares
+ 	// max(length, max canonical index + 1).
+ 	long lc_len = 0;
+-	if (w->lc_mode)
++	if (w->channel == AMF_CH_LC)
+ 	{
+ 		double lenv0 = v->length_readable ? v->length_val : 0.0;
+ 		lc_len = (lenv0 > 0.0 && !isnan(lenv0) && lenv0 < 4294967296.0) ? (long) lenv0 : 0;
+@@ -578,10 +641,11 @@ static void w0_array_view(Amf0Wr* w, ArrayView* v)
+ 		{
+ 			const AmfEntry* e = &v->e[i];
+ 			nkeys++;
+-			int canon = (e->len > 0 && e->name[0] >= '0' && e->name[0] <= '9' &&
+-			             !(e->name[0] == '0' && e->len > 1));
++			const char* name = view_name(v, e);
++			int canon = (e->len > 0 && name[0] >= '0' && name[0] <= '9' &&
++			             !(name[0] == '0' && e->len > 1));
+ 			unsigned long idx;
+-			if (canon && amf_key_is_index(e->name, e->len, &idx))
++			if (canon && amf_key_is_index(name, e->len, &idx))
+ 			{
+ 				if ((long) idx + 1 > lc_len) lc_len = (long) idx + 1;
+ 			}
+@@ -623,7 +687,7 @@ static void w0_array_view(Amf0Wr* w, ArrayView* v)
+ 		{
+ 			char b[12];
+ 			int n = snprintf(b, sizeof(b), "%ld", i);
+-			AmfEntry* e = av_find(v, b, (u32) n);
++			AmfEntry* e = view_find(v, b, (u32) n);
+ 			// A function-valued element occupies its index, so it becomes
+ 			// undefined rather than an object (netconnection_serialize_arrays).
+ 			if (e != NULL && e->val.type != ACTION_STACK_VALUE_FUNCTION)
+@@ -642,13 +706,13 @@ static void w0_array_view(Amf0Wr* w, ArrayView* v)
+ 	unsigned long declared = 0;
+ 	if (lenv > 0.0 && !isnan(lenv) && lenv < 4294967296.0)
+ 		declared = (unsigned long) lenv;
+-	if (w->lc_mode && (unsigned long) lc_len > declared) declared = (unsigned long) lc_len;
++	if (w->channel == AMF_CH_LC && (unsigned long) lc_len > declared) declared = (unsigned long) lc_len;
+ 	amf_buf_u8(w->out, M0_ECMA);
+ 	amf_buf_u32be(w->out, declared);
+ 	for (int i = 0; i < v->count; i++)
+ 	{
+ 		if (v->e[i].val.type == ACTION_STACK_VALUE_FUNCTION) continue;
+-		w0_key(w, v->e[i].name, v->e[i].len);
++		w0_key(w, view_name(v, &v->e[i]), v->e[i].len);
+ 		w0_value(w, &v->e[i].val);
+ 	}
+ 	amf_buf_u16be(w->out, 0);
+@@ -684,16 +748,21 @@ static void w0_object(Amf0Wr* w, ASObject* obj)
+ 		return;
+ 	}
+ 
+-	// XML serializes as its own markup, re-generated through toString.
++	// A bare XMLNode has no AMF0 form (*_serialize_xml_node).
++	if (obj->native_type == NATIVE_XMLNODE)
++	{
++		amf_buf_u8(w->out, (w->channel == AMF_CH_LC) ? M0_UNDEF : M0_UNSUPPORTED);
++		return;
++	}
++
++	// An XML document serializes as its own markup. Attribute values may run
++	// script; the first error is kept in w->err for the caller to throw once
++	// the message is queued. A SharedObject writes every occurrence in full.
+ 	if (obj->native_type == NATIVE_XML)
+ 	{
+-		// ...and takes no reference slot in a SharedObject file.
+-		if (!w->lso_mode && w0_ref_or_claim(w, obj)) return;
+-		ActionVar ov = {0};
+-		ov.type = ACTION_STACK_VALUE_OBJECT;
+-		ov.data.numeric_value = (u64) (uintptr_t) obj;
+ 		u32 n = 0;
+-		char* s = actionVarToUtf8Alloc(w->app, &ov, &n);
++		char* s = avm1AmfXmlMarkup(w->app, obj, w->err, &n);
++		if (w->channel != AMF_CH_SO && w0_ref_or_claim(w, obj)) { free(s); return; }
+ 		amf_buf_u8(w->out, M0_XML);
+ 		amf_buf_u32be(w->out, n);
+ 		if (s != NULL) amf_buf_put(w->out, s, n);
+@@ -705,10 +774,10 @@ static void w0_object(Amf0Wr* w, ASObject* obj)
+ 	if (obj->native_type == NATIVE_ARRAY)
+ 	{
+ 		if (w0_ref_or_claim(w, obj)) return;
+-		ArrayView v;
++		AmfView v;
+ 		av_from_asobject_array(&v, obj);
+-		av_add_inherited(&v, amf_proto_of(obj));
+ 		w0_array_view(w, &v);
++		view_free(&v);
+ 		return;
+ 	}
+ 
+@@ -723,7 +792,7 @@ static void w0_object(Amf0Wr* w, ASObject* obj)
+ 	{
+ 		amf_buf_u8(w->out, M0_OBJECT);
+ 	}
+-	w0_object_pairs(w, obj, 1);
++	w0_object_pairs(w, obj, 0);
+ }
+ 
+ static void w0_value(Amf0Wr* w, ActionVar* v)
+@@ -800,10 +869,10 @@ static void w0_value(Amf0Wr* w, ActionVar* v)
+ 			ASArray* arr = (ASArray*) (uintptr_t) v->data.numeric_value;
+ 			if (arr == NULL) { amf_buf_u8(w->out, M0_UNDEF); break; }
+ 			if (w0_ref_or_claim(w, arr)) break;
+-			ArrayView av;
+-			av_from_asarray(&av, arr);
+-			av_add_inherited(&av, actionArrayProtoForAmf(w->app, arr));
++			AmfView av;
++			av_from_asarray(&av, arr, actionArrayProtoForAmf(w->app, arr));
+ 			w0_array_view(w, &av);
++			view_free(&av);
+ 			break;
+ 		}
+ 		case ACTION_STACK_VALUE_FUNCTION:
+@@ -816,7 +885,7 @@ static void w0_value(Amf0Wr* w, ActionVar* v)
+ 			if (w0_ref_or_claim(w, (own != NULL) ? (const void*) own
+ 			                                     : (const void*) fn)) break;
+ 			amf_buf_u8(w->out, M0_OBJECT);
+-			if (own != NULL) w0_object_pairs(w, own, 1);
++			if (own != NULL) w0_object_pairs(w, own, 0);
+ 			else { amf_buf_u16be(w->out, 0); amf_buf_u8(w->out, M0_OBJEND); }
+ 			break;
+ 		}
+@@ -832,19 +901,21 @@ static void w0_value(Amf0Wr* w, ActionVar* v)
+ 
+ // --- public writer entry points ---
+ 
+-unsigned char* avm1AmfWriteValue(SWFAppContext* app_context, ActionVar* v,
+-                                 Avm1AmfMode mode, size_t* out_len)
++unsigned char* avm1AmfWriteLsoBodyDeferred(SWFAppContext* app_context, ASObject* data,
++                                           size_t* out_len, Avm1AmfError* err)
+ {
+ 	AmfBuf b;
+ 	amf_buf_init(&b);
+-	Amf0Wr w;
+-	w.app = app_context;
+-	w.out = &b;
+-	w.lso_mode = (mode == AVM1_AMF_LSO);
+-	w.lc_mode = 0;
+-	w.depth = 0;
+-	w.ref_count = 0;
+-	w0_value(&w, v);
++	if (data != NULL)
++	{
++		// The body is bare pairs, but `data` itself still occupies slot 0, so
++		// a cycle back to it is reference 0 and its children start at 1.
++		Amf0Wr w;
++		wr_init(&w, app_context, &b, AMF_CH_SO, err);
++		w0_ref_or_claim(&w, data);
++		w0_object_pairs(&w, data, 1);
++		wr_free(&w);
++	}
+ 	if (out_len != NULL) *out_len = b.len;
+ 	return b.data;
+ }
+@@ -852,64 +923,74 @@ unsigned char* avm1AmfWriteValue(SWFAppContext* app_context, ActionVar* v,
+ unsigned char* avm1AmfWriteLsoBody(SWFAppContext* app_context, ASObject* data,
+                                    size_t* out_len)
+ {
+-	AmfBuf b;
+-	amf_buf_init(&b);
+-	if (data != NULL)
++	Avm1AmfError err = {0};
++	unsigned char* body = avm1AmfWriteLsoBodyDeferred(app_context, data, out_len, &err);
++	if (err.set)
+ 	{
+-		// The body is bare name/value pairs, each followed by one 00 byte: no
+-		// enclosing object header and no terminator. One reference table spans
+-		// the whole body, and `data` itself holds slot 0 although it is never
+-		// written (Ruffle new_lso; shared_object_self_ref's Flash-written
+-		// RuffleTestRef.sol names `foo` as reference 1).
+-		Amf0Wr w;
+-		w.app = app_context;
+-		w.out = &b;
+-		w.lso_mode = 1;
+-		w.lc_mode = 0;
+-		w.depth = 0;
+-		w.refs[0] = data;
+-		w.ref_count = 1;
+-		for (u32 i = 0; i < data->num_used; i++)
+-		{
+-			ASProperty* p = &data->properties[i];
+-			const char* name = p->name;
+-			u32 len = p->name_length;
+-			if (name == NULL || (uintptr_t) name < 4096) continue;
+-			if (!(p->flags & PROPERTY_FLAG_ENUMERABLE)) continue;
+-			if (amf_name_eq(name, len, "__proto__")) continue;
+-			ActionVar val;
+-			amf_prop_value(p, &val);
+-			if (val.type == ACTION_STACK_VALUE_FUNCTION) continue;
+-			amf_buf_short_str(&b, name, len);
+-			w0_value(&w, &val);
+-			amf_buf_u8(&b, 0);
+-		}
++		free(body);
++		body = NULL;
++		if (out_len != NULL) *out_len = 0;
++		avm1Rethrow(app_context, &err);
+ 	}
+-	if (out_len != NULL) *out_len = b.len;
+-	return b.data;
++	return body;
+ }
+ 
+-unsigned char* avm1AmfSerializeArg(SWFAppContext* app_context, ActionVar* v,
+-                                   size_t* out_len)
++// One NetConnection value: every call argument and header has its own table.
++static unsigned char* nc_write_value(SWFAppContext* app_context, ActionVar* v,
++                                     size_t* out_len, Avm1AmfError* err)
+ {
+ 	AmfBuf b;
+ 	amf_buf_init(&b);
+ 	Amf0Wr w;
+-	w.app = app_context;
+-	w.out = &b;
+-	w.lso_mode = 0;
+-	w.lc_mode = 1;
+-	w.depth = 0;
+-	w.ref_count = 0;
++	wr_init(&w, app_context, &b, AMF_CH_NC, err);
+ 	w0_value(&w, v);
+-	if (out_len != NULL) *out_len = b.len;
++	wr_free(&w);
++	*out_len = b.len;
+ 	return b.data;
+ }
+ 
++void avm1AmfSerializeArgs(SWFAppContext* app_context, ActionVar* args, int count,
++                          int shared_refs, unsigned char** out, size_t* out_len,
++                          Avm1AmfError* err)
++{
++	Amf0Wr w;
++	wr_init(&w, app_context, NULL, AMF_CH_LC, err);
++	for (int i = count - 1; i >= 0; i--)
++	{
++		AmfBuf b;
++		amf_buf_init(&b);
++		w.out = &b;
++		w0_value(&w, &args[i]);
++		out[i] = b.data;
++		out_len[i] = b.len;
++		if (!shared_refs) wr_free(&w);
++	}
++	wr_free(&w);
++}
++
+ // ==================================================================
+ // Reader
+ // ==================================================================
+ 
++// What a wire reference index stood for. Only LocalConnection needs the
++// distinction: there an XML value uses up an index without entering the value
++// table, and a reference to a Date builds another Date.
++typedef struct
++{
++	enum { RD_SLOT_PLAIN, RD_SLOT_DATE, RD_SLOT_XML } kind;
++	double time;
++	ActionVar xml;
++	ActionVar container;   // the value holding the XML; HOLE for an argument
++} RdWireSlot;
++
++typedef struct
++{
++	ActionVar* values;
++	int value_count, value_cap;
++	RdWireSlot* wire;
++	int wire_count, wire_cap;
++} RdRefs;
++
+ typedef struct
+ {
+ 	SWFAppContext* app;
+@@ -918,17 +999,31 @@ typedef struct
+ 	size_t pos;
+ 	int bad;
+ 	int depth;
+-	ActionVar refs[AMF_MAX_REFS];
+-	int ref_count;
+-	int lc_refs;   // LocalConnection: populate the table, sibling rule (below)
+-	int so_refs;   // SharedObject .sol body: populate the table, XML takes no slot
+-	int so_no_date; // .sol body: no usable Date constructor, Dates read undefined
++	AmfChannel channel;
++	RdRefs* refs;
++	Avm1AmfDates* dates;     // LC / NC: script Dates to construct later
++	ActionVar date_binding;  // SO: the binding resolved for the whole body
++	ActionVar container;     // value being filled, HOLE at the top level
+ } Amf0Rd;
+ 
+ static ActionVar rd0_value(Amf0Rd* r);
+ void avm1AmfInitArrayProto(SWFAppContext* app_context, ASArray* arr);
+ ASObject* avm1AmfCreateXmlForRead(SWFAppContext* app_context, const char* utf8, u32 len);
+ 
++static void refs_free(RdRefs* t)
++{
++	free(t->values);
++	free(t->wire);
++	memset(t, 0, sizeof(*t));
++}
++
++static ActionVar rd_hole(void)
++{
++	ActionVar v = {0};
++	v.type = ACTION_STACK_VALUE_HOLE;
++	return v;
++}
++
+ static ActionVar rd_undef(void)
+ {
+ 	ActionVar v = {0};
+@@ -975,112 +1070,110 @@ static double rd_f64(Amf0Rd* r)
+ 
+ static const unsigned char* rd_bytes(Amf0Rd* r, size_t n)
+ {
+-	if (r->pos + n > r->n) { r->bad = 1; return NULL; }
++	if (n > r->n - r->pos) { r->bad = 1; return NULL; }
+ 	const unsigned char* q = r->p + r->pos;
+ 	r->pos += n;
+ 	return q;
+ }
+ 
+-// Flash's AVM1 reader does NOT rebuild the reference graph: it never populates
+-// the table, so every 0x07 back-reference reads as undefined and a DAG or cycle
+-// that survived serialization arrives broken. amf0_serde_suite grades exactly
+-// that — `ref_strict_is_exact: false` on the LocalConnection channel (where the
+-// payload round-trips) against `true` on the SharedObject channel (which reads
+-// the live cached instance and never serializes at all). These two stay as the
+-// shape of a populated table so the intent is legible, but claiming a slot is
+-// deliberately a no-op.
+-//
+-// LocalConnection is the exception (Ruffle 6a6222860, Flash-recorded
+-// avm1/localconnection_reference_identity): an argument's table IS populated,
+-// so a DAG or cycle inside one top-level property survives, but a reference
+-// into an EARLIER top-level sibling property still reads as undefined (the
+-// slots stay counted; their values are hidden) -- which is the
+-// `ref_strict_is_exact: false` amf0_serde_suite grades. The root (slot 0)
+-// stays visible to every property.
+-static int rd_ref_claim(Amf0Rd* r, ActionVar v)
+-{
+-	if (!(r->lc_refs || r->so_refs) || r->ref_count >= AMF_MAX_REFS) return -1;
+-	r->refs[r->ref_count] = v;
+-	return r->ref_count++;
+-}
+-
+-// After one top-level property of a LocalConnection argument has been read,
+-// hide the slots it claimed from the properties that follow it.
+-static int rd_lc_sibling_begin(Amf0Rd* r)
++// Take the next wire index, and unless the value is an XML document on
++// LocalConnection, the next entry of the value table. Called before a
++// container's children are read so shared and self references resolve.
++static RdWireSlot* rd_ref_claim(Amf0Rd* r, ActionVar v, int in_values)
+ {
+-	return (r->lc_refs && r->depth == 1) ? r->ref_count : -1;
+-}
+-static void rd_lc_sibling_end(Amf0Rd* r, int start)
+-{
+-	if (start < 0) return;
+-	for (int i = start; i < r->ref_count; i++)
++	RdRefs* t = r->refs;
++	if (t->wire_count >= AMF_MAX_REFS) return NULL;
++	if (t->wire_count >= t->wire_cap)
+ 	{
+-		r->refs[i].type = ACTION_STACK_VALUE_UNDEFINED;
+-		r->refs[i].str_size = 0;
+-		r->refs[i].data.numeric_value = 0;
++		int cap = (t->wire_cap > 0) ? t->wire_cap * 2 : 32;
++		RdWireSlot* wire = (RdWireSlot*) realloc(t->wire, (size_t) cap * sizeof(*wire));
++		if (wire == NULL) return NULL;
++		t->wire = wire;
++		t->wire_cap = cap;
+ 	}
++	if (in_values && t->value_count >= t->value_cap)
++	{
++		int cap = (t->value_cap > 0) ? t->value_cap * 2 : 32;
++		ActionVar* values = (ActionVar*) realloc(t->values, (size_t) cap * sizeof(*values));
++		if (values == NULL) return NULL;
++		t->values = values;
++		t->value_cap = cap;
++	}
++	RdWireSlot* slot = &t->wire[t->wire_count++];
++	memset(slot, 0, sizeof(*slot));
++	slot->kind = RD_SLOT_PLAIN;
++	if (in_values) t->values[t->value_count++] = v;
++	return slot;
+ }
+ 
+-static void rd_ref_set(Amf0Rd* r, int idx, ActionVar v)
++static ActionVar rd_date(Amf0Rd* r, double millis);
++
++// Resolve a 0x07 reference; an index nothing claimed reads as undefined.
++static ActionVar rd_reference(Amf0Rd* r, unsigned idx)
+ {
+-	if (idx >= 0 && idx < r->ref_count) r->refs[idx] = v;
++	RdRefs* t = r->refs;
++	if (r->channel == AMF_CH_LC && (int) idx < t->wire_count)
++	{
++		RdWireSlot slot = t->wire[idx];
++		// An argument that repeats an XML document yields whatever contained
++		// the first occurrence. Nested repeats miss this rule and index the
++		// value table, which the XML never entered, so they land one entry on
++		// (localconnection_xml_reference_slot_behavior).
++		if (slot.kind == RD_SLOT_XML && r->container.type == ACTION_STACK_VALUE_HOLE)
++			return (slot.container.type != ACTION_STACK_VALUE_HOLE) ? slot.container : slot.xml;
++		if (slot.kind == RD_SLOT_DATE) return rd_date(r, slot.time);
++	}
++	return ((int) idx < t->value_count) ? t->values[idx] : rd_undef();
+ }
+ 
+-// Read a u16-prefixed name into a caller buffer, NUL-terminated.
+-static u32 rd_name(Amf0Rd* r, char* out, size_t cap)
++// Read a u16-prefixed name as a malloc'd, NUL-terminated string.
++static char* rd_name(Amf0Rd* r, u32* out_len)
+ {
+ 	unsigned len = rd_u16(r);
+ 	const unsigned char* q = rd_bytes(r, len);
+-	if (q == NULL || len + 1 > cap)
+-	{
+-		if (cap > 0) out[0] = '\0';
+-		return 0;
+-	}
++	char* out = (q != NULL) ? (char*) malloc((size_t) len + 1) : NULL;
++	if (out == NULL) { r->bad = 1; *out_len = 0; return NULL; }
+ 	memcpy(out, q, len);
+ 	out[len] = '\0';
+-	return len;
++	*out_len = len;
++	return out;
++}
++
++// The next key of a pair list, or NULL at its "" + 0x09 end (or on bad input).
++static char* rd_next_key(Amf0Rd* r, u32* len)
++{
++	char* name = rd_name(r, len);
++	if (name == NULL) return NULL;
++	if (*len > 0) return name;
++	free(name);
++	if (rd_u8(r) != M0_OBJEND) r->bad = 1;
++	return NULL;
+ }
+ 
+-// Read name/value pairs terminated by "" + 0x09 into an object.
+ static void rd0_pairs_into_object(Amf0Rd* r, ASObject* obj)
+ {
+-	while (!r->bad)   // every round consumes input or sets `bad`
++	u32 len;
++	char* name;
++	while ((name = rd_next_key(r, &len)) != NULL)
+ 	{
+-		char name[256];
+-		u32 len = rd_name(r, name, sizeof(name));
+-		if (r->bad) return;
+-		if (len == 0)
+-		{
+-			unsigned end = rd_u8(r);
+-			if (end != M0_OBJEND) r->bad = 1;
+-			return;
+-		}
+-		int sib = rd_lc_sibling_begin(r);
+ 		ActionVar v = rd0_value(r);
+-		rd_lc_sibling_end(r, sib);
++		if (!r->bad) setProperty(r->app, obj, name, len, &v);
++		free(name);
+ 		if (r->bad) return;
+-		setProperty(r->app, obj, name, len, &v);
+ 	}
+ }
+ 
+-// Read name/value pairs into an array, routing index keys to elements.
+-static void rd0_pairs_into_array(Amf0Rd* r, ASArray* arr)
++// Read name/value pairs into an array, routing index keys to elements. Returns
++// 1 when at least one element was stored.
++static int rd0_pairs_into_array(Amf0Rd* r, ASArray* arr)
+ {
+-	while (!r->bad)   // every round consumes input or sets `bad`
++	int any = 0;
++	u32 len;
++	char* name;
++	while ((name = rd_next_key(r, &len)) != NULL)
+ 	{
+-		char name[256];
+-		u32 len = rd_name(r, name, sizeof(name));
+-		if (r->bad) return;
+-		if (len == 0)
+-		{
+-			unsigned end = rd_u8(r);
+-			if (end != M0_OBJEND) r->bad = 1;
+-			return;
+-		}
+-		int sib = rd_lc_sibling_begin(r);
+ 		ActionVar v = rd0_value(r);
+-		rd_lc_sibling_end(r, sib);
+-		if (r->bad) return;
++		if (r->bad) { free(name); return any; }
+ 		unsigned long idx;
+ 		// Same 1 MiB cap script assignment uses (actionSetMember's ARRAY arm):
+ 		// beyond it the key lives as a named property instead of materializing a
+@@ -1090,14 +1183,14 @@ static void rd0_pairs_into_array(Amf0Rd* r, ASArray* arr)
+ 		// Only a canonical decimal key is an element; "02"/"007" stay named
+ 		// properties, exactly as script assignment keeps them
+ 		// (amf_array_indices: LC LeadingZero Key '02').
+-		int canon = (len > 0 && !(name[0] == '0' && len > 1));
++		int canon = !(name[0] == '0' && len > 1);
+ 		if (canon && amf_key_is_index(name, len, &idx)
+ 		    && (idx < 1048576UL || idx < arr->capacity))
+ 		{
+-			// The array is being filled for the first time, so past its end the
+-			// index is new (65,535 pairs in ..._date_reference_limit).
++			// `length` is one past the highest index read so far.
+ 			if (idx >= arr->length) setNewArrayElement(r->app, arr, (u32) idx, &v);
+ 			else setArrayElement(r->app, arr, (u32) idx, &v);
++			any = 1;
+ 		}
+ 		else
+ 		{
+@@ -1109,7 +1202,84 @@ static void rd0_pairs_into_array(Amf0Rd* r, ASArray* arr)
+ 			setProperty(r->app, arr->props, name, len, &v);
+ 			arrayTrackKey(arr, name, len);
+ 		}
++		free(name);
++	}
++	return any;
++}
++
++static void dates_push(Avm1AmfDates* d, ASFunction* ctor, ASObject* obj)
++{
++	if (d->count >= d->cap)
++	{
++		int cap = (d->cap > 0) ? d->cap * 2 : 8;
++		Avm1AmfDate* items = (Avm1AmfDate*) realloc(d->items, (size_t) cap * sizeof(*items));
++		if (items == NULL) return;
++		d->items = items;
++		d->cap = cap;
++	}
++	d->items[d->count].ctor = ctor;
++	d->items[d->count++].obj = obj;
++}
++
++void avm1AmfFinishDates(SWFAppContext* app_context, Avm1AmfDates* dates, int run)
++{
++	for (int i = dates->count - 1; run && i >= 0; i--)
++		run = avm1AmfRunDeferredDate(app_context, dates->items[i].ctor, dates->items[i].obj);
++	free(dates->items);
++	memset(dates, 0, sizeof(*dates));
++}
++
++static ActionVar rd_object_var(ASObject* obj)
++{
++	ActionVar v = {0};
++	v.type = ACTION_STACK_VALUE_OBJECT;
++	v.data.numeric_value = (u64) (uintptr_t) obj;
++	return v;
++}
++
++static void rd_set_proto(SWFAppContext* app, ASObject* obj, ASObject* proto)
++{
++	ActionVar pv = rd_object_var(proto);
++	setPropertyWithFlags(app, obj, "__proto__", 9, &pv, PROPERTY_FLAG_WRITABLE);
++}
++
++// Build a Date through the script-visible `Date` binding. The native
++// constructor gives a real Date holding the wire time, and any other native
++// constructor just its own `new` result. A script constructor gives an object
++// on its prototype whose constructor runs after the callback; the time is lost.
++static ActionVar rd_date(Amf0Rd* r, double millis)
++{
++	ActionVar binding;
++	if (r->channel == AMF_CH_SO)
++		binding = r->date_binding;
++	else
++	{
++		ActionVar exc = {0};
++		if (!avm1AmfDateBinding(r->app, 1, &binding, &exc))
++		{
++			avm1ReportUncaught(r->app, &exc);
++			return rd_undef();
++		}
++	}
++	if (binding.type != ACTION_STACK_VALUE_FUNCTION) return rd_undef();
++	ASFunction* ctor = (ASFunction*) (uintptr_t) binding.data.numeric_value;
++	if (ctor == NULL) return rd_undef();
++
++	if (ctor == actionDateGetConstructor(r->app))
++	{
++		ActionVar arg = {0};
++		arg.type = ACTION_STACK_VALUE_F64;
++		VAL(double, &arg.data.numeric_value) = millis;
++		ASObject* d = actionDateConstruct(r->app, &arg, 1);
++		return (d != NULL) ? rd_object_var(d) : rd_undef();
+ 	}
++	if (avm1AmfIsNativeFunction(ctor)) return avm1AmfConstructNative(r->app, ctor);
++
++	ASObject* obj = allocObject(r->app, 4);
++	if (ctor->prototype_obj != NULL) rd_set_proto(r->app, obj, ctor->prototype_obj);
++	else setObjectProto(r->app, obj);
++	if (r->dates != NULL) dates_push(r->dates, ctor, obj);
++	return rd_object_var(obj);
+ }
+ 
+ static ActionVar rd0_string(Amf0Rd* r, size_t len)
+@@ -1124,6 +1294,7 @@ static ActionVar rd0_value(Amf0Rd* r)
+ 	if (r->depth >= AMF_MAX_DEPTH) { r->bad = 1; return rd_undef(); }
+ 	r->depth++;
+ 	ActionVar out = rd_undef();
++	const ActionVar outer = r->container;
+ 	unsigned marker = rd_u8(r);
+ 	if (r->bad) { r->depth--; return out; }
+ 	switch (marker)
+@@ -1156,37 +1327,25 @@ static ActionVar rd0_value(Amf0Rd* r)
+ 		case M0_REF:
+ 		{
+ 			unsigned idx = rd_u16(r);
+-			// A reference into a table slot we never filled (a cross-argument
+-			// reference, or a cycle Flash itself resolves to nothing) reads as
+-			// undefined rather than failing the whole value.
+-			if ((int) idx < r->ref_count) out = r->refs[idx];
++			if (!r->bad) out = rd_reference(r, idx);
+ 			break;
+ 		}
+ 		case M0_OBJECT:
+-		{
+-			ASObject* obj = allocObject(r->app, 4);
+-			setObjectProto(r->app, obj);
+-			out.type = ACTION_STACK_VALUE_OBJECT;
+-			out.data.numeric_value = (u64) (uintptr_t) obj;
+-			int slot = rd_ref_claim(r, out);
+-			rd0_pairs_into_object(r, obj);
+-			rd_ref_set(r, slot, out);
+-			break;
+-		}
+ 		case M0_TYPED:
+ 		{
+-			char alias[256];
+-			u32 alen = rd_name(r, alias, sizeof(alias));
++			ASFunction* ctor = NULL;
++			if (marker == M0_TYPED)
++			{
++				u32 alen = 0;
++				char* alias = rd_name(r, &alen);
++				if (alias != NULL && alen > 0)
++					ctor = (ASFunction*) lookupRegisteredClass(alias);
++				free(alias);
++			}
+ 			ASObject* obj = allocObject(r->app, 4);
+-			ASFunction* ctor = (alen > 0)
+-				? (ASFunction*) lookupRegisteredClass(alias) : NULL;
+ 			if (ctor != NULL && ctor->prototype_obj != NULL)
+ 			{
+-				ActionVar pv = {0};
+-				pv.type = ACTION_STACK_VALUE_OBJECT;
+-				pv.data.numeric_value = (u64) (uintptr_t) ctor->prototype_obj;
+-				setPropertyWithFlags(r->app, obj, "__proto__", 9, &pv,
+-				                     PROPERTY_FLAG_WRITABLE);
++				rd_set_proto(r->app, obj, ctor->prototype_obj);
+ 				ActionVar cv = {0};
+ 				cv.type = ACTION_STACK_VALUE_FUNCTION;
+ 				cv.data.numeric_value = (u64) (uintptr_t) ctor;
+@@ -1197,47 +1356,46 @@ static ActionVar rd0_value(Amf0Rd* r)
+ 			{
+ 				setObjectProto(r->app, obj);
+ 			}
+-			out.type = ACTION_STACK_VALUE_OBJECT;
+-			out.data.numeric_value = (u64) (uintptr_t) obj;
+-			int slot = rd_ref_claim(r, out);
++			out = rd_object_var(obj);
++			rd_ref_claim(r, out, 1);
++			r->container = out;
+ 			rd0_pairs_into_object(r, obj);
+-			rd_ref_set(r, slot, out);
+ 			break;
+ 		}
+ 		case M0_ECMA:
+ 		{
+-			// Ruffle instantiates `new Array(declared)` and then sets the
+-			// pairs, so the declared length is a floor (amf_array_indices:
+-			// LC LeadingSpace Length 4 for a lone " 3" key).
++			// The declared length is a floor that later index keys can raise
++			// (amf_array_indices: LC LeadingSpace Length 4 for a lone " 3"
++			// key). It is taken as a signed 32-bit value, so 0x80000000 reads
++			// back as -2147483648 (netconnection_deserialize_amf0/ecma_array_length).
+ 			unsigned long declared = rd_u32(r);
+ 			ASArray* arr = allocArray(r->app, 4);
+ 			avm1AmfInitArrayProto(r->app, arr);
+ 			out.type = ACTION_STACK_VALUE_ARRAY;
+ 			out.data.numeric_value = (u64) (uintptr_t) arr;
+-			int slot = rd_ref_claim(r, out);
+-			rd0_pairs_into_array(r, arr);
+-			if (declared <= 2147483647UL && arr->length < (u32) declared)
++			rd_ref_claim(r, out, 1);
++			r->container = out;
++			int any = rd0_pairs_into_array(r, arr);
++			if (!any || (int32_t) (u32) declared > (int32_t) arr->length)
+ 				arr->length = (u32) declared;
+-			rd_ref_set(r, slot, out);
+ 			break;
+ 		}
+ 		case M0_STRICT:
+ 		{
+ 			unsigned long count = rd_u32(r);
+-			if (count > 0xFFFFFF) { r->bad = 1; break; }
++			// Every element takes at least its marker byte.
++			if (count > r->n - r->pos) { r->bad = 1; break; }
+ 			ASArray* arr = allocArray(r->app, (u32) (count ? count : 4));
++			avm1AmfInitArrayProto(r->app, arr);
+ 			out.type = ACTION_STACK_VALUE_ARRAY;
+ 			out.data.numeric_value = (u64) (uintptr_t) arr;
+-			int slot = rd_ref_claim(r, out);
++			rd_ref_claim(r, out, 1);
++			r->container = out;
+ 			for (unsigned long i = 0; i < count && !r->bad; i++)
+ 			{
+-				int sib = rd_lc_sibling_begin(r);
+ 				ActionVar ev = rd0_value(r);
+-				rd_lc_sibling_end(r, sib);
+-				setArrayElement(r->app, arr, (u32) i, &ev);
++				setNewArrayElement(r->app, arr, (u32) i, &ev);
+ 			}
+-			if (arr->length < count) arr->length = (u32) count;
+-			rd_ref_set(r, slot, out);
+ 			break;
+ 		}
+ 		case M0_DATE:
+@@ -1245,16 +1403,12 @@ static ActionVar rd0_value(Amf0Rd* r)
+ 			double millis = rd_f64(r);
+ 			(void) rd_u16(r);   // timezone: Flash writes 0 and ignores it
+ 			if (r->bad) break;
+-			if (r->so_no_date) { rd_ref_claim(r, out); break; }
+-			ActionVar arg = {0};
+-			arg.type = ACTION_STACK_VALUE_F64;
+-			VAL(double, &arg.data.numeric_value) = millis;
+-			ASObject* d = actionDateConstruct(r->app, &arg, 1);
+-			if (d != NULL)
++			out = rd_date(r, millis);
++			RdWireSlot* slot = rd_ref_claim(r, out, 1);
++			if (slot != NULL)
+ 			{
+-				out.type = ACTION_STACK_VALUE_OBJECT;
+-				out.data.numeric_value = (u64) (uintptr_t) d;
+-				rd_ref_claim(r, out);
++				slot->kind = RD_SLOT_DATE;
++				slot->time = millis;
+ 			}
+ 			break;
+ 		}
+@@ -1265,14 +1419,17 @@ static ActionVar rd0_value(Amf0Rd* r)
+ 			if (q == NULL) break;
+ 			ASObject* doc = avm1AmfCreateXmlForRead(r->app, (const char*) q,
+ 			                                        (u32) len);
+-			if (doc != NULL)
++			if (doc != NULL) out = rd_object_var(doc);
++			if (r->channel == AMF_CH_NC) rd_ref_claim(r, out, 1);
++			else if (r->channel == AMF_CH_LC)
+ 			{
+-				out.type = ACTION_STACK_VALUE_OBJECT;
+-				out.data.numeric_value = (u64) (uintptr_t) doc;
+-				// LocalConnection (Ruffle `deserialize_lso_value`): an XML value
+-				// does NOT take a reference slot on read, although the writer
+-				// counted one, so later references shift (f6dd758c2).
+-				if (!r->lc_refs && !r->so_refs) rd_ref_claim(r, out);
++				RdWireSlot* slot = rd_ref_claim(r, out, 0);
++				if (slot != NULL)
++				{
++					slot->kind = RD_SLOT_XML;
++					slot->xml = out;
++					slot->container = outer;
++				}
+ 			}
+ 			break;
+ 		}
+@@ -1282,48 +1439,155 @@ static ActionVar rd0_value(Amf0Rd* r)
+ 			r->bad = 1;
+ 			break;
+ 	}
++	r->container = outer;
+ 	r->depth--;
+ 	return out;
+ }
+ 
+-ActionVar avm1AmfReadValue(SWFAppContext* app_context,
+-                           const unsigned char* p, size_t n)
++static void rd_init(Amf0Rd* r, SWFAppContext* app, const unsigned char* p, size_t n,
++                    AmfChannel channel, RdRefs* refs, Avm1AmfDates* dates)
++{
++	memset(r, 0, sizeof(*r));
++	r->app = app;
++	r->p = p;
++	r->n = n;
++	r->channel = channel;
++	r->refs = refs;
++	r->dates = dates;
++	r->date_binding = rd_undef();
++	r->container = rd_hole();
++}
++
++static ActionVar rd_top_level(Amf0Rd* r)
++{
++	if (r->p == NULL || r->n == 0) return rd_undef();
++	ActionVar v = rd0_value(r);
++	return r->bad ? rd_undef() : v;
++}
++
++// One NetConnection response body.
++static ActionVar nc_read_value(SWFAppContext* app_context, const unsigned char* p, size_t n,
++                               Avm1AmfDates* dates)
+ {
+-	if (p == NULL || n == 0) return rd_undef();
++	RdRefs refs = {0};
+ 	Amf0Rd r;
+-	r.app = app_context;
+-	r.p = p;
+-	r.n = n;
+-	r.pos = 0;
+-	r.bad = 0;
+-	r.depth = 0;
+-	r.ref_count = 0;
+-	r.lc_refs = 0;
+-	r.so_refs = 0;
+-	r.so_no_date = 0;
+-	ActionVar v = rd0_value(&r);
+-	if (r.bad) return rd_undef();
++	rd_init(&r, app_context, p, n, AMF_CH_NC, &refs, dates);
++	ActionVar v = rd_top_level(&r);
++	refs_free(&refs);
+ 	return v;
+ }
+ 
+-ActionVar avm1AmfDeserializeArg(SWFAppContext* app_context,
+-                                const unsigned char* p, size_t n)
++void avm1AmfDeserializeArgs(SWFAppContext* app_context, unsigned char* const* data,
++                            const size_t* len, int count, int shared_refs,
++                            ActionVar* out, Avm1AmfDates* dates)
++{
++	RdRefs refs = {0};
++	for (int i = count - 1; i >= 0; i--)
++	{
++		Amf0Rd r;
++		rd_init(&r, app_context, data[i], len[i], AMF_CH_LC, &refs, dates);
++		out[i] = rd_top_level(&r);
++		if (!shared_refs) refs_free(&refs);
++	}
++	refs_free(&refs);
++}
++
++// Step over one value, reporting whether it holds a Date anywhere.
++static int skip_value(Amf0Rd* r, int* has_date)
+ {
+-	if (p == NULL || n == 0) return rd_undef();
++	if (r->depth >= AMF_MAX_DEPTH) r->bad = 1;
++	if (r->bad) return 0;
++	r->depth++;
++	switch (rd_u8(r))
++	{
++		case M0_NUM: rd_bytes(r, 8); break;
++		case M0_BOOL: rd_bytes(r, 1); break;
++		case M0_STR: rd_bytes(r, rd_u16(r)); break;
++		case M0_LONGSTR:
++		case M0_XML: rd_bytes(r, rd_u32(r)); break;
++		case M0_REF: rd_bytes(r, 2); break;
++		case M0_DATE: rd_bytes(r, 10); *has_date = 1; break;
++		case M0_NULL: case M0_UNDEF: case M0_UNSUPPORTED:
++		case M0_MOVIECLIP: case M0_RECORDSET: break;
++		case M0_STRICT:
++		{
++			unsigned long count = rd_u32(r);
++			for (unsigned long i = 0; i < count && !r->bad; i++) skip_value(r, has_date);
++			break;
++		}
++		case M0_TYPED: rd_bytes(r, rd_u16(r)); goto pairs;
++		case M0_ECMA: rd_u32(r); goto pairs;
++		case M0_OBJECT:
++		pairs:
++			while (!r->bad)
++			{
++				unsigned n = rd_u16(r);
++				if (n == 0)
++				{
++					if (rd_u8(r) != M0_OBJEND) r->bad = 1;
++					break;
++				}
++				rd_bytes(r, n);
++				skip_value(r, has_date);
++			}
++			break;
++		default: r->bad = 1; break;
++	}
++	r->depth--;
++	return !r->bad;
++}
++
++Avm1AmfLsoResult avm1AmfReadLsoBody(SWFAppContext* app_context, const unsigned char* p,
++                                    size_t n, ASObject** out_data)
++{
++	*out_data = NULL;
++	RdRefs refs = {0};
+ 	Amf0Rd r;
+-	r.app = app_context;
+-	r.p = p;
+-	r.n = n;
+-	r.pos = 0;
+-	r.bad = 0;
+-	r.depth = 0;
+-	r.ref_count = 0;
+-	r.lc_refs = 1;
+-	r.so_refs = 0;
+-	r.so_no_date = 0;
+-	ActionVar v = rd0_value(&r);
+-	if (r.bad) return rd_undef();
+-	return v;
++	int has_date = 0;
++	rd_init(&r, app_context, p, n, AMF_CH_SO, &refs, NULL);
++	while (r.pos < r.n && !r.bad)
++	{
++		rd_bytes(&r, rd_u16(&r));
++		skip_value(&r, &has_date);
++		rd_u8(&r);
++	}
++	if (r.bad) return AVM1_AMF_LSO_MALFORMED;
++
++	// `Date` is looked up once, with an ordinary property read, and only when
++	// the file holds a Date at all. Flash refuses to load such a file while
++	// `Date` is a script function.
++	rd_init(&r, app_context, p, n, AMF_CH_SO, &refs, NULL);
++	if (has_date)
++	{
++		Avm1AmfError err = {0};
++		if (!avm1AmfDateBinding(app_context, 0, &r.date_binding, &err.value))
++		{
++			err.set = 1;
++			avm1Rethrow(app_context, &err);
++			return AVM1_AMF_LSO_DECLINED;
++		}
++		if (r.date_binding.type == ACTION_STACK_VALUE_FUNCTION &&
++		    !avm1AmfIsNativeFunction((ASFunction*) (uintptr_t) r.date_binding.data.numeric_value))
++			return AVM1_AMF_LSO_DECLINED;
++	}
++
++	ASObject* data = allocObject(app_context, 8);
++	setObjectProto(app_context, data);
++	r.container = rd_object_var(data);
++	rd_ref_claim(&r, r.container, 1);   // slot 0 is `data` itself
++	while (r.pos < r.n && !r.bad)
++	{
++		u32 len = 0;
++		char* name = rd_name(&r, &len);
++		if (name == NULL) break;
++		ActionVar v = rd0_value(&r);
++		if (!r.bad) setProperty(app_context, data, name, len, &v);
++		free(name);
++		rd_u8(&r);
++	}
++	refs_free(&refs);
++	*out_data = data;
++	return AVM1_AMF_LSO_OK;
+ }
+ 
+ // ==================================================================
+@@ -1363,114 +1627,6 @@ static const char* so_key_of(ASObject* so)
+ 	return "";
+ }
+ 
+-// --- reading a .sol body ---
+-
+-// Walk one AMF0 value without building anything. Returns 0 when it is
+-// malformed; sets *has_date when it holds a Date at any depth.
+-static int so_scan_value(Amf0Rd* r, int* has_date);
+-
+-static int so_scan_pairs(Amf0Rd* r, int* has_date)
+-{
+-	while (!r->bad)
+-	{
+-		unsigned len = rd_u16(r);
+-		(void) rd_bytes(r, len);
+-		if (r->bad) return 0;
+-		if (len == 0 && r->pos < r->n && r->p[r->pos] == M0_OBJEND)
+-		{
+-			r->pos++;
+-			return 1;
+-		}
+-		if (!so_scan_value(r, has_date)) return 0;
+-	}
+-	return 0;
+-}
+-
+-static int so_scan_value(Amf0Rd* r, int* has_date)
+-{
+-	if (r->depth >= AMF_MAX_DEPTH) return 0;
+-	r->depth++;
+-	int ok = 1;
+-	switch (rd_u8(r))
+-	{
+-		case M0_NUM: (void) rd_bytes(r, 8); break;
+-		case M0_BOOL: (void) rd_bytes(r, 1); break;
+-		case M0_STR: (void) rd_bytes(r, rd_u16(r)); break;
+-		case M0_NULL: case M0_UNDEF: case M0_UNSUPPORTED: break;
+-		case M0_REF: (void) rd_bytes(r, 2); break;
+-		case M0_LONGSTR: case M0_XML: (void) rd_bytes(r, (size_t) rd_u32(r)); break;
+-		case M0_DATE: *has_date = 1; (void) rd_bytes(r, 10); break;
+-		case M0_TYPED: (void) rd_bytes(r, rd_u16(r)); ok = so_scan_pairs(r, has_date); break;
+-		case M0_OBJECT: ok = so_scan_pairs(r, has_date); break;
+-		case M0_ECMA: (void) rd_u32(r); ok = so_scan_pairs(r, has_date); break;
+-		case M0_STRICT:
+-		{
+-			unsigned long count = rd_u32(r);
+-			for (unsigned long i = 0; ok && !r->bad && i < count; i++)
+-				ok = so_scan_value(r, has_date);
+-			break;
+-		}
+-		default: ok = 0; break;
+-	}
+-	r->depth--;
+-	return ok && !r->bad;
+-}
+-
+-// action.c: how the script-visible `_global.Date` lets a .sol's Dates load.
+-int avm1SoDatePolicy(SWFAppContext* app_context);
+-
+-// Fill `data` from a stored .sol file. 1 = loaded; 0 = not a readable AMF0
+-// file (the object starts empty); -1 = Flash refuses the load, and getLocal
+-// returns undefined without caching: the file holds a Date and the global Date
+-// is a script-defined function
+-// (shared_object_deserialize_amf0_date_constructor_fallbacks). `Date` is only
+-// looked up when the file holds one, because the lookup can run a getter.
+-static int so_read_file_into(SWFAppContext* app_context, ASObject* data,
+-                             const unsigned char* bytes, size_t n)
+-{
+-	int format = 0;
+-	const unsigned char* body = NULL;
+-	size_t body_len = 0;
+-	if (!amf_lso_parse(bytes, n, &format, &body, &body_len)) return 0;
+-	if (format != AMF_LSO_FORMAT_AMF0) return 0;
+-
+-	Amf0Rd r;
+-	memset(&r, 0, sizeof(r));
+-	r.app = app_context;
+-	r.p = body;
+-	r.n = body_len;
+-	int has_date = 0;
+-	while (r.pos < r.n)
+-	{
+-		(void) rd_bytes(&r, rd_u16(&r));
+-		if (r.bad || !so_scan_value(&r, &has_date) || rd_u8(&r) != 0) return 0;
+-	}
+-	if (r.bad) return 0;
+-
+-	if (has_date)
+-	{
+-		int policy = avm1SoDatePolicy(app_context);
+-		if (policy < 0) return -1;
+-		r.so_no_date = (policy == 0);
+-	}
+-	r.pos = 0;
+-	r.so_refs = 1;
+-	ActionVar root = {0};
+-	root.type = ACTION_STACK_VALUE_OBJECT;
+-	root.data.numeric_value = (u64) (uintptr_t) data;
+-	rd_ref_claim(&r, root);   // slot 0, as the writer reserves it
+-	while (r.pos < r.n && !r.bad)
+-	{
+-		unsigned len = rd_u16(&r);
+-		const unsigned char* name = rd_bytes(&r, len);
+-		ActionVar v = rd0_value(&r);
+-		(void) rd_u8(&r);
+-		if (r.bad || name == NULL) break;
+-		setProperty(app_context, data, (const char*) name, len, &v);
+-	}
+-	return 1;
+-}
+-
+ static ActionVar builtin_so_getLocal(SWFAppContext* app_context, ActionVar* args,
+                                      u32 arg_count, ActionVar* registers,
+                                      void* this_obj)
+@@ -1513,22 +1669,31 @@ static ActionVar builtin_so_getLocal(SWFAppContext* app_context, ActionVar* args
+ 		return ret;
+ 	}
+ 
+-	ASObject* data = allocObject(app_context, 8);
+-	retainObject(data);
+-	setObjectProto(app_context, data);
++	ASObject* data = NULL;
+ 	if (amf_so_store_enabled())
+ 	{
+-		size_t n = 0;
++		size_t n = 0, body_len = 0;
++		int format = 0;
++		const unsigned char* body = NULL;
+ 		unsigned char* bytes = amf_so_store_load(key, &n);
+-		int loaded = (bytes != NULL) ? so_read_file_into(app_context, data, bytes, n) : 0;
++		// Anything but a readable AMF0 file starts the object empty.
++		Avm1AmfLsoResult r = AVM1_AMF_LSO_MALFORMED;
++		if (bytes != NULL && amf_lso_parse(bytes, n, &format, &body, &body_len)
++		    && format == AMF_LSO_FORMAT_AMF0)
++			r = avm1AmfReadLsoBody(app_context, body, body_len, &data);
+ 		free(bytes);
+-		if (loaded < 0)
++		if (r == AVM1_AMF_LSO_DECLINED)
+ 		{
+-			releaseObject(app_context, data);
+ 			ret.type = ACTION_STACK_VALUE_UNDEFINED;
+ 			return ret;
+ 		}
+ 	}
++	if (data == NULL)
++	{
++		data = allocObject(app_context, 8);
++		setObjectProto(app_context, data);
++	}
++	retainObject(data);
+ 
+ 	so = allocObject(app_context, 4);
+ 	retainObject(so);
+@@ -1574,7 +1739,8 @@ static ASObject* so_data_of(ASObject* so)
+ // flush() writes the .sol file. Flash reports success as `true` (not the
+ // "pending" string, which only appears when a disk quota prompt is needed) and
+ // writes nothing for an empty object. The body is serialized even when there
+-// is no store, because serializing runs script (an XML value's toString).
++// is no store, because serializing runs script (an XML value's toString); an
++// error it raises is thrown once the file has been written.
+ static ActionVar builtin_so_flush(SWFAppContext* app_context, ActionVar* args,
+                                   u32 arg_count, ActionVar* registers,
+                                   void* this_obj)
+@@ -1583,10 +1749,11 @@ static ActionVar builtin_so_flush(SWFAppContext* app_context, ActionVar* args,
+ 	ASObject* so = (ASObject*) this_obj;
+ 	ASObject* data = so_data_of(so);
+ 	const char* key = so_key_of(so);
++	Avm1AmfError err = {0};
+ 	if (data != NULL && key[0] != '\0')
+ 	{
+ 		size_t body_len = 0, n = 0;
+-		unsigned char* body = avm1AmfWriteLsoBody(app_context, data, &body_len);
++		unsigned char* body = avm1AmfWriteLsoBodyDeferred(app_context, data, &body_len, &err);
+ 		if (body_len > 0 && amf_so_store_enabled())
+ 		{
+ 			unsigned char* file = amf_lso_build(key, AMF_LSO_FORMAT_AMF0, body,
+@@ -1599,6 +1766,7 @@ static ActionVar builtin_so_flush(SWFAppContext* app_context, ActionVar* args,
+ 	ActionVar ret = {0};
+ 	ret.type = ACTION_STACK_VALUE_BOOLEAN;
+ 	ret.data.numeric_value = 1;
++	avm1Rethrow(app_context, &err);
+ 	return ret;
+ }
+ 
+@@ -1790,7 +1958,7 @@ static int nc_uri_of(SWFAppContext* app_context, ASObject* nc,
+ // gets its own reference table: the wrapper itself is not referenceable.
+ static unsigned char* nc_build_args(SWFAppContext* app_context,
+                                     ActionVar* args, u32 first, u32 arg_count,
+-                                    size_t* out_len)
++                                    size_t* out_len, Avm1AmfError* err)
+ {
+ 	AmfBuf b;
+ 	amf_buf_init(&b);
+@@ -1800,8 +1968,7 @@ static unsigned char* nc_build_args(SWFAppContext* app_context,
+ 	for (u32 i = first; i < arg_count; i++)
+ 	{
+ 		size_t len = 0;
+-		unsigned char* one = avm1AmfWriteValue(app_context, &args[i],
+-		                                       AVM1_AMF_WIRE, &len);
++		unsigned char* one = nc_write_value(app_context, &args[i], &len, err);
+ 		if (one != NULL) amf_buf_put(&b, one, len);
+ 		free(one);
+ 	}
+@@ -1829,14 +1996,22 @@ static ActionVar builtin_nc_call(SWFAppContext* app_context, ActionVar* args,
+ 	NcConn* c = nc_conn_of(nc, 1);
+ 	if (c == NULL || c->msg_count >= AMF_NC_QUEUE) { free(target); return ret; }
+ 
+-	NcMessage* m = &c->msgs[c->msg_count];
++	// Built before the slot is taken: an XML attribute's toString can run
++	// script that calls this connection again. The call is queued even when a
++	// conversion threw, and the error then propagates to the caller.
++	Avm1AmfError err = {0};
++	size_t body_len = 0;
++	unsigned char* body = nc_build_args(app_context, args, 2, arg_count, &body_len, &err);
++	if (c->msg_count >= AMF_NC_QUEUE) { free(target); free(body); return ret; }
++	NcMessage* m = &c->msgs[c->msg_count++];
+ 	snprintf(m->target, sizeof(m->target), "%s", target);
+ 	free(target);
+ 	m->responder = NULL;
+ 	if (arg_count > 1 && args[1].type == ACTION_STACK_VALUE_OBJECT)
+ 		m->responder = (ASObject*) (uintptr_t) args[1].data.numeric_value;
+-	m->body = nc_build_args(app_context, args, 2, arg_count, &m->body_len);
+-	c->msg_count++;
++	m->body = body;
++	m->body_len = body_len;
++	avm1Rethrow(app_context, &err);
+ 	return ret;
+ }
+ 
+@@ -1872,7 +2047,8 @@ static ActionVar builtin_nc_addHeader(SWFAppContext* app_context, ActionVar* arg
+ 	missing.type = ACTION_STACK_VALUE_NULL;
+ 	ActionVar* vv = (arg_count > 2) ? &args[2] : &missing;
+ 	size_t vlen = 0;
+-	unsigned char* val = avm1AmfWriteValue(app_context, vv, AVM1_AMF_WIRE, &vlen);
++	Avm1AmfError err = {0};
++	unsigned char* val = nc_write_value(app_context, vv, &vlen, &err);
+ 
+ 	// One header per name, matched ASCII-case-insensitively and replaced in
+ 	// place so the packet order does not change.
+@@ -1893,6 +2069,7 @@ static ActionVar builtin_nc_addHeader(SWFAppContext* app_context, ActionVar* arg
+ 	slot->value = val;
+ 	slot->value_len = vlen;
+ 	free(name);
++	avm1Rethrow(app_context, &err);
+ 	return ret;
+ }
+ 
+@@ -1923,6 +2100,29 @@ static void nc_invoke(SWFAppContext* app_context, ASObject* recv,
+ 	                                 num_args ? args : NULL, num_args, &opts);
+ }
+ 
++typedef struct
++{
++	ASObject* recv;
++	const char* method;
++	ActionVar* args;
++	u32 num_args;
++} NcCall;
++
++static void nc_call_body(SWFAppContext* app_context, void* env)
++{
++	NcCall* c = (NcCall*) env;
++	nc_invoke(app_context, c->recv, c->method, c->args, c->num_args);
++}
++
++// A throw out of a handler is reported and does not stop later responses.
++static int nc_call_contained(SWFAppContext* app_context, NcCall* c)
++{
++	ActionVar exc = {0};
++	if (!avm1ProtectedCall(app_context, nc_call_body, c, &exc)) return 1;
++	avm1ReportUncaught(app_context, &exc);
++	return 0;
++}
++
+ typedef struct
+ {
+ 	SWFAppContext* app;
+@@ -1959,11 +2159,13 @@ static int nc_response_msg(const char* target, size_t target_len,
+ 	ASObject* responder = ctx->msgs[idx - 1].responder;
+ 	if (responder == NULL) return 0;
+ 
+-	ActionVar arg = avm1AmfReadValue(ctx->app, body, body_len);
++	Avm1AmfDates dates = {0};
++	ActionVar arg = nc_read_value(ctx->app, body, body_len, &dates);
+ 	char mbuf[16];
+ 	memcpy(mbuf, method, 8);
+ 	mbuf[8] = '\0';
+-	nc_invoke(ctx->app, responder, mbuf, &arg, 1);
++	NcCall call = { responder, mbuf, &arg, 1 };
++	avm1AmfFinishDates(ctx->app, &dates, nc_call_contained(ctx->app, &call));
+ 	return 0;
+ }
+ 
+@@ -2067,7 +2269,8 @@ static void nc_flush_one(SWFAppContext* app_context, NcConn* c)
+ 	{
+ 		// A fetch that resolves to nothing is a failed request: the connection's
+ 		// own onStatus fires with NO arguments at all.
+-		nc_invoke(app_context, c->nc, "onStatus", NULL, 0);
++		NcCall call = { c->nc, "onStatus", NULL, 0 };
++		nc_call_contained(app_context, &call);
+ 	}
+ 
+ 	amf_buf_free(&packet);
+diff --git a/SWFModernRuntime/src/avm2/avm2_amf.c b/SWFModernRuntime/src/avm2/avm2_amf.c
+index 9085590b..3fc6c6cd 100644
+--- a/SWFModernRuntime/src/avm2/avm2_amf.c
++++ b/SWFModernRuntime/src/avm2/avm2_amf.c
+@@ -1700,7 +1700,12 @@ static Avm2Value rd0_value(Rd* r)
+ 		case M0_REF:
+ 		{
+ 			uint16_t idx = rd_u16be(r);
+-			if (idx >= r->ref0_count) rd_fail(r);
++			if (idx >= r->ref0_count)
++			{
++				// Not "Invalid object": avm2/amf0_date_xml_reference.
++				avm2_throw_error(ctx, ctx->builtins.range_error_class,
++				                 "Error #2006: The supplied index is out of bounds.");
++			}
+ 			return r->refs0[idx];
+ 		}
+ 		case M0_OBJECT:

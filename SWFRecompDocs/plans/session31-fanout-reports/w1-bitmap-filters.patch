@@ -1,0 +1,1190 @@
+diff --git a/SWFModernRuntime/include/actionmodern/avm1_filter_kernels.h b/SWFModernRuntime/include/actionmodern/avm1_filter_kernels.h
+index cf5e9b43..68e475ff 100644
+--- a/SWFModernRuntime/include/actionmodern/avm1_filter_kernels.h
++++ b/SWFModernRuntime/include/actionmodern/avm1_filter_kernels.h
+@@ -17,9 +17,12 @@ typedef struct Avm1FilterKernelParams
+ {
+ 	uint8_t kind;                       // Avm2FilterKind: 1 blur, 2 drop shadow,
+ 	                                    // 3 glow, 4 bevel, 5 convolution,
+-	                                    // 7 gradient glow, 8 gradient bevel
++	                                    // 6 color matrix (rect only),
++	                                    // 7 gradient glow, 8 gradient bevel,
++	                                    // 9 displacement map
+ 	int32_t blur_x, blur_y;             // Fixed16
+ 	int32_t angle, distance;            // Fixed16 (radians / pixels)
++	double angle_deg;                   // unquantized, for avm1_filter_kernels_rect
+ 	int16_t strength;                   // Fixed8
+ 	uint8_t quality;                    // 0..15
+ 	uint8_t inner, knockout, on_top, hide_object;
+@@ -33,6 +36,12 @@ typedef struct Avm1FilterKernelParams
+ 	uint32_t grad_colors[16];
+ 	uint8_t grad_alphas[16];
+ 	uint8_t grad_ratios[16];
++	// Displacement map; map_px is NULL without a usable map (none, disposed).
++	uint32_t* map_px; uint32_t map_width, map_height; int map_transparent;
++	int32_t map_x, map_y;
++	uint32_t comp_x, comp_y;            // only 1, 2, 4 and 8 pick a channel
++	float scale_x, scale_y;
++	uint8_t dm_mode;                    // 0 wrap, 1 clamp, 2 ignore, 3 color
+ } Avm1FilterKernelParams;
+ 
+ // Pixels are premultiplied 0xAARRGGBB, row-major (BitmapDataNative storage).
+@@ -43,4 +52,9 @@ int avm1_filter_kernels_apply(SWFAppContext* app,
+                               int32_t sx, int32_t sy, int32_t sw, int32_t sh,
+                               int32_t dx, int32_t dy, const Avm1FilterKernelParams* p);
+ 
++// BitmapData.generateFilterRect: `rect` holds the source edges { x_min, y_min,
++// x_max, y_max } in whole pixels and receives the area the filter affects.
++void avm1_filter_kernels_rect(uint32_t bmp_w, uint32_t bmp_h, int32_t rect[4],
++                              const Avm1FilterKernelParams* p);
++
+ #endif
+diff --git a/SWFModernRuntime/include/avm2/avm2_filters.h b/SWFModernRuntime/include/avm2/avm2_filters.h
+index 1cc74e62..72a0bdcd 100644
+--- a/SWFModernRuntime/include/avm2/avm2_filters.h
++++ b/SWFModernRuntime/include/avm2/avm2_filters.h
+@@ -69,7 +69,10 @@ typedef struct Avm2FilterVal
+ 	// GC: marked by avm2_filter_gc_mark for this kind.
+ 	int32_t map_x, map_y;
+ 	Avm2Value map_bitmap;
+-	uint8_t comp_x, comp_y, dm_mode;    // dm_mode: 0 wrap, 1 clamp, 2 ignore, 3 color
++	// The WHOLE uint: only exactly 1, 2, 4 and 8 pick a channel, so a narrower
++	// type would alias 257 to 1.
++	uint32_t comp_x, comp_y;
++	uint8_t dm_mode;                    // dm_mode: 0 wrap, 1 clamp, 2 ignore, 3 color
+ 	float scale_x, scale_y;
+ 	// Gradient filters.
+ 	uint8_t grad_count;
+@@ -105,6 +108,11 @@ int avm2_filter_from_object(Avm2Context* ctx, Avm2Object* obj, Avm2FilterVal* ou
+ // other filter kind.
+ Avm2Value avm2_filter_map_bitmap(Avm2Context* ctx, Avm2Object* obj);
+ 
++// The filter object's `angle` in DEGREES, unquantized (0 for a kind without
++// one). Avm2FilterVal.angle is the truncated Fixed16 radians, which is too
++// coarse for generateFilterRect's whole-pixel offsets.
++double avm2_filter_angle_degrees(Avm2Context* ctx, Avm2Object* obj);
++
+ // Quantized native value -> a BRAND NEW AS filter object (fresh every call:
+ // `o.filters === o.filters` is false, and mutating what you assigned has no
+ // effect on what you read back).
+@@ -121,10 +129,4 @@ void avm2_filter_copy(Avm2Context* ctx, Avm2FilterVal* dst, const Avm2FilterVal*
+ // GC: mark the object references a stored filter list holds.
+ void avm2_filter_gc_mark(const Avm2FilterVal* v, uint32_t count);
+ 
+-// Ruffle bitmap_data.rs generate_filter_rect: every filter kind except
+-// ShaderFilter is a stub that returns the source rect unchanged; ShaderFilter
+-// returns the TARGET BitmapData's own rect, ignoring sourceRect entirely.
+-// Returns 1 when the filter is a ShaderFilter.
+-int avm2_filter_is_shader_filter(Avm2Context* ctx, Avm2Value v);
+-
+ #endif // AVM2_FILTERS_H
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index cd622949..6698295a 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -13857,6 +13857,29 @@ static inline uint32_t copyPixelsUnpremultiplyRound(uint32_t color)
+     return (a << 24) | ((uint32_t) r << 16) | ((uint32_t) g << 8) | (uint32_t) b;
+ }
+ 
++static double spvCoerceToF64(SWFAppContext* app_context, ActionVar* value);
++static int32_t clampToI32(double d);
++
++// copyPixels' alphaPoint (Flash goldens of avm1/bitmapdata_copypixels_
++// alpha_point and _alpha_point_properties). Only OWN properties count, and
++// unless both x and y are there the point is (0, 0). A coordinate that is not
++// a finite int32 (NaN, null, a non-numeric string, an accessor, which is not
++// called) lands at INT32_MIN, so no pixel of the mask is in range.
++static void bitmapDataReadAlphaPoint(SWFAppContext* app_context, ActionVar* pt,
++                                     int32_t* out_x, int32_t* out_y)
++{
++    *out_x = 0;
++    *out_y = 0;
++    if (pt->type != ACTION_STACK_VALUE_OBJECT || pt->data.numeric_value == 0) return;
++    ASObject* o = (ASObject*) pt->data.numeric_value;
++    ActionVar* xp = getProperty(o, "x", 1);
++    ActionVar* yp = getProperty(o, "y", 1);
++    if (xp == NULL || yp == NULL) return;
++    ActionVar x = *xp, y = *yp;   // a valueOf below may move the properties
++    *out_x = clampToI32(spvCoerceToF64(app_context, &x));
++    *out_y = clampToI32(spvCoerceToF64(app_context, &y));
++}
++
+ static ActionVar bitmapDataCopyPixels(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
+ {
+     (void)registers;
+@@ -13899,17 +13922,11 @@ static ActionVar bitmapDataCopyPixels(SWFAppContext* app_context, ActionVar* arg
+     }
+     // Parse optional alpha bitmap (arg 3) and alpha point (arg 4)
+     BitmapDataNative* alpha_bmp = NULL;
+-    int alpha_pt_x = 0, alpha_pt_y = 0;
++    int32_t alpha_pt_x = 0, alpha_pt_y = 0;
+     if (arg_count >= 4 && args[3].type == ACTION_STACK_VALUE_OBJECT && args[3].data.numeric_value != 0) {
+         ASObject* alpha_obj = (ASObject*) args[3].data.numeric_value;
+         alpha_bmp = getBitmapNative(alpha_obj);
+-        if (arg_count >= 5 && args[4].type == ACTION_STACK_VALUE_OBJECT && args[4].data.numeric_value != 0) {
+-            ASObject* apt = (ASObject*) args[4].data.numeric_value;
+-            ActionVar* apx = getProperty(apt, "x", 1);
+-            ActionVar* apy = getProperty(apt, "y", 1);
+-            alpha_pt_x = apx ? (int)varToDoubleSimple(apx) : 0;
+-            alpha_pt_y = apy ? (int)varToDoubleSimple(apy) : 0;
+-        }
++        if (arg_count >= 5) bitmapDataReadAlphaPoint(app_context, &args[4], &alpha_pt_x, &alpha_pt_y);
+     }
+     int mergeAlpha = 0;
+     // ToBoolean, not (int)ToNumber: undefined -> NaN -> (int) was nonzero on
+@@ -13962,8 +13979,8 @@ static ActionVar bitmapDataCopyPixels(SWFAppContext* app_context, ActionVar* arg
+                 if (src_x < 0 || src_x >= src_bmp->width || src_y < 0 || src_y >= src_bmp->height) continue;
+                 if (dst_x < 0 || dst_x >= dest_bmp->width || dst_y < 0 || dst_y >= dest_bmp->height) continue;
+                 // Skip pixels where alpha bitmap is out of bounds (preserve dest)
+-                int abx = alpha_pt_x + sx;
+-                int aby = alpha_pt_y + sy;
++                int64_t abx = (int64_t) alpha_pt_x + sx;
++                int64_t aby = (int64_t) alpha_pt_y + sy;
+                 if (abx < 0 || abx >= alpha_bmp->width || aby < 0 || aby >= alpha_bmp->height) continue;
+                 uint32_t ab_px = alpha_pixels[aby * alpha_bmp->width + abx];
+                 uint32_t ab_alpha = (ab_px >> 24) & 0xFF;
+@@ -13971,12 +13988,14 @@ static ActionVar bitmapDataCopyPixels(SWFAppContext* app_context, ActionVar* arg
+                 // FP32 scales every PREMULTIPLIED channel, alpha included, by
+                 // the mask alpha with a >> 8 (opaque 0xff345678 under mask
+                 // alpha 0x12 -> 0x112d5a78; Ruffle's unpremultiply / new alpha /
+-                // re-premultiply walk gave 0x12395571).
++                // re-premultiply walk gave 0x12395571). A fully opaque mask
++                // pixel is exempt: it leaves the source exact.
+                 {
+                     uint32_t pa = (src_px >> 24) & 0xFF, pr = (src_px >> 16) & 0xFF;
+                     uint32_t pg = (src_px >> 8) & 0xFF, pb = src_px & 0xFF;
+                     if (!src_bmp->transparent) pa = 0xFF;
+-                    src_px = (((pa * ab_alpha) >> 8) << 24) | (((pr * ab_alpha) >> 8) << 16)
++                    if (ab_alpha == 0xFF) src_px = (src_px & 0x00FFFFFFu) | (pa << 24);
++                    else src_px = (((pa * ab_alpha) >> 8) << 24) | (((pr * ab_alpha) >> 8) << 16)
+                            | (((pg * ab_alpha) >> 8) << 8) | ((pb * ab_alpha) >> 8);
+                 }
+                 if (alpha_blend) {
+@@ -15107,7 +15126,7 @@ static ActionVar bitmapDataApplyFilter(SWFAppContext* app_context, ActionVar* ar
+     if (filter_type != 6)
+     {
+         // s27 w2-applyfilter-cm: Blur / DropShadow / Glow / Bevel / Convolution
+-        // / GradientGlow / GradientBevel run the AVM2 CPU kernels (Flash's
++        // / GradientGlow / GradientBevel / DisplacementMap run the AVM2 CPU kernels (Flash's
+         // blur + glow model, Flash convolution; the gradient kinds are the
+         // kernels' copy pass-through), as Ruffle runs one apply_filter for
+         // both VMs. Same sourceRect / destPoint reads as the CM arm below.
+@@ -16084,32 +16103,51 @@ static ActionVar bitmapDataDraw(SWFAppContext* app_context, ActionVar* args, u32
+     return r;
+ }
+ 
+-// GenerateFilterRect stub
++// generateFilterRect(sourceRect, filter): the area Flash reports for the
++// filter, from the helper AVM2 uses too (avm2_bitmap.c bd_filter_rect). The
++// result is BUILT through the live `flash.geom.Rectangle` (a replaced class
++// runs, a throwing one throws, a non-object `flash.geom` yields -1) like
++// getColorBoundsRect / rectangle (avm1/bitmapdata_custom_rectangle).
++// Error codes: -1 for a disposed bitmap or a sourceRect without all four OWN
++// properties, -2 for anything that is not a filter.
+ static ActionVar bitmapDataGenerateFilterRect(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
+ {
+     (void)registers;
+-    ASObject* obj = (ASObject*) this_obj;
+-    BitmapDataNative* bmp = getBitmapNative(obj);
+-    ActionVar r = {0}; r.type = ACTION_STACK_VALUE_UNDEFINED;
+-    if (!bmp || bmp->disposed) { r = makeF64(-1); return r; }
+-    // FP32 (avm1/bitmapdata_custom_rectangle, Linux FP32 == golden): a default
+-    // (inner) BevelFilter hands back the source rect, BUILT through the live
+-    // `flash.geom.Rectangle` (a replaced class runs, a throwing one throws, a
+-    // non-object `flash.geom` yields -1) like getColorBoundsRect/rectangle.
+-    // PROTOTYPE: only the identity case is modelled; Flash's outset for
+-    // blur/glow/drop-shadow/outer filters is unprobed (LOCAL ORACLE REQUEST).
+-    if (arg_count < 2 || args[0].type != ACTION_STACK_VALUE_OBJECT || args[0].data.numeric_value == 0)
+-        return r;
++    BitmapDataNative* bmp = getBitmapNative((ASObject*) this_obj);
++    if (!bmp || bmp->disposed || arg_count < 2) return makeF64(-1);
++    if (args[0].type != ACTION_STACK_VALUE_OBJECT || args[0].data.numeric_value == 0) return makeF64(-1);
+     ASObject* src_rect = (ASObject*) args[0].data.numeric_value;
+-    ActionVar* srx = getPropertyWithPrototype(src_rect, "x", 1);
+-    ActionVar* sry = getPropertyWithPrototype(src_rect, "y", 1);
+-    ActionVar* srw = getPropertyWithPrototype(src_rect, "width", 5);
+-    ActionVar* srh = getPropertyWithPrototype(src_rect, "height", 6);
+-    if (!srx || !sry || !srw || !srh) return r;
+-    double x = tsArgToDouble_ctx(app_context, srx), y = tsArgToDouble_ctx(app_context, sry);
+-    double w = tsArgToDouble_ctx(app_context, srw), h = tsArgToDouble_ctx(app_context, srh);
++    ActionVar* p[4] = {
++        getProperty(src_rect, "x", 1), getProperty(src_rect, "y", 1),
++        getProperty(src_rect, "width", 5), getProperty(src_rect, "height", 6)
++    };
++    if (!p[0] || !p[1] || !p[2] || !p[3]) return makeF64(-1);
++    ActionVar v[4] = { *p[0], *p[1], *p[2], *p[3] };
++    double n[4];
++    for (int i = 0; i < 4; i++) n[i] = spvCoerceToF64(app_context, &v[i]);
++    // Truncated edges, INT32_MIN when out of range; the far edge is taken from
++    // the already truncated near one.
++    int32_t r[4];
++    r[0] = clampToI32(n[0]);
++    r[1] = clampToI32(n[1]);
++    r[2] = clampToI32((double) r[0] + n[2]);
++    r[3] = clampToI32((double) r[1] + n[3]);
++
++    ASObject* filter = (args[1].type == ACTION_STACK_VALUE_OBJECT)
++        ? (ASObject*) args[1].data.numeric_value : NULL;
++    int filter_type = avm1FilterTypeOf(filter);
++    if (filter_type == 0) return makeF64(-2);
++    static float conv_buf[256];
++    Avm1FilterKernelParams kp;
++    if (!avm1FilterKernelParams(filter, filter_type, &kp, conv_buf,
++                                (u32)(sizeof(conv_buf) / sizeof(conv_buf[0]))))
++        return makeF64(-2);
++    avm1_filter_kernels_rect((uint32_t) bmp->width, (uint32_t) bmp->height, r, &kp);
+     ActionVar rect_var = {0};
+-    if (!constructGeomRectDynamic(app_context, x, y, w, h, &rect_var)) { r = makeF64(-1); return r; }
++    if (!constructGeomRectDynamic(app_context, (double) r[0], (double) r[1],
++                                  (double)(int32_t)((u32) r[2] - (u32) r[0]),
++                                  (double)(int32_t)((u32) r[3] - (u32) r[1]), &rect_var))
++        return makeF64(-1);
+     return rect_var;
+ }
+ 
+@@ -36128,6 +36166,32 @@ static void drawingBeginNewFill(DrawingState* ds)
+ 	if (ds->pen_set) drawingAddCmd(ds, 0, ds->pen_x, ds->pen_y, 0, 0);
+ }
+ 
++// beginFill(rgb [, alpha]) (Ruffle movie_clip.rs begin_fill). A missing or
++// undefined colour means NO fill, not black; null, NaN and "foo" are black.
++// Both arguments coerce like any number, so a valueOf runs once. An alpha that
++// is passed but undefined is 0. The alpha is a truncated byte (50 -> 127/255).
++static void drawingBeginSolidFill(SWFAppContext* app_context, DrawingState* ds,
++                                  ActionVar* args, u32 num_args)
++{
++	int has_fill = num_args >= 1 && args[0].type != ACTION_STACK_VALUE_UNDEFINED;
++	u32 rgb = 0;
++	double alpha = 100.0;
++	if (has_fill)
++	{
++		rgb = doubleToUint32(varToDoubleSWF(app_context, &args[0], g_swf_version));
++		if (num_args >= 2) alpha = varToDoubleSWF(app_context, &args[1], g_swf_version);
++	}
++	if (!(alpha > 0.0)) alpha = 0.0;        // NaN too
++	if (alpha > 100.0) alpha = 100.0;
++	drawingBeginNewFill(ds);
++	ds->fill_r = ((rgb >> 16) & 0xFF) / 255.0f;
++	ds->fill_g = ((rgb >> 8) & 0xFF) / 255.0f;
++	ds->fill_b = (rgb & 0xFF) / 255.0f;
++	ds->fill_a = (float)(u8)((float) alpha / 100.0f * 255.0f) / 255.0f;
++	ds->has_fill = has_fill;
++	ds->has_gradient = 0;
++}
++
+ // Flash's drawing cursor starts at the clip's ORIGIN, not "unset": a lineTo or
+ // curveTo issued with no preceding moveTo draws from (0, 0). Ruffle models this
+ // as `Drawing::cursor: Point::ZERO` in core/src/drawing.rs, and every path it
+@@ -49602,8 +49666,9 @@ void avm1AmfInitArrayProto(SWFAppContext* app_context, ASArray* arr)
+ // Filter clone method: shallow-copies all own properties to a new filter object
+ static ASFunction g_filter_clone_funcs[10]; // one per filter type
+ // Filter prototype lookup by type (1=blur, 2=dropshadow, 3=glow, 4=bevel,
+-//   5=convolution, 6=colormatrix, 7=gradientglow, 8=gradientbevel)
+-static ASObject* g_filter_protos_by_type[9] = {NULL};
++//   5=convolution, 6=colormatrix, 7=gradientglow, 8=gradientbevel,
++//   9=displacementmap)
++static ASObject* g_filter_protos_by_type[10] = {NULL};
+ static ASObject* g_filter_subclass_protos[9] = {0}; // All 9 filter subclass prototypes (for flag fixup)
+ static ASFunction g_filter_virtual_getter; // Shared getter for all filter virtual properties (returns undefined)
+ static ActionVar filterClone(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
+@@ -49667,7 +49732,7 @@ static int avm1FilterTypeOf(ASObject* o)
+ 		if (pv->type != ACTION_STACK_VALUE_OBJECT) break;
+ 		ASObject* p = (ASObject*)(uintptr_t) pv->data.numeric_value;
+ 		if (p == NULL) break;
+-		for (int t = 1; t <= 8; t++)
++		for (int t = 1; t <= 9; t++)
+ 			if (g_filter_protos_by_type[t] == p) return t;
+ 		pv = getProperty(p, "__proto__", 9);
+ 	}
+@@ -49834,9 +49899,9 @@ static int avm1LowerFilterObject(ASObject* o, FilterListEntry* e)
+ // units), for BitmapData.applyFilter. Same property reads and clamps as
+ // avm1LowerFilterObject; the quantization is Ruffle core/src/avm1/globals/bitmap_filter.rs
+ // avm1_to_filter's (Fixed16 blur / angle / distance, Fixed8 strength, alpha
+-// as `(a * 255) as u8`, quality clamped 0..15). Returns 0 for a kind the
+-// kernels do not take (ColorMatrix has its own arm; DisplacementMap is not
+-// an AVM1 filter type here).
++// as `(a * 255) as u8`, quality clamped 0..15). Returns 0 for a non-filter.
++// applyFilter has its own ColorMatrix arm, so for that kind only `kind` is
++// filled in (generateFilterRect needs no more).
+ static int32_t avm1FkFixed16(double n)
+ {
+ 	double v = n * 65536.0;
+@@ -49876,6 +49941,43 @@ static void avm1FkType(ASObject* o, Avm1FilterKernelParams* p)
+ 	if (tl == 5 && memcmp(tbuf, "inner", 5) == 0) p->inner = 1;
+ 	else if (!(tl == 5 && memcmp(tbuf, "outer", 5) == 0)) p->on_top = 1;
+ }
++// DisplacementMapFilter: map, map point, components, scales, mode, colour.
++static void avm1FkDisplacement(ASObject* o, Avm1FilterKernelParams* p)
++{
++	ActionVar* mv = getProperty(o, "mapBitmap", 9);
++	BitmapDataNative* map = (mv != NULL && mv->type == ACTION_STACK_VALUE_OBJECT)
++		? getBitmapNative((ASObject*)(uintptr_t) mv->data.numeric_value) : NULL;
++	if (map != NULL && !map->disposed)
++	{
++		p->map_px = map->pixels;
++		p->map_width = (uint32_t) map->width;
++		p->map_height = (uint32_t) map->height;
++		p->map_transparent = map->transparent;
++	}
++	ActionVar* pv = getProperty(o, "mapPoint", 8);
++	if (pv != NULL && pv->type == ACTION_STACK_VALUE_OBJECT && pv->data.numeric_value != 0)
++	{
++		ASObject* pt = (ASObject*)(uintptr_t) pv->data.numeric_value;
++		p->map_x = (int32_t) doubleToUint32(avm1FiltNum(pt, "x", 0.0));
++		p->map_y = (int32_t) doubleToUint32(avm1FiltNum(pt, "y", 0.0));
++	}
++	p->comp_x = doubleToUint32(avm1FiltNum(o, "componentX", 0.0));
++	p->comp_y = doubleToUint32(avm1FiltNum(o, "componentY", 0.0));
++	p->scale_x = (float) avm1FiltNum(o, "scaleX", 0.0);
++	p->scale_y = (float) avm1FiltNum(o, "scaleY", 0.0);
++	p->color = doubleToUint32(avm1FiltNum(o, "color", 0.0)) & 0xFFFFFFu;
++	p->alpha = avm1FkAlpha(avm1FiltClamp(avm1FiltNum(o, "alpha", 0.0), 0.0, 1.0));
++	ActionVar* sv = getProperty(o, "mode", 4);
++	if (sv != NULL && sv->type == ACTION_STACK_VALUE_STRING)
++	{
++		char buf[16];
++		int n = u16_to_utf8((const uint16_t*)(uintptr_t) sv->data.numeric_value,
++		                    sv->str_size, buf, sizeof(buf));
++		if (n == 5 && memcmp(buf, "clamp", 5) == 0) p->dm_mode = 1;
++		else if (n == 6 && memcmp(buf, "ignore", 6) == 0) p->dm_mode = 2;
++		else if (n == 5 && memcmp(buf, "color", 5) == 0) p->dm_mode = 3;
++	}
++}
+ static int avm1FilterKernelParams(ASObject* o, int t, Avm1FilterKernelParams* p,
+                                   float* conv_buf, u32 conv_cap)
+ {
+@@ -49890,6 +49992,10 @@ static int avm1FilterKernelParams(ASObject* o, int t, Avm1FilterKernelParams* p,
+ 	switch (t)
+ 	{
+ 		case 1: // BlurFilter
++		case 6: // ColorMatrixFilter
++			return 1;
++		case 9: // DisplacementMapFilter
++			avm1FkDisplacement(o, p);
+ 			return 1;
+ 		case 2: // DropShadowFilter
+ 		case 3: // GlowFilter
+@@ -49901,7 +50007,8 @@ static int avm1FilterKernelParams(ASObject* o, int t, Avm1FilterKernelParams* p,
+ 			{
+ 				p->hide_object = avm1FiltNum(o, "hideObject", 0.0) != 0.0;
+ 				p->distance = avm1FkFixed16(avm1FiltNum(o, "distance", 4.0));
+-				p->angle = avm1FkFixed16(avm1FiltNum(o, "angle", 45.0) * pi / 180.0);
++				p->angle_deg = avm1FiltNum(o, "angle", 45.0);
++				p->angle = avm1FkFixed16(p->angle_deg * pi / 180.0);
+ 			}
+ 			return 1;
+ 		case 4: // BevelFilter
+@@ -49910,7 +50017,8 @@ static int avm1FilterKernelParams(ASObject* o, int t, Avm1FilterKernelParams* p,
+ 		{
+ 			p->strength = avm1FkFixed8(avm1FiltClamp(avm1FiltNum(o, "strength", 1.0), 0.0, 255.0));
+ 			p->distance = avm1FkFixed16(avm1FiltNum(o, "distance", 4.0));
+-			p->angle = avm1FkFixed16(avm1FiltNum(o, "angle", 45.0) * pi / 180.0);
++			p->angle_deg = avm1FiltNum(o, "angle", 45.0);
++			p->angle = avm1FkFixed16(p->angle_deg * pi / 180.0);
+ 			avm1FkType(o, p);
+ 			if (t == 4)
+ 			{
+@@ -50072,7 +50180,7 @@ static void avm1DynClipCaptureCM(MovieClip* mc, ASArray* arr)
+ 		if (el->type != ACTION_STACK_VALUE_OBJECT || el->data.numeric_value == 0) continue;
+ 		ASObject* o = (ASObject*)(uintptr_t) el->data.numeric_value;
+ 		int t = avm1FilterTypeOf(o);
+-		if (t == 0) continue;
++		if (t == 0 || t == 9) continue;   // DisplacementMap is not rendered
+ 		if (t != 6) { seen_filter = 1; continue; }
+ 		ActionVar* mv = getProperty(o, "matrix", 6);
+ 		ASArray* ma = (mv && mv->type == ACTION_STACK_VALUE_ARRAY)
+@@ -50604,6 +50712,7 @@ static void initFlashPackage(SWFAppContext* app_context)
+ 	g_filter_protos_by_type[6] = fc_ColorMatrixFilter.prototype_obj;     // type 6 = ColorMatrix
+ 	g_filter_protos_by_type[7] = fc_GradientGlowFilter.prototype_obj;   // type 7 = GradientGlow
+ 	g_filter_protos_by_type[8] = fc_GradientBevelFilter.prototype_obj;   // type 8 = GradientBevel
++	g_filter_protos_by_type[9] = fc_DisplacementMapFilter.prototype_obj; // type 9 = DisplacementMap
+ 
+ 	// Register clone() and virtual properties on filter prototypes
+ 	{
+@@ -60382,10 +60491,10 @@ void actionSetMember(SWFAppContext* app_context)
+ 					// If product == 0, keep old matrix unchanged
+ 					return; // Already stored via setProperty above
+ 				}
+-				// componentX, componentY (DisplacementMapFilter): truncate to int
++				// componentX, componentY (DisplacementMapFilter): ToInt32
+ 				else if ((prop_name_len == 10 && memcmp(prop_name, "componentX", 10) == 0) ||
+ 				         (prop_name_len == 10 && memcmp(prop_name, "componentY", 10) == 0)) {
+-					value_var = makeF64((double)(int)dv); handled = 1;
++					value_var = makeF64((double)(int32_t)doubleToUint32(dv)); handled = 1;
+ 				}
+ 				// scaleX, scaleY (DisplacementMapFilter): clamp [-65535, 65535]
+ 				else if ((prop_name_len == 6 && memcmp(prop_name, "scaleX", 6) == 0) ||
+@@ -71567,8 +71676,8 @@ static int invokeNativeSuperConstructor(SWFAppContext* app_context, ASFunction*
+ 				setProperty(app_context, obj, "mapPoint", 8, &pv);
+ 			}
+ 			// componentX, componentY, scaleX, scaleY: default 0
+-			{ ActionVar _fv = makeF64((num_args > 2) ? (double)(int)varToDoubleSimple(&args[2]) : 0.0); setProperty(app_context, obj, "componentX", 10, &_fv); }
+-			{ ActionVar _fv = makeF64((num_args > 3) ? (double)(int)varToDoubleSimple(&args[3]) : 0.0); setProperty(app_context, obj, "componentY", 10, &_fv); }
++			{ ActionVar _fv = makeF64((num_args > 2) ? (double)(int32_t)doubleToUint32(varToDoubleSimple(&args[2])) : 0.0); setProperty(app_context, obj, "componentX", 10, &_fv); }
++			{ ActionVar _fv = makeF64((num_args > 3) ? (double)(int32_t)doubleToUint32(varToDoubleSimple(&args[3])) : 0.0); setProperty(app_context, obj, "componentY", 10, &_fv); }
+ 			{ ActionVar _fv = makeF64((num_args > 4) ? varToDoubleSimple(&args[4]) : 0.0); setProperty(app_context, obj, "scaleX", 6, &_fv); }
+ 			{ ActionVar _fv = makeF64((num_args > 5) ? varToDoubleSimple(&args[5]) : 0.0); setProperty(app_context, obj, "scaleY", 6, &_fv); }
+ 			// mode: default "wrap", or args[6] if string
+@@ -72031,20 +72140,7 @@ void actionCallFunction(SWFAppContext* app_context, char* str_buffer)
+ 		if (_with_mc != NULL) {
+ 			int _draw_handled = 1;
+ 			if (func_name_len == 9 && strncmp(func_name, "beginFill", 9) == 0) {
+-				DrawingState* ds = getOrCreateDrawingState(_with_mc);
+-				drawingBeginNewFill(ds);
+-				u32 rgb = (num_args >= 1) ? (u32)varToDouble(&args[0]) : 0;
+-				float alpha = 1.0f;
+-				if (num_args >= 2) {
+-					alpha = (float)varToDouble(&args[1]) / 100.0f;
+-					if (alpha < 0) alpha = 0; if (alpha > 1) alpha = 1;
+-				}
+-				ds->fill_r = ((rgb >> 16) & 0xFF) / 255.0f;
+-				ds->fill_g = ((rgb >> 8) & 0xFF) / 255.0f;
+-				ds->fill_b = (rgb & 0xFF) / 255.0f;
+-				ds->fill_a = alpha;
+-				ds->has_fill = (num_args >= 1) ? 1 : 0;  // s25 PROTOTYPE: beginFill() = no fill
+-				ds->has_gradient = 0;
++				drawingBeginSolidFill(app_context, getOrCreateDrawingState(_with_mc), args, num_args);
+ 			} else if (func_name_len == 7 && strncmp(func_name, "endFill", 7) == 0) {
+ 				if (_with_mc->drawing_state != NULL) {
+ 					DrawingState* ds = (DrawingState*)_with_mc->drawing_state;
+@@ -84201,22 +84297,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 		{
+ 			// beginFill(rgb [, alpha]) — start solid fill
+ 			if (mc != NULL) {
+-				DrawingState* ds = getOrCreateDrawingState(mc);
+-				drawingBeginNewFill(ds);
+-				u32 rgb = 0;
+-				float alpha = 1.0f;
+-				if (num_args >= 1) rgb = (u32)varToDouble(&args[0]);
+-				if (num_args >= 2) {
+-					alpha = (float)varToDouble(&args[1]) / 100.0f;
+-					if (alpha < 0) alpha = 0; if (alpha > 1) alpha = 1;
+-				}
+-				ds->fill_r = ((rgb >> 16) & 0xFF) / 255.0f;
+-				ds->fill_g = ((rgb >> 8) & 0xFF) / 255.0f;
+-				ds->fill_b = (rgb & 0xFF) / 255.0f;
+-				ds->fill_a = alpha;
+-				// s25 PROTOTYPE: Ruffle begin_fill: no argument = set_fill_style(None).
+-				ds->has_fill = (num_args >= 1) ? 1 : 0;
+-				ds->has_gradient = 0;  // solid fill clears gradient
++				drawingBeginSolidFill(app_context, getOrCreateDrawingState(mc), args, num_args);
+ 			}
+ 			if (args != NULL) FREE(args);
+ 			pushUndefined(app_context);
+@@ -90139,6 +90220,7 @@ void actionGcMarkRoots(void)
+ 		swfGcMarkObject(g_filter_protos_by_type[i]);
+ 		swfGcMarkObject(g_filter_subclass_protos[i]);
+ 	}
++	swfGcMarkObject(g_filter_protos_by_type[9]);
+ 
+ 	// --- MovieClip registry: every cached MC's dynamic_props (conservative:
+ 	// tombstoned entries included — a non-NULL dprops is still owned by the
+diff --git a/SWFModernRuntime/src/actionmodern/avm1_filter_kernels.c b/SWFModernRuntime/src/actionmodern/avm1_filter_kernels.c
+index 2b92fbfe..bd27ed09 100644
+--- a/SWFModernRuntime/src/actionmodern/avm1_filter_kernels.c
++++ b/SWFModernRuntime/src/actionmodern/avm1_filter_kernels.c
+@@ -57,6 +57,51 @@ void* avm1_fk_alloc(Avm2Context* ctx, uint32_t size)
+ 	return heap_alloc(ctx->app, size > 0 ? size : 1);
+ }
+ 
++// The params as an Avm2FilterVal, and the displacement map (if any) as a
++// borrowed bitmap in `map`.
++static void fk_from_params(const Avm1FilterKernelParams* p, Avm2FilterVal* out,
++                           Avm2BitmapDataExt* map)
++{
++	memset(out, 0, sizeof(*out));
++	memset(map, 0, sizeof(*map));
++	out->kind = p->kind;
++	out->blur_x = p->blur_x; out->blur_y = p->blur_y;
++	out->angle = p->angle; out->distance = p->distance;
++	out->strength = p->strength; out->quality = p->quality;
++	out->inner = p->inner; out->knockout = p->knockout;
++	out->on_top = p->on_top; out->hide_object = p->hide_object;
++	out->color = p->color & 0xFFFFFF; out->alpha = p->alpha;
++	out->color2 = p->color2 & 0xFFFFFF; out->alpha2 = p->alpha2;
++	out->conv_cols = p->conv_cols; out->conv_rows = p->conv_rows;
++	out->conv_matrix = (float*) p->conv_matrix; out->conv_len = p->conv_len;
++	out->divisor = p->divisor; out->bias = p->bias;
++	out->preserve_alpha = p->preserve_alpha; out->clamp = p->clamp;
++	out->grad_count = p->grad_count > AVM2_FILTER_MAX_GRAD ? AVM2_FILTER_MAX_GRAD : p->grad_count;
++	for (int i = 0; i < out->grad_count; i++)
++	{
++		out->grad_colors[i] = p->grad_colors[i];
++		out->grad_alphas[i] = p->grad_alphas[i];
++		out->grad_ratios[i] = p->grad_ratios[i];
++	}
++	out->map_x = p->map_x; out->map_y = p->map_y;
++	out->comp_x = p->comp_x; out->comp_y = p->comp_y;
++	out->scale_x = p->scale_x; out->scale_y = p->scale_y;
++	out->dm_mode = p->dm_mode;
++	map->pixels = p->map_px;
++	map->width = p->map_width; map->height = p->map_height;
++	map->transparency = p->map_transparent ? 1 : 0;
++	map->disposed = p->map_px == NULL;
++}
++
++void avm1_filter_kernels_rect(uint32_t bmp_w, uint32_t bmp_h, int32_t rect[4],
++                              const Avm1FilterKernelParams* p)
++{
++	Avm2FilterVal fv;
++	Avm2BitmapDataExt map;
++	fk_from_params(p, &fv, &map);
++	bd_filter_rect(bmp_w, bmp_h, rect, &fv, p->angle_deg, &map);
++}
++
+ int avm1_filter_kernels_apply(SWFAppContext* app,
+                               uint32_t* dst_px, uint32_t dst_w, uint32_t dst_h, int dst_transparent,
+                               uint32_t* src_px, uint32_t src_w, uint32_t src_h, int src_transparent,
+@@ -65,26 +110,8 @@ int avm1_filter_kernels_apply(SWFAppContext* app,
+ {
+ 	if (dst_px == NULL || src_px == NULL || p == NULL) return 0;
+ 	Avm2FilterVal fv;
+-	memset(&fv, 0, sizeof(fv));
+-	fv.kind = p->kind;
+-	fv.blur_x = p->blur_x; fv.blur_y = p->blur_y;
+-	fv.angle = p->angle; fv.distance = p->distance;
+-	fv.strength = p->strength; fv.quality = p->quality;
+-	fv.inner = p->inner; fv.knockout = p->knockout;
+-	fv.on_top = p->on_top; fv.hide_object = p->hide_object;
+-	fv.color = p->color & 0xFFFFFF; fv.alpha = p->alpha;
+-	fv.color2 = p->color2 & 0xFFFFFF; fv.alpha2 = p->alpha2;
+-	fv.conv_cols = p->conv_cols; fv.conv_rows = p->conv_rows;
+-	fv.conv_matrix = (float*) p->conv_matrix; fv.conv_len = p->conv_len;
+-	fv.divisor = p->divisor; fv.bias = p->bias;
+-	fv.preserve_alpha = p->preserve_alpha; fv.clamp = p->clamp;
+-	fv.grad_count = p->grad_count > AVM2_FILTER_MAX_GRAD ? AVM2_FILTER_MAX_GRAD : p->grad_count;
+-	for (int i = 0; i < fv.grad_count; i++)
+-	{
+-		fv.grad_colors[i] = p->grad_colors[i];
+-		fv.grad_alphas[i] = p->grad_alphas[i];
+-		fv.grad_ratios[i] = p->grad_ratios[i];
+-	}
++	Avm2BitmapDataExt map;
++	fk_from_params(p, &fv, &map);
+ 	const Avm2FilterVal* f = &fv;
+ 	static Avm2Context kctx;   // the kernels read only ctx->app
+ 	kctx.app = app;
+@@ -127,6 +154,31 @@ int avm1_filter_kernels_apply(SWFAppContext* app,
+ 	{
+ 		bd_apply_convolution(&kctx, &dst, &src, sx, sy, sw, sh, dx, dy, f);
+ 	}
++	else if (f->kind == AVM2_FILTER_DISPLACEMENT_MAP)
++	{
++		// bd_apply_filter's displacement arm. No usable map: target untouched.
++		PixelRegion src_region = pr_for_region_i32(sx, sy, sw, sh);
++		pr_clamp(&src_region, src.width, src.height);
++		uint32_t ox = src_region.x_min, oy = src_region.y_min, pitch = pr_w(&src_region);
++		uint32_t* moved = bd_displace_source_region(&kctx, &src, &src_region, f, &map);
++		if (moved != NULL)
++		{
++			PixelRegion dst_region = pr_whole(dst.width, dst.height);
++			pr_clamp_intersection(&dst_region, dx, dy, (int32_t) ox, (int32_t) oy,
++			                      (int32_t) pr_w(&src_region), (int32_t) pr_h(&src_region),
++			                      &src_region);
++			uint32_t rw = pr_w(&dst_region), rh = pr_h(&dst_region);
++			for (uint32_t y = 0; y < rh; y++)
++				for (uint32_t x = 0; x < rw; x++)
++				{
++					uint32_t c = moved[(size_t) (src_region.y_min + y - oy) * pitch
++					                   + (src_region.x_min + x - ox)];
++					bd_set_raw(&dst, dst_region.x_min + x, dst_region.y_min + y,
++					           dst.transparency ? c : with_alpha(c, 0xFF));
++				}
++			heap_free(app, moved);
++		}
++	}
+ 	else if (f->kind == AVM2_FILTER_GRADIENT_GLOW || f->kind == AVM2_FILTER_GRADIENT_BEVEL
+ 	         || f->kind == AVM2_FILTER_CONVOLUTION)
+ 	{
+diff --git a/SWFModernRuntime/src/avm2/avm2_bitmap.c b/SWFModernRuntime/src/avm2/avm2_bitmap.c
+index 04592f61..7448c385 100644
+--- a/SWFModernRuntime/src/avm2/avm2_bitmap.c
++++ b/SWFModernRuntime/src/avm2/avm2_bitmap.c
+@@ -3577,7 +3577,7 @@ static uint32_t color_matrix_pixel(uint32_t straight, const float* m)
+ //     source texture ("0 wrap is already taken care of by the sampler");
+ //   * channels are read AS STORED, i.e. premultiplied. Ruffle's BitmapData
+ //     textures are premultiplied too, so un-multiplying here would diverge.
+-static double dm_component(uint32_t c, uint8_t comp)
++static double dm_component(uint32_t c, uint32_t comp)
+ {
+ 	switch (comp)
+ 	{
+@@ -4491,6 +4491,164 @@ static int fb_apply_grown(Avm2BitmapDataExt* dst, Avm2BitmapDataExt* src,
+ 	return 1;
+ }
+ 
++// ---------------------------------------------------------------------------
++// generateFilterRect: the area Flash REPORTS for a filter. This is a separate
++// rule from how far the kernels above pad (fb_*): the numbers differ, and no
++// golden ties them together, so neither may be derived from the other.
++//
++// Structure: Ruffle core/src/bitmap/operations.rs generate_filter_rect. Every
++// constant and rounding below matches all cells of the Flash goldens of
++// avm1 + avm2/bitmapdata_generatefilterrect and avm2/
++// bitmapdata_generatefilterrect_offset_up (400 blur cells, 400 glow cells,
++// 132 offset rows). Ruffle fails the last one: it takes the filter's Fixed16
++// radians, truncated, so an offset that should be a whole number of pixels
++// lands just below it. `angle_deg` is therefore the script's own degrees.
++// ---------------------------------------------------------------------------
++#define FR_NO_OVERLAP ((1 << 27) - 1)
++
++static double fr_growth_per_size(uint8_t quality)
++{
++	static const float per_quality[16] = {
++		0.0f, 1.0f, 2.1f, 2.7f, 3.1f, 3.5f, 3.8f, 4.0f,
++		4.2f, 4.4f, 4.6f, 5.0f, 6.0f, 6.0f, 7.0f, 7.0f
++	};
++	return (double) per_quality[quality > 15 ? 15 : quality];
++}
++
++static double fr_blur_size(int32_t fixed16_size)
++{
++	double size = (double) fixed16_size / 65536.0;
++	return size > 1.0 ? size : 1.0;
++}
++
++static int32_t fr_blur_growth(int32_t size, uint8_t quality)
++{
++	return (int32_t) round(round(fr_blur_size(size) * fr_growth_per_size(quality)) / 2.0);
++}
++
++// Glow, drop shadow, bevel and the gradient filters round differently from blur.
++static int32_t fr_glow_growth(int32_t size, uint8_t quality)
++{
++	return (int32_t) nearbyint(fr_blur_size(size) * fr_growth_per_size(quality) / 2.0 + 0.5);
++}
++
++// Whole pixels, after rounding to 1/256: down, except that an offset below
++// -256 rounds towards zero.
++static int32_t fr_pixel_offset(double offset)
++{
++	offset = round(offset * 256.0) / 256.0;
++	return (int32_t) (offset < -256.0 ? trunc(offset) : floor(offset));
++}
++
++// How far a displacement can reach on one axis: the largest distance of the
++// chosen channel (straight colour) from 128 anywhere in the map, scaled.
++// Only the exact values 1, 2, 4 and 8 choose a channel.
++static int32_t fr_displacement_growth(const Avm2BitmapDataExt* map, uint32_t comp, float scale)
++{
++	if (map == NULL || map->disposed || map->pixels == NULL) return 0;
++	int shift = comp == 1 ? 16 : comp == 2 ? 8 : comp == 4 ? 0 : comp == 8 ? 24 : -1;
++	if (shift < 0) return 0;
++	int32_t dev = 0;
++	size_t n = (size_t) map->width * map->height;
++	for (size_t i = 0; i < n; i++)
++	{
++		uint32_t c = map->transparency ? unmul(map->pixels[i]) : map->pixels[i];
++		int32_t d = (int32_t) ((c >> shift) & 0xFF) - 128;
++		if (d < 0) d = -d;
++		if (d > dev) dev = d;
++	}
++	double s = isnan(scale) ? 0.0 : fabs((double) scale);
++	if (s > 65535.0) s = 65535.0;
++	return (int32_t) floor((double) dev * s / 256.0);
++}
++
++static int32_t fr_wrap_add(int32_t a, int32_t b)
++{
++	return (int32_t) ((uint32_t) a + (uint32_t) b);
++}
++
++// rect = { x_min, y_min, x_max, y_max }.
++static void fr_clip_to_bitmap(int32_t rect[4], uint32_t bw, uint32_t bh)
++{
++	if (rect[0] < 0) rect[0] = 0;
++	if (rect[1] < 0) rect[1] = 0;
++	if (rect[2] > (int32_t) bw) rect[2] = (int32_t) bw;
++	if (rect[3] > (int32_t) bh) rect[3] = (int32_t) bh;
++	if (rect[0] > rect[2] || rect[1] > rect[3])
++		rect[0] = rect[1] = rect[2] = rect[3] = FR_NO_OVERLAP;
++}
++
++// `rect` holds the source edges in whole pixels and receives the result.
++static void bd_filter_rect(uint32_t bw, uint32_t bh, int32_t rect[4],
++                           const Avm2FilterVal* f, double angle_deg,
++                           const Avm2BitmapDataExt* map)
++{
++	int32_t g[4] = { 0, 0, 0, 0 };              // left, top, right, bottom
++	int clip = 0;
++	switch (f->kind)
++	{
++		case AVM2_FILTER_SHADER:                // the whole bitmap, whatever the source
++			rect[0] = (int32_t) (0u - (uint32_t) f->ext_left);
++			rect[1] = (int32_t) (0u - (uint32_t) f->ext_top);
++			rect[2] = fr_wrap_add((int32_t) bw, f->ext_right);
++			rect[3] = fr_wrap_add((int32_t) bh, f->ext_bottom);
++			return;
++		case AVM2_FILTER_BLUR:
++			g[0] = g[2] = fr_blur_growth(f->blur_x, f->quality);
++			g[1] = g[3] = fr_blur_growth(f->blur_y, f->quality);
++			break;
++		case AVM2_FILTER_GLOW:
++			g[0] = g[2] = fr_glow_growth(f->blur_x, f->quality);
++			g[1] = g[3] = fr_glow_growth(f->blur_y, f->quality);
++			clip = f->inner;
++			break;
++		case AVM2_FILTER_DROP_SHADOW:
++		case AVM2_FILTER_GRADIENT_GLOW:
++		case AVM2_FILTER_BEVEL:
++		case AVM2_FILTER_GRADIENT_BEVEL:
++		{
++			double rad = angle_deg * (3.14159265358979323846 / 180.0);
++			double dist = (double) f->distance / 65536.0;
++			int32_t gx = fr_glow_growth(f->blur_x, f->quality);
++			int32_t gy = fr_glow_growth(f->blur_y, f->quality);
++			int32_t ox = isfinite(rad) ? fr_pixel_offset(dist * cos(rad)) : 0;
++			int32_t oy = isfinite(rad) ? fr_pixel_offset(dist * sin(rad)) : 0;
++			if (f->kind == AVM2_FILTER_BEVEL || f->kind == AVM2_FILTER_GRADIENT_BEVEL)
++			{
++				// One copy each way.
++				g[0] = g[2] = gx + abs(ox);
++				g[1] = g[3] = gy + abs(oy);
++			}
++			else
++			{
++				g[0] = gx - ox > 0 ? gx - ox : 0;
++				g[1] = gy - oy > 0 ? gy - oy : 0;
++				g[2] = gx + ox > 0 ? gx + ox : 0;
++				g[3] = gy + oy > 0 ? gy + oy : 0;
++			}
++			clip = f->inner;
++			break;
++		}
++		case AVM2_FILTER_CONVOLUTION:
++			g[0] = g[2] = f->conv_cols / 2;
++			g[1] = g[3] = f->conv_rows / 2;
++			break;
++		case AVM2_FILTER_DISPLACEMENT_MAP:
++			g[0] = g[2] = fr_displacement_growth(map, f->comp_x, f->scale_x);
++			g[1] = g[3] = fr_displacement_growth(map, f->comp_y, f->scale_y);
++			clip = f->dm_mode != 3;             // every mode but "color"
++			break;
++		default:                                // ColorMatrixFilter
++			break;
++	}
++	fr_clip_to_bitmap(rect, bw, bh);
++	rect[0] = fr_wrap_add(rect[0], -g[0]);
++	rect[1] = fr_wrap_add(rect[1], -g[1]);
++	rect[2] = fr_wrap_add(rect[2], g[2]);
++	rect[3] = fr_wrap_add(rect[3], g[3]);
++	if (clip) fr_clip_to_bitmap(rect, bw, bh);
++}
++
+ // s27 w2-applyfilter-cm: everything above this line from "applyFilter /
+ // generateFilterRect" on is the pixel-kernel block that
+ // actionmodern/avm1_filter_kernels.c re-compiles (AVM2_BITMAP_KERNELS_ONLY) for
+@@ -4658,22 +4816,127 @@ static Avm2Value bd_apply_filter(Avm2Activation* act)
+ 	return avm2_undefined();
+ }
+ 
+-// generateFilterRect (bitmap_data.rs): every filter kind is a stub that hands
+-// back the source rect — EXCEPT ShaderFilter, whose arm returns the target
+-// BitmapData's OWN rect and ignores sourceRect entirely.
++// #2007 for a null (or undefined) object parameter.
++static void check_non_null(Avm2Context* ctx, Avm2Value v, const char* name)
++{
++	if (v.kind == AVM2_VALUE_OBJECT && v.u.obj != NULL) return;
++	avm2_throw_error(ctx, ctx->builtins.type_error_class,
++	                 "Error #2007: Parameter %s must be non-null.", name);
++}
++
++// generateFilterRect and merge round the source rect's EDGES half to even;
++// unlike round_to_even above, NaN is 0 and an out-of-range edge saturates.
++static int32_t rect_edge_i32(double v)
++{
++	if (isnan(v)) return 0;
++	v = nearbyint(v);
++	if (v >= 2147483647.0) return INT32_MAX;
++	if (v <= -2147483648.0) return INT32_MIN;
++	return (int32_t) v;
++}
++
++// out = { x_min, y_min, x_max, y_max }, not normalized.
++static void rect_edges(Avm2Context* ctx, Avm2Value rect, int32_t out[4])
++{
++	double x, y, w, h;
++	rect_by_name(ctx, rect, &x, &y, &w, &h);
++	out[0] = rect_edge_i32(x);
++	out[1] = rect_edge_i32(y);
++	out[2] = rect_edge_i32(x + w);
++	out[3] = rect_edge_i32(y + h);
++}
++
+ static Avm2Value bd_generate_filter_rect(Avm2Activation* act)
+ {
+ 	Avm2Context* ctx = act->ctx;
+ 	Avm2BitmapDataExt* bd = this_bd(act);
+ 	check_valid(ctx, bd);
+-	if (avm2_filter_is_shader_filter(ctx, arg(act, 1)))
+-	{
+-		return avm2_object_value(make_rectangle(ctx, 0, 0, (double) bd->width,
+-		                                        (double) bd->height));
++	Avm2Value rectv = arg(act, 0), fv = arg(act, 1);
++	check_non_null(ctx, rectv, "sourceRect");
++	check_non_null(ctx, fv, "filterObject");
++	int32_t r[4];
++	rect_edges(ctx, rectv, r);
++	Avm2FilterVal f;
++	if (!avm2_filter_from_object(ctx, fv.u.obj, &f)) return avm2_undefined();
++	bd_filter_rect(bd->width, bd->height, r, &f, avm2_filter_angle_degrees(ctx, fv.u.obj),
++	               avm2_bitmapdata_ext_of(ctx, f.map_bitmap));
++	avm2_filter_release(ctx, &f);
++	return avm2_object_value(make_rectangle(ctx, (double) r[0], (double) r[1],
++	                                        (double) fr_wrap_add(r[2], -r[0]),
++	                                        (double) fr_wrap_add(r[3], -r[1])));
++}
++
++// merge(source, sourceRect, destPoint, rMult, gMult, bMult, aMult): each
++// straight channel becomes (s * m + d * (256 - m)) >> 8, in 32-bit wrapping
++// arithmetic, low byte kept. Multipliers are NOT clamped to 0..256 (Ruffle
++// clamps them); the formula matches every cell of the Flash golden of
++// avm2/bitmapdata_merge, whose multipliers include 257, 513, -1 and
++// 0x80000000. In place and in row order, so an overlapping self-merge reads
++// pixels it has already written.
++static uint32_t merge_channel(uint32_t s, uint32_t d, uint32_t m)
++{
++	return ((uint32_t) ((int32_t) (s * m + d * (256u - m)) >> 8)) & 0xFFu;
++}
++
++// Flash's double -> int for merge's destPoint: truncation, with NaN, an
++// infinity or an out-of-range value giving INT32_MIN (nothing is merged then).
++static int32_t trunc_or_int_min(double v)
++{
++	if (!(v > -2147483649.0 && v < 2147483648.0)) return INT32_MIN;
++	return (int32_t) v;
++}
++
++static Avm2Value bd_merge(Avm2Activation* act)
++{
++	Avm2Context* ctx = act->ctx;
++	Avm2BitmapDataExt* dst = this_bd(act);
++	check_valid(ctx, dst);
++	Avm2Value srcv = arg(act, 0), rectv = arg(act, 1), ptv = arg(act, 2);
++	check_non_null(ctx, srcv, "sourceBitmapData");
++	check_non_null(ctx, rectv, "sourceRect");
++	check_non_null(ctx, ptv, "destPoint");
++	Avm2BitmapDataExt* src = avm2_bitmapdata_ext_of(ctx, srcv);
++	check_valid(ctx, src);
++	// A negative size is the same rectangle with its edges swapped.
++	int32_t e[4];
++	rect_edges(ctx, rectv, e);
++	int64_t sx = e[0] < e[2] ? e[0] : e[2], sy = e[1] < e[3] ? e[1] : e[3];
++	int64_t sw = llabs((int64_t) e[2] - e[0]), sh = llabs((int64_t) e[3] - e[1]);
++	int32_t dx = trunc_or_int_min(read_prop_num(ctx, ptv, "x"));
++	int32_t dy = trunc_or_int_min(read_prop_num(ctx, ptv, "y"));
++	// Even when the source starts as far out, so that the two would line up.
++	if (dx == INT32_MIN || dy == INT32_MIN) return avm2_undefined();
++	uint32_t m[4];
++	for (uint32_t i = 0; i < 4; i++) m[i] = avm2_coerce_to_u32(ctx, arg(act, 3 + i));
++	for (int64_t y = 0; y < sh; y++)
++	{
++		int64_t py = sy + y, qy = (int64_t) dy + y;
++		if (py >= (int64_t) src->height || qy >= (int64_t) dst->height) break;
++		if (py < 0 || qy < 0)
++		{
++			int64_t skip = -(py < qy ? py : qy) - 1;
++			y += skip;
++			continue;
++		}
++		for (int64_t x = 0; x < sw; x++)
++		{
++			int64_t px = sx + x, qx = (int64_t) dx + x;
++			if (px >= (int64_t) src->width || qx >= (int64_t) dst->width) break;
++			if (px < 0 || qx < 0)
++			{
++				x += -(px < qx ? px : qx) - 1;
++				continue;
++			}
++			uint32_t s = unmul(bd_get_raw(src, (uint32_t) px, (uint32_t) py));
++			uint32_t d = unmul(bd_get_raw(dst, (uint32_t) qx, (uint32_t) qy));
++			uint32_t mix = CMK(merge_channel(CR(s), CR(d), m[0]),
++			                   merge_channel(CG(s), CG(d), m[1]),
++			                   merge_channel(CB(s), CB(d), m[2]),
++			                   merge_channel(CA(s), CA(d), m[3]));
++			bd_set_raw(dst, (uint32_t) qx, (uint32_t) qy, premul(mix, dst->transparency));
++		}
+ 	}
+-	double x, y, w, h;
+-	rect_by_name(ctx, arg(act, 0), &x, &y, &w, &h);
+-	return avm2_object_value(make_rectangle(ctx, x, y, w, h));
++	return avm2_undefined();
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -4865,16 +5128,15 @@ static Avm2Value bd_encode(Avm2Activation* act)
+ // PROTOTYPE (w1-drift-avm2): compare (Ruffle core/src/avm2/globals/flash/display/bitmap_data.rs compare +
+ // core/src/bitmap/operations.rs compare). 0 when every unmultiplied pixel matches, -3/-4 on a
+ // width/height mismatch, else a fresh transparent BitmapData of per-pixel
+-// differences (RGB delta with alpha 0xFF, or an alpha-only delta splatted to
+-// all four channels).
++// differences: the RGB delta with alpha 0xFF, or, when only alpha differs,
++// white at the alpha delta (0xxxFFFFFF; Flash golden of avm2/bitmapdata_compare).
+ static Avm2Value bd_compare(Avm2Activation* act)
+ {
+ 	Avm2Context* ctx = act->ctx;
+ 	Avm2BitmapDataExt* bd = this_bd(act);
+-	if (bd == NULL) return avm2_integer(-1);
+ 	check_valid(ctx, bd);
++	check_non_null(ctx, arg(act, 0), "otherBitmapData");
+ 	Avm2BitmapDataExt* other = avm2_bitmapdata_ext_of(ctx, arg(act, 0));
+-	if (other == NULL) return avm2_integer(-2);
+ 	check_valid(ctx, other);
+ 	if (bd->width != other->width) return avm2_integer(-3);
+ 	if (bd->height != other->height) return avm2_integer(-4);
+@@ -4896,7 +5158,7 @@ static Avm2Value bd_compare(Avm2Activation* act)
+ 		else
+ 		{
+ 			uint32_t al = (CA(a) - CA(b)) & 0xFF;
+-			diff[i] = CMK(al, al, al, al);
++			diff[i] = CMK(255u, 255u, 255u, al);
+ 		}
+ 	}
+ 	if (!different) { free(diff); return avm2_integer(0); }
+@@ -4961,6 +5223,11 @@ static Avm2Value bd_copy_channel(Avm2Activation* act)
+ // object array is the identity mapping (i << shift). The sum is premultiplied
+ // with the TARGET's transparency, so an opaque target keeps alpha 0xFF and the
+ // colour as is (avm2/bitmapdata_palettemap_opaque, upstream 31e07df77).
++// Per channel, in the order red, green, blue, alpha: the array's length is
++// taken once, then each entry is read and coerced to uint before the next is
++// read (an entry's valueOf can change the array). A hole reads through
++// Array.prototype; entries past that length are 0 (Flash goldens of
++// avm2/bitmapdata_palettemap_{coercion,index}).
+ // Entries are read as arr[i]. Ruffle's AVM2 arm reads get_enumerant_value(i),
+ // which is arr[i-1] (and 0 for i == 0); that off-by-one is NOT replicated.
+ static Avm2Value bd_palette_map(Avm2Activation* act)
+@@ -4981,14 +5248,17 @@ static Avm2Value bd_palette_map(Avm2Activation* act)
+ 		Avm2Value a = arg(act, 3 + (uint32_t) ch);
+ 		Avm2Object* o = a.kind == AVM2_VALUE_OBJECT ? a.u.obj : NULL;
+ 		Avm2Object* arr = (o != NULL && avm2_array_ext(o) != NULL) ? o : NULL;
++		uint32_t len = arr != NULL ? avm2_array_ext(arr)->length : 0;
+ 		for (uint32_t i = 0; i < 256; i++)
+ 		{
+ 			if (o == NULL) { lut[ch][i] = i << shifts[ch]; continue; }
+ 			Avm2Value v;
+ 			if (arr != NULL)
+ 			{
++				if (i >= len) { lut[ch][i] = 0; continue; }
+ 				v = avm2_array_get(arr, i);
+-				if (v.kind == AVM2_VALUE_HOLE) v = avm2_undefined();
++				if (v.kind == AVM2_VALUE_HOLE
++				    && !avm2_array_proto_index(arr, i, &v)) v = avm2_undefined();
+ 			}
+ 			else
+ 			{
+@@ -5403,6 +5673,7 @@ BD_MUTATOR(bd_apply_filter)
+ BD_MUTATOR(bd_color_transform)
+ BD_MUTATOR(bd_copy_channel)
+ BD_MUTATOR(bd_copy_pixels)
++BD_MUTATOR(bd_merge)
+ BD_MUTATOR(bd_palette_map)
+ BD_MUTATOR(bd_dispose)
+ BD_MUTATOR(bd_draw)
+@@ -5480,7 +5751,7 @@ void avm2_register_bitmap(Avm2Context* ctx)
+ 	avm2_builtin_add_method(ctx, bd, "drawWithQuality", bd_draw__mut);  // explicit quality "low" honoured for vector sources; draw() itself keeps the s22 Flash AA-at-LOW ruling
+ 	avm2_builtin_add_method(ctx, bd, "applyFilter", bd_apply_filter__mut);
+ 	avm2_builtin_add_method(ctx, bd, "generateFilterRect", bd_generate_filter_rect);
+-	avm2_builtin_add_method(ctx, bd, "merge", bd_noop__mut);
++	avm2_builtin_add_method(ctx, bd, "merge", bd_merge__mut);
+ 	avm2_builtin_add_method(ctx, bd, "paletteMap", bd_palette_map__mut);
+ 	avm2_builtin_add_method(ctx, bd, "perlinNoise", bd_noop__mut);
+ 
+diff --git a/SWFModernRuntime/src/avm2/avm2_display.c b/SWFModernRuntime/src/avm2/avm2_display.c
+index 5620aedd..63f3b87e 100644
+--- a/SWFModernRuntime/src/avm2/avm2_display.c
++++ b/SWFModernRuntime/src/avm2/avm2_display.c
+@@ -10002,6 +10002,16 @@ static void gfx_set_solid_fill(Avm2GraphicsExt* g, uint32_t rgb, double a)
+ 	g->cfa = (float) ((double) (uint8_t) (a * 255.0) / 255.0);
+ }
+ 
++// Flash takes the colour 0xFFFFFFFF as "no fill", in beginFill and in a
++// GraphicsSolidFill that is the current fill; 0xFFFFFFFE is an ordinary white
++// (visual/avm2_fill_u32max). A GraphicsSolidFill in GraphicsStroke.fill has no
++// such rule, so gfx_apply_stroke_fill_carrier does not come through here.
++static void gfx_begin_solid_fill(Avm2GraphicsExt* g, uint32_t rgb, double a)
++{
++	if (rgb == 0xFFFFFFFFu) { g->cur_fill = 0; return; }
++	gfx_set_solid_fill(g, rgb, a);
++}
++
+ // beginFill(color:uint, alpha:Number=1): flush the pending subpath, then set a
+ // solid current fill.
+ static Avm2Value gfx_begin_fill(Avm2Activation* act)
+@@ -10011,7 +10021,7 @@ static Avm2Value gfx_begin_fill(Avm2Activation* act)
+ 	gfx_finalize_path(g);
+ 	uint32_t rgb = act->argc > 0 ? avm2_coerce_to_u32(act->ctx, act->args[0]) : 0;
+ 	double a = act->argc > 1 ? avm2_coerce_to_number(act->ctx, act->args[1]) : 1.0;
+-	gfx_set_solid_fill(g, rgb, a);
++	gfx_begin_solid_fill(g, rgb, a);
+ 	return avm2_undefined();
+ }
+ 
+@@ -11159,6 +11169,27 @@ static void gfx_append_triangles(Avm2GraphicsExt* g, Avm2Context* ctx,
+ 
+ // drawPath command decode: append pen commands (moveTo/lineTo/curveTo) mirroring
+ // Ruffle process_commands. data is pixels. Cubic curves are flattened to lines.
++// The bounds of a path from drawPath / drawGraphicsData, one command at a time
++// (Ruffle core/src/drawing.rs draw_command): every segment counts, with or
++// without a fill or a line, together with the pen position it starts from; a
++// lone moveTo does not. Without this the shape had no bounds, so hitTestPoint,
++// width and getBounds saw nothing (Flash goldens: visual/avm2_fill_u32max and
++// avm2/graphics_draw_graphics_data).
++static Avm2DisplayObjectExt* gfx_segment_bounds_ext(Avm2Context* ctx, Avm2GraphicsExt* g)
++{
++	Avm2DisplayObjectExt* ext = avm2_display_ext_of(ctx, g->owner);
++	if (ext != NULL)
++		draw_union_stroke(ext, g, g->pen_set ? g->pen_x : 0.0, g->pen_set ? g->pen_y : 0.0);
++	return ext;
++}
++
++static void gfx_decode_line(Avm2Context* ctx, Avm2GraphicsExt* g, double x, double y)
++{
++	Avm2DisplayObjectExt* ext = gfx_segment_bounds_ext(ctx, g);
++	if (ext != NULL) draw_union_stroke(ext, g, x, y);
++	gfx_add_cmd(g, 1, x, y, 0, 0);
++}
++
+ static void gfx_decode_path(Avm2GraphicsExt* g, Avm2Context* ctx,
+                             Avm2VectorExt* commands, Avm2VectorExt* data)
+ {
+@@ -11183,14 +11214,27 @@ static void gfx_decode_path(Avm2GraphicsExt* g, Avm2Context* ctx,
+ 		{
+ 			case 0: break;                                  // NO_OP
+ 			case 1: _GRDPT(x, y); gfx_add_cmd(g, 0, x, y, 0, 0); break;
+-			case 2: _GRDPT(x, y); gfx_add_cmd(g, 1, x, y, 0, 0); break;
+-			case 3: _GRDPT(cx, cy); _GRDPT(x, y);
+-				gfx_add_cmd(g, 2, x, y, cx, cy); break;
++			case 2: _GRDPT(x, y); gfx_decode_line(ctx, g, x, y); break;
++			case 3:
++			{
++				_GRDPT(cx, cy); _GRDPT(x, y);
++				Avm2DisplayObjectExt* ext = gfx_segment_bounds_ext(ctx, g);
++				if (ext != NULL) draw_union_quad(ext, g, cx, cy, x, y);
++				gfx_add_cmd(g, 2, x, y, cx, cy);
++				break;
++			}
+ 			case 4: di += 2; _GRDPT(x, y); gfx_add_cmd(g, 0, x, y, 0, 0); break;
+-			case 5: di += 2; _GRDPT(x, y); gfx_add_cmd(g, 1, x, y, 0, 0); break;
++			case 5: di += 2; _GRDPT(x, y); gfx_decode_line(ctx, g, x, y); break;
+ 			case 6:                                         // CUBIC (lyon)
+ 			{
+ 				_GRDPT(cx, cy); _GRDPT(c2x, c2y); _GRDPT(x, y);
++				Avm2DisplayObjectExt* ext = gfx_segment_bounds_ext(ctx, g);
++				if (ext != NULL)                            // as in gfx_cubic_curve_to
++				{
++					draw_union_stroke(ext, g, cx, cy);
++					draw_union_stroke(ext, g, c2x, c2y);
++					draw_union_stroke(ext, g, x, y);
++				}
+ 				if (!g->pen_set) gfx_add_cmd(g, 0, 0, 0, 0, 0);
+ 				gfx_add_cubic(g, cx, cy, c2x, c2y, x, y);
+ 				break;
+@@ -11301,7 +11345,7 @@ static void gfx_apply_fill_carrier(Avm2Context* ctx, Avm2GraphicsExt* g,
+ 		Avm2Value av = gfx_prop(o, "alpha", 5);
+ 		double al = (av.kind == AVM2_VALUE_UNDEFINED)
+ 			? 1.0 : avm2_coerce_to_number(ctx, av);
+-		gfx_set_solid_fill(g, rgb, al);
++		gfx_begin_solid_fill(g, rgb, al);
+ 		return;
+ 	}
+ 	if (o->cls == g_graphicsgradientfill_class)
+@@ -15666,6 +15710,10 @@ static int has_pick_geometry(Avm2DisplayObjectExt* ext)
+ 		Avm2GraphicsExt* g = (Avm2GraphicsExt*) ext->graphics_obj->native_ext;
+ 		if (g != NULL && (g->path_count > 0 || g->cmd_count > 0
+ 		                  || g->pend_count > 0)) return 1;
++		// Drawn, but with neither a fill nor a line: there are bounds and
++		// nothing to hit, so the bounding box must not stand in for a shape
++		// (Flash golden avm2/graphics_draw_graphics_data, "null, square").
++		if (g != NULL && ext->draw_valid) return 1;
+ 	}
+ 	return 0;
+ }
+diff --git a/SWFModernRuntime/src/avm2/avm2_filters.c b/SWFModernRuntime/src/avm2/avm2_filters.c
+index c6212cb8..669519aa 100644
+--- a/SWFModernRuntime/src/avm2/avm2_filters.c
++++ b/SWFModernRuntime/src/avm2/avm2_filters.c
+@@ -100,13 +100,6 @@ int avm2_filter_is_filter(Avm2Context* ctx, Avm2Value v)
+ 	    && filter_kind_of(ctx, v.u.obj) != AVM2_FILTER_NONE;
+ }
+ 
+-int avm2_filter_is_shader_filter(Avm2Context* ctx, Avm2Value v)
+-{
+-	(void) ctx;
+-	return v.kind == AVM2_VALUE_OBJECT
+-	    && is_kind_of(v.u.obj, avm2_pixelbender_shaderfilter_class());
+-}
+-
+ // ---------------------------------------------------------------------------
+ // AS3 slot-type coercions (the classes' declared types do these, not us)
+ // ---------------------------------------------------------------------------
+@@ -456,8 +449,8 @@ int avm2_filter_from_object(Avm2Context* ctx, Avm2Object* obj, Avm2FilterVal* ou
+ 		}
+ 		case AVM2_FILTER_DISPLACEMENT_MAP:
+ 		{
+-			out->comp_x = (uint8_t) e->comp_x;
+-			out->comp_y = (uint8_t) e->comp_y;
++			out->comp_x = e->comp_x;
++			out->comp_y = e->comp_y;
+ 			out->scale_x = (float) e->scale_x;
+ 			out->scale_y = (float) e->scale_y;
+ 			// Kept by identity for the RENDER arm only; avm2_filter_to_object
+@@ -501,6 +494,14 @@ Avm2Value avm2_filter_map_bitmap(Avm2Context* ctx, Avm2Object* obj)
+ 	return e != NULL ? e->map_bitmap : avm2_null();
+ }
+ 
++double avm2_filter_angle_degrees(Avm2Context* ctx, Avm2Object* obj)
++{
++	uint8_t kind = filter_kind_of(ctx, obj);
++	if (kind == AVM2_FILTER_NONE || kind == AVM2_FILTER_SHADER) return 0.0;
++	Avm2FilterObjExt* e = (Avm2FilterObjExt*) obj->native_ext;
++	return e != NULL ? e->angle : 0.0;
++}
++
+ // ---------------------------------------------------------------------------
+ // Native -> a brand new AS object
+ // ---------------------------------------------------------------------------
+diff --git a/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md b/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md
+index b1df7a2d..b8d1b3bc 100644
+--- a/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md
++++ b/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md
+@@ -1643,3 +1643,40 @@ FP32 SWF6: `ASnative(901,0) == MovieClip.prototype.createEmptyMovieClip` is **fa
+ compared are **false**; SWF5 prints true/true. Ruffle's side was not checked (no corpus row grades it); this is an
+ ours≠Flash record more than a Ruffle≠Flash one. **Decision:** match Flash (landed: `actionMCNativeByASnativeId` returns a fresh wrapper
+ of the stub at SWF6+, mapped back by `actionMCNativeStubOf`). Prune criterion: none.
++
++## s31 `BitmapData.merge` multipliers are not clamped, and an out-of-range `destPoint` merges nothing (s31 w1-bitmap-filters, 2026-12-23)
++
++**Test:** `avm2/bitmapdata_merge` (`known_failure` upstream; FP32 == golden, 1235/1235 lines:
++`SWFRecomp-CC-history:SWFRecompDocs/plans/session31-fanout-reports/pre-launch-oracles/new-rows-fp32/verdicts.txt`).
++
++FP32 computes each straight channel as `(s * m + d * (256 - m)) >> 8` in wrapping 32-bit arithmetic and keeps the low
++byte, for any `uint` multiplier (257, 513, `-1`, `0x80000000`). Ruffle (`core/src/bitmap/operations.rs` merge) clamps
++the multiplier to 0..256. The rectangle's edges round half to even (NaN is 0, out of range saturates) and a negative
++size swaps them, so `w=-2` merges 2 columns. A `destPoint` coordinate that is NaN, infinite or outside int32 merges
++nothing.
++
++**Decision:** match Flash (landed: `avm2_bitmap.c` `bd_merge`, `merge_channel`, `rect_edges`, `trunc_or_int_min`).
++AVM1's `merge` still clamps like Ruffle; what FP32 does there is unverified. Prune criterion: Ruffle passes the test.
++
++## s31 `generateFilterRect` offsets of drop shadows and bevels straight up or down (s31 w1-bitmap-filters, 2026-12-23)
++
++**Test:** `avm2/bitmapdata_generatefilterrect_offset_up` (`known_failure` upstream; FP32 == golden, 11/11 lines, same
++`verdicts.txt`).
++
++At angle 90 the horizontal offset is exactly 0 in FP32: `x=9, w=27`. Ruffle keeps the angle as Fixed16 radians,
++truncated, so `cos` of it is slightly off zero, and with a large negative distance the rounded offset is a small negative
++number that `floor` takes to -1: `x=8`, one pixel too far left (and a bevel 2 px too wide).
++
++**Decision:** match Flash (landed: `avm2_bitmap.c` `bd_filter_rect` takes the filter's own degrees). The rect is a
++separate rule from how far the filter kernels pad. Prune criterion: Ruffle passes the test.
++
++## s31 AVM1 `copyPixels` alphaPoint reads own data properties only (s31 w1-bitmap-filters, 2026-12-23)
++
++**Test:** `avm1/bitmapdata_copypixels_alpha_point_properties` (`known_failure` upstream; FP32 == golden, 33/33 lines, same
++`verdicts.txt`).
++
++FP32 uses (0, 0) unless the point object has BOTH `x` and `y` as own properties; an inherited pair counts as missing. A
++coordinate that is NaN, `null`, a non-numeric string or an accessor (which is not called) is out of range, so nothing is
++copied. Ruffle reads through the prototype chain, calls accessors, takes each coordinate on its own and maps NaN to 0.
++
++**Decision:** match Flash (landed: `action.c` `bitmapDataReadAlphaPoint`). Prune criterion: Ruffle passes the test.
