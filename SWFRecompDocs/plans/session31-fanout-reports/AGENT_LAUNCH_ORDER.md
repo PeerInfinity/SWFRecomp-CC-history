@@ -18,19 +18,32 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 
 | # | slug | kind | session id / outcome |
 |---|---|---|---|
-| 1 | w1-avm1-amf0 | IMPL | session_018CoDi6xfHDFj3HizS3hTDd |
-| 2 | w1-shared-objects | IMPL | session_018CoDi478vKFGrEZ7pwWzAR |
-| 3 | w1-avm1-lazy-proto | IMPL | session_018CoDi7JyQBNfTZguUV5JVc |
-| 4 | w1-net-fileref | IMPL | session_018CoDi7VmndfktnTgSV4ZNQ |
-| 5 | w1-bitmap-filters | IMPL | session_018CoDi864JZ4KXUMhTMUyVB |
-| 6 | w1-avm2-transform | IMPL | session_018CoDi5dCxWvzDETAEYj2q1 |
-| 7 | w1-avm2-classes | IMPL | session_018CoDi3p7EeySRHpYJWDDn1 |
-| 8 | w1-avm2-lifecycle | IMPL | session_018CoDi3V1Y1FHrZcv8Citdd |
-| 9 | w1-fonts-embed | IMPL | session_018CoDi6K7oEZE6tLo8gVqKZ |
-| 10 | w1-rm-avm1-gnash | diagnosis | session_018CoDi6THSLq4Phic9HdpeG |
-| 11 | w1-version-gating | diagnosis | session_018CoDi49wrH84YXaez1vq3N |
-| 12 | w1-exec-order | diagnosis | session_018CoDi3P2sRQPoPgAgbCdS5 |
-| 13 | w1-lowq-pixels | diagnosis | session_018CoDi6iD7Nor1Zjrq8YXBL |
+| 1 | w1-avm1-amf0 | IMPL | session_018CoDi6xfHDFj3HizS3hTDd; landed `0d4c9e000` |
+| 2 | w1-shared-objects | IMPL | session_018CoDi478vKFGrEZ7pwWzAR; landed |
+| 3 | w1-avm1-lazy-proto | IMPL | session_018CoDi7JyQBNfTZguUV5JVc; running |
+| 4 | w1-net-fileref | IMPL | session_018CoDi7VmndfktnTgSV4ZNQ; landed |
+| 5 | w1-bitmap-filters | IMPL | session_018CoDi864JZ4KXUMhTMUyVB; landed `da30de592` |
+| 6 | w1-avm2-transform | IMPL | session_018CoDi5dCxWvzDETAEYj2q1; landed |
+| 7 | w1-avm2-classes | IMPL | session_018CoDi3p7EeySRHpYJWDDn1; landed `dcdf7534c` |
+| 8 | w1-avm2-lifecycle | IMPL | session_018CoDi3V1Y1FHrZcv8Citdd; landed `da5017eeb` |
+| 9 | w1-fonts-embed | IMPL | session_018CoDi6K7oEZE6tLo8gVqKZ; landed |
+| 10 | w1-rm-avm1-gnash | diagnosis | session_018CoDi6THSLq4Phic9HdpeG; landed |
+| 11 | w1-version-gating | diagnosis | session_018CoDi49wrH84YXaez1vq3N; delivered; lands in wave 2 (w2-version-gating-land) |
+| 12 | w1-exec-order | diagnosis | session_018CoDi3P2sRQPoPgAgbCdS5; landed `99162544a` |
+| 13 | w1-lowq-pixels | diagnosis | session_018CoDi6iD7Nor1Zjrq8YXBL; landed `3c688e8a5` |
+
+## Wave 2 (cloud, implementation; base `dcdf7534c`, launched 2026-12-23 by `s31-coordinator-2`)
+
+| # | slug | session id / outcome |
+|---|---|---|
+| 14 | w2-init-action-order | session_018CoDi3wh9LTCr4sP6UGqDV |
+| 15 | w2-high-sample-bias | session_018CoDi7H2pH1vW4VzB6D2Ar |
+| 16 | w2-avm1-rows | session_018CoDi72f8jdJpQE6gF9Rzz |
+| 17 | w2-avm1-text | session_018CoDi7fj5T19PiAyWzNxAN |
+| 18 | w2-avm2-display | session_018CoDi3uPF4Y2hhunECy1Ec |
+| 19 | w2-avm2-core | session_018CoDi6sGpk4SRbvQtXWaYe |
+| 20 | w2-avm2-text | session_018CoDi7D8up6hRniGns4eyj |
+| 21 | w2-version-gating-land | waits for w1-avm1-lazy-proto |
 
 ## Local one-task sessions
 
