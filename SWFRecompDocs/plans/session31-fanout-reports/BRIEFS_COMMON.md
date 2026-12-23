@@ -109,8 +109,8 @@ what you and CI grade against (the original is kept as `<file>.upstream`). Read 
 ## Baseline — read fresh (verify before implementing anything)
 
 - **Code baseline: `48f6ca597`** (master now adds only docs and flash_fixes retirements). Your *before* leg is always `origin/master`.
-- **Graphics baseline run `51429328803`** at that SHA, results `3bd8d56c4`: trace 5,200 rows (4,802 pass, 210 `ruffle_matched`, 188 failing); pixels 566 pass,
-  135 fail. The matching no-graphics reference is canary `50600014282` (results `5886f19c6`).
+- **Graphics baseline run `51429328803`** at that SHA, results `3bd8d56c4`: trace 5,200 rows (4,802 pass, 210 `ruffle_matched`, 188 failing); pixels 578 pass,
+  150 fail over all comparisons (566 / 135 on those shared with the previous run). The matching no-graphics reference is canary `50600014282` (results `5886f19c6`).
   **Never quote a total from a brief; read it.** Lists in the session dir: `wave1-new-failing.txt` (rows + FP32 verdict on each golden),
   `s31-baseline-trace-rm.txt`, `s31-baseline-trace-failing.txt`. No-graphics and graphics differ only by `audio/aac` and `avm2/audio_computespectrum`.
 - **FP32 was run on all 155 new tests on 2026-12-23** (`pre-launch-oracles/new-rows-fp32/verdicts.txt`): 126 goldens match real Flash exactly. The rest are

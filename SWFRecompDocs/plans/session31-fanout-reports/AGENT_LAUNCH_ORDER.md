@@ -32,8 +32,12 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | 12 | w1-exec-order | diagnosis | session_018CoDi3P2sRQPoPgAgbCdS5 |
 | 13 | w1-lowq-pixels | diagnosis | session_018CoDi6iD7Nor1Zjrq8YXBL |
 
+## Local one-task sessions
+
+- Browser ladder #1 `browser-replace-setname`: launched 2026-12-23 (brief `browser-replace-setname-prompt.md`), cwd verified.
+
 ## Grading runs
 
 | run | code | trace | pixels | no-graphics |
 |---|---|---|---|---|
-| `51429328803` BASELINE (G full images) | `48f6ca597` | results `3bd8d56c4`: 5,200 rows, 4,802 pass + 210 rm + 188 failing. No code change since the last run, so every move is drift: `avm2/allow_networking` (+`__internal`), `get_qualified_class_name`, `get_qualified_super_class_name` pass → mm; `global_instance_decls`, `matrix_accuracy_test1__fp9` mm → rm. 117 rows new to master (34 pass, 9 rm, 74 mm) | 566 pass / 135 fail; drift: acid-child ×2, acid-clip-3 ×2 → pass, `acid-image`, `cache_as_bitmap/avm2_button` → fail (goldens now FP32 HIGH); 26 new comparisons | canary `50600014282`; mode diffs `audio/aac`, `avm2/audio_computespectrum` only |
+| `51429328803` BASELINE (G full images) | `48f6ca597` | results `3bd8d56c4`: 5,200 rows, 4,802 pass + 210 rm + 188 failing. No code change since the last run, so every move is drift: `avm2/allow_networking` (+`__internal`), `get_qualified_class_name`, `get_qualified_super_class_name` pass → mm; `global_instance_decls`, `matrix_accuracy_test1__fp9` mm → rm. 117 rows new to master (34 pass, 9 rm, 74 mm) | 578 pass / 150 fail over all comparisons (566 / 135 on the previous run's set); drift: acid-child ×2, acid-clip-3 ×2 → pass, `acid-image`, `cache_as_bitmap/avm2_button` → fail (goldens now FP32 HIGH); 28 new comparisons incl. the `swf` suite (15 fail, 8 of them AIR variants we cannot run yet) | canary `50600014282`; mode diffs `audio/aac`, `avm2/audio_computespectrum` only |
