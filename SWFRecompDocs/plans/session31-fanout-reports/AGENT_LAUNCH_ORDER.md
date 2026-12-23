@@ -20,7 +20,7 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 |---|---|---|---|
 | 1 | w1-avm1-amf0 | IMPL | session_018CoDi6xfHDFj3HizS3hTDd; landed `0d4c9e000` |
 | 2 | w1-shared-objects | IMPL | session_018CoDi478vKFGrEZ7pwWzAR; landed |
-| 3 | w1-avm1-lazy-proto | IMPL | session_018CoDi7JyQBNfTZguUV5JVc; running |
+| 3 | w1-avm1-lazy-proto | IMPL | session_018CoDi7JyQBNfTZguUV5JVc; landed `a6c2271e3` |
 | 4 | w1-net-fileref | IMPL | session_018CoDi7VmndfktnTgSV4ZNQ; landed |
 | 5 | w1-bitmap-filters | IMPL | session_018CoDi864JZ4KXUMhTMUyVB; landed `da30de592` |
 | 6 | w1-avm2-transform | IMPL | session_018CoDi5dCxWvzDETAEYj2q1; landed |
