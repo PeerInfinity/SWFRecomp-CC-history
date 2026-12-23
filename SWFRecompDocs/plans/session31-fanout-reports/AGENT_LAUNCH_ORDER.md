@@ -43,7 +43,7 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | 18 | w2-avm2-display | session_018CoDi3uPF4Y2hhunECy1Ec |
 | 19 | w2-avm2-core | session_018CoDi6sGpk4SRbvQtXWaYe |
 | 20 | w2-avm2-text | session_018CoDi7D8up6hRniGns4eyj |
-| 21 | w2-version-gating-land | waits for w1-avm1-lazy-proto |
+| 21 | w2-version-gating-land | session_018CoDi5jRWg3sBjtFbfLsab (base `a6c2271e3`) |
 
 ## Local one-task sessions
 
@@ -54,3 +54,6 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | run | code | trace | pixels | no-graphics |
 |---|---|---|---|---|
 | `51429328803` BASELINE (G full images) | `48f6ca597` | results `3bd8d56c4`: 5,200 rows, 4,802 pass + 210 rm + 188 failing. No code change since the last run, so every move is drift: `avm2/allow_networking` (+`__internal`), `get_qualified_class_name`, `get_qualified_super_class_name` pass → mm; `global_instance_decls`, `matrix_accuracy_test1__fp9` mm → rm. 117 rows new to master (34 pass, 9 rm, 74 mm) | 578 pass / 150 fail over all comparisons (566 / 135 on the previous run's set); drift: acid-child ×2, acid-clip-3 ×2 → pass, `acid-image`, `cache_as_bitmap/avm2_button` → fail (goldens now FP32 HIGH); 28 new comparisons incl. the `swf` suite (15 fail, 8 of them AIR variants we cannot run yet) | canary `50600014282`; mode diffs `audio/aac`, `avm2/audio_computespectrum` only |
+| `51449751016` INTERIM 1 (G full images) | `12953aa24` | partial results `082429767` show all 34 predicted gains and no loss outside shard 12 (26 rows, being rerun) | | |
+| `51462133614` / `51462153452` INTERIM 2 (G full images / NG full) | `0d4c9e000` | running; `interim2-expected-ledger.md` | | |
+| `51467922548` / `51467926570` INTERIM 3 (G full / NG full) | `a6c2271e3` | queued; `interim3-expected-ledger.md` | | |
