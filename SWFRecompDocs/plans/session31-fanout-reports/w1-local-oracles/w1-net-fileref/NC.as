@@ -1,0 +1,3 @@
+class NC { static var keep = new Array();
+ static function go(u) { var n = new NetConnection(); keep.push(n); n["onStatus"] = function(i) { trace(u + " onStatus code=" + i.code + " level=" + i.level + " isConnected=" + this.isConnected); }; var r = n["connect"](u); trace(u + " connect -> " + r + " (" + typeof(r) + ") isConnected=" + n.isConnected); }
+ static function main(mc) { go("http://example.com"); go("http://example.com/"); go("http://www.blacklistedserver.org"); go("http://www.blacklistedserver.org/"); go("rtmp://example.com/app"); go("https://example.com/"); go("http://localhost:8000/x"); trace("sync done"); } }

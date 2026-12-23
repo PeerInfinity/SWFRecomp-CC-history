@@ -1,0 +1,1530 @@
+diff --git a/SWFModernRuntime/include/actionmodern/avm1_amf.h b/SWFModernRuntime/include/actionmodern/avm1_amf.h
+index b09a284a..acb3ac36 100644
+--- a/SWFModernRuntime/include/actionmodern/avm1_amf.h
++++ b/SWFModernRuntime/include/actionmodern/avm1_amf.h
+@@ -10,9 +10,8 @@
+ //     by LocalConnection.send and NetConnection.call, and the LSO mode used for
+ //     SharedObject.getSize()/flush() byte counting. They differ only in how
+ //     arrays are shaped (see avm1_amf.c).
+-//   * SharedObject — a real same-run getLocal cache. No disk I/O: Ruffle's test
+-//     storage backend is an in-memory map that starts empty, so a shipped
+-//     `.sol` in a test directory is an expected *output*, never an input.
++//   * SharedObject — a same-run getLocal cache, plus .sol files read and written
++//     through the test harness's store when there is one (amf_lso.h).
+ //   * NetConnection.call/addHeader — a per-connection message queue drained
+ //     once per tick into a single AMF0 packet (amf_packet.h does the framing),
+ //     reported through the Ruffle test-navigator fetch log; scripted response
+diff --git a/SWFModernRuntime/include/actionmodern/object.h b/SWFModernRuntime/include/actionmodern/object.h
+index a60b1bf5..24a2a6f6 100644
+--- a/SWFModernRuntime/include/actionmodern/object.h
++++ b/SWFModernRuntime/include/actionmodern/object.h
+@@ -318,6 +318,10 @@ ActionVar* getArrayElement(ASArray* arr, u32 index);
+ // Set element at index (grows array if needed)
+ void setArrayElement(SWFAppContext* app_context, ASArray* arr, u32 index, ActionVar* value);
+ 
++// setArrayElement for an index that has never been set on this array, such as
++// one past the end while filling a new array. Setting n elements is then linear.
++void setNewArrayElement(SWFAppContext* app_context, ASArray* arr, u32 index, ActionVar* value);
++
+ // Track key insertion order for Flash-compatible for-in enumeration
+ void arrayTrackKey(ASArray* arr, const char* key, u32 key_len);
+ // Remove a key from the enumeration order (compacts the list).
+diff --git a/SWFModernRuntime/include/amf_lso.h b/SWFModernRuntime/include/amf_lso.h
+new file mode 100644
+index 00000000..36905595
+--- /dev/null
++++ b/SWFModernRuntime/include/amf_lso.h
+@@ -0,0 +1,51 @@
++#pragma once
++
++// amf_lso.h — the .sol (local shared object) container, its storage key, and
++// the harness's on-disk store. VM-agnostic: AVM1 (avm1_amf.c) and AVM2
++// (avm2_amf.c) serialize their own AMF0 / AMF3 bodies and share the rest.
++// Implemented in amf_packet.c. Separate from amf_packet.h because avm2_amf.c
++// has its own type named AmfBuf.
++//
++// File layout (big-endian), as Flash Player writes it:
++//   00 BF                              file marker
++//   u32 length                         bytes after this field
++//   "TCSO" 00 04 00 00 00 00
++//   u16 name_len, name                 last '/'-component of the object's name
++//   00 00 00
++//   u8  format                         0 = AMF0 body, 3 = AMF3 body
++//   body: { name, value, 00 } ...      no enclosing object, no terminator
++
++#include <stddef.h>
++
++#define AMF_LSO_FORMAT_AMF0 0
++#define AMF_LSO_FORMAT_AMF3 3
++#define AMF_LSO_KEY_MAX 1024
++
++// Whole .sol file for a body; malloc'd (caller frees). `name` may be a full
++// storage key: only its last path component is written.
++unsigned char* amf_lso_build(const char* name, int format,
++                             const unsigned char* body, size_t body_len,
++                             size_t* out_len);
++
++// Size of that file without building it.
++size_t amf_lso_file_size(const char* name, size_t body_len);
++
++// Locate the body inside a .sol file (points into p). 0 = not a .sol file.
++int amf_lso_parse(const unsigned char* p, size_t n, int* format,
++                  const unsigned char** body, size_t* body_len);
++
++// Storage key "host/localPath/name" for getLocal(name, localPath, secure) from
++// a movie at `url`; 0 when Flash refuses to create the object. local_path NULL
++// = not given. `split_localhost`: a movie served over the network from
++// localhost is stored under "#localhost", apart from local files' "localhost".
++int amf_so_full_key(const char* url, const char* name, const char* local_path,
++                    int secure, int split_localhost, char* out, size_t out_cap);
++
++// Test-harness store: a directory named by the SWF_SO_STORE_DIR environment
++// variable, one file per key (the key percent-encoded). Without the variable,
++// and in every browser build, all of these are inert and shared objects live
++// only in memory.
++int amf_so_store_enabled(void);
++unsigned char* amf_so_store_load(const char* key, size_t* out_len);   // malloc'd or NULL
++int amf_so_store_put(const char* key, const unsigned char* bytes, size_t len);
++void amf_so_store_remove(const char* key);
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index cd622949..06e550ad 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -145,7 +145,12 @@ static const uint16_t u16_normal[] = {'n','o','r','m','a','l',0};
+ static const uint16_t u16_pixel[] = {'p','i','x','e','l',0};
+ static const uint16_t u16_localWithFile[] = {'l','o','c','a','l','W','i','t','h','F','i','l','e',0};
+ static const uint16_t u16_localWithNetwork[] = {'l','o','c','a','l','W','i','t','h','N','e','t','w','o','r','k',0};
+-static const uint16_t u16_StandAlone[] = {'S','t','a','n','d','A','l','o','n','e',0};
++// System.capabilities.playerType: "Desktop" is Flash's name for the AIR runtime.
++#ifdef SWF_RUNTIME_AIR
++#define PLAYER_TYPE_STR "Desktop"
++#else
++#define PLAYER_TYPE_STR "StandAlone"
++#endif
+ // --- Player platform identity -------------------------------------------
+ // Real Flash Player reports the HOST OS, so that is the default here. Tests
+ // PIN it, exactly as MOCK_DATE_TIME pins the clock: verify_output.py passes
+@@ -180,18 +185,21 @@ static const uint16_t u16_player_ver[] = {'W','I','N',' ','3','2',',','0',',','0
+ static const uint16_t u16_player_os[] = {'W','i','n','d','o','w','s',' ','X','P',0};
+ static const uint16_t u16_player_mfr[] = {'M','a','c','r','o','m','e','d','i','a',' ','W','i','n','d','o','w','s',0};
+ #define PLAYER_OS_LEN  10
++#define PLAYER_SRV_IDENT "&V=WIN%2032%2C0%2C0%2C0&M=Macromedia%20Windows", "&OS=Windows%20XP"
+ #define PLAYER_MFR_LEN 18
+ #elif MOCK_PLATFORM == 2
+ static const uint16_t u16_player_ver[] = {'M','A','C',' ','3','2',',','0',',','0',',','0',0};
+ static const uint16_t u16_player_os[] = {'M','a','c','O','S',0};
+ static const uint16_t u16_player_mfr[] = {'M','a','c','r','o','m','e','d','i','a',' ','M','a','c','i','n','t','o','s','h',0};
+ #define PLAYER_OS_LEN  5
++#define PLAYER_SRV_IDENT "&V=MAC%2032%2C0%2C0%2C0&M=Macromedia%20Macintosh", "&OS=MacOS"
+ #define PLAYER_MFR_LEN 20
+ #else
+ static const uint16_t u16_player_ver[] = {'L','N','X',' ','3','2',',','0',',','0',',','0',0};
+ static const uint16_t u16_player_os[] = {'L','i','n','u','x',0};
+ static const uint16_t u16_player_mfr[] = {'M','a','c','r','o','m','e','d','i','a',' ','L','i','n','u','x',0};
+ #define PLAYER_OS_LEN  5
++#define PLAYER_SRV_IDENT "&V=LNX%2032%2C0%2C0%2C0&M=Macromedia%20Linux", "&OS=Linux"
+ #define PLAYER_MFR_LEN 16
+ #endif
+ // "XXX 32,0,0,0" is 12 code units. The previous literal used 13, which counted
+@@ -26996,6 +27004,37 @@ static void constructChildURL(char* dest, size_t dest_size, const char* child_fi
+ 	}
+ }
+ 
++static int urlIsHttp(const char* url)
++{
++	return strncasecmp(url, "http://", 7) == 0 || strncasecmp(url, "https://", 8) == 0;
++}
++
++// The bundled movie a load URL names. A movie "served" over the network is
++// bundled under "<host>/<path>" (Ruffle's test navigator maps
++// http://localhost:8000/a.swf to <test>/localhost/a.swf), so an http(s) URL
++// that is not itself a registered name is looked up that way, port dropped.
++static MovieEntry* findMovieEntryForUrl(const char* url)
++{
++	MovieEntry* entry = findMovieEntry(url);
++	if (entry != NULL || !urlIsHttp(url)) return entry;
++	const char* host = strstr(url, "://") + 3;
++	size_t host_len = strcspn(host, ":/");
++	const char* path = strchr(host, '/');
++	if (path == NULL) return NULL;
++	char rel[512];
++	int n = snprintf(rel, sizeof(rel), "%.*s%s", (int) host_len, host, path);
++	return (n > 0 && (size_t) n < sizeof(rel)) ? findMovieEntry(rel) : NULL;
++}
++
++// The URL of a movie loaded from `requested`: an http(s) URL stays itself;
++// anything else is relative to the root movie.
++static void constructLoadedURL(char* dest, size_t dest_size, const char* requested,
++                               const MovieEntry* entry)
++{
++	if (urlIsHttp(requested)) snprintf(dest, dest_size, "%s", requested);
++	else constructChildURL(dest, dest_size, entry->filename);
++}
++
+ static void actionDrainDeferredShellClears(void);
+ static unsigned g_direct_load_epoch = 1;
+ void actionProcessDeferredFailedLoads(void)
+@@ -27028,6 +27067,7 @@ typedef struct {
+ 	MovieEntry* entry;
+ 	int is_level;  // 1 if target is a _levelN MC (needs display_list swap)
+ 	unsigned born; // s27 w2-loaded-shell-land: drain epoch that first saw the entry (stamped lazily)
++	char url[512]; // the URL as requested (query stripped)
+ } PendingDirectLoad;
+ #define MAX_PENDING_DIRECT_LOADS 16
+ // s27 w2-timers-land: growable (was a fixed MAX_PENDING_DIRECT_LOADS = 16:
+@@ -28982,7 +29022,7 @@ static void actionFirePendingDirectLoadsImpl(SWFAppContext* app_context, int fir
+ #endif
+ 
+ 		// Set child SWF URL, version, movie_id, frame counts, byte_size on target MC
+-		constructChildURL(mc->url, sizeof(mc->url), entry->filename);
++		constructLoadedURL(mc->url, sizeof(mc->url), loads[i].url, entry);
+ 		mc->swf_version = (u16)entry->swf_version;
+ 		mc->movie_id = entry->movie_id;
+ 		mc->load_failed = 0;
+@@ -42588,7 +42628,7 @@ void actionGetURL(SWFAppContext* app_context, const char* url, const char* targe
+ 		if (mc != NULL) actionDeferDpropsRelease(app_context, mc);
+ 		if (mc != NULL) mc->unloaded = 0;
+ 		parseAndSetFlashVars(app_context, url_mut, mc);
+-		MovieEntry* entry = findMovieEntry(url_mut);
++		MovieEntry* entry = findMovieEntryForUrl(url_mut);
+ 		if (entry != NULL && mc != NULL) {
+ 			// Defer child init to next frame (async load simulation)
+ 			if (direct_load_room()) {
+@@ -42596,6 +42636,7 @@ void actionGetURL(SWFAppContext* app_context, const char* url, const char* targe
+ 				pdl->target = mc;
+ 				pdl->entry = entry;
+ 				pdl->is_level = 1;
++				snprintf(pdl->url, sizeof(pdl->url), "%s", url_mut);
+ 			}
+ 		} else if (mc != NULL) {
+ 			// Failed load: defer state change to next frame (async load simulation)
+@@ -42666,7 +42707,7 @@ void actionGetURL(SWFAppContext* app_context, const char* url, const char* targe
+ 		if (mc != NULL) actionDeferDpropsRelease(app_context, mc);
+ 		if (mc != NULL) mc->unloaded = 0;
+ 		parseAndSetFlashVars(app_context, url_mut2, mc);
+-		MovieEntry* entry = findMovieEntry(url_mut2);
++		MovieEntry* entry = findMovieEntryForUrl(url_mut2);
+ 		if (entry != NULL && mc != NULL) {
+ 			// Defer child init to next frame (async load simulation)
+ 			if (direct_load_room()) {
+@@ -42674,6 +42715,7 @@ void actionGetURL(SWFAppContext* app_context, const char* url, const char* targe
+ 				pdl->target = mc;
+ 				pdl->entry = entry;
+ 				pdl->is_level = 0;
++				snprintf(pdl->url, sizeof(pdl->url), "%s", url_mut2);
+ 			}
+ 		} else if (mc != NULL) {
+ 			// Failed load: defer state change to next frame (async load simulation)
+@@ -43397,7 +43439,7 @@ static ActionVar builtin_mcl_loadClip(SWFAppContext* app_context, ActionVar* arg
+     parseAndSetFlashVars(app_context, url_utf8, target_mc);
+ 
+     // Look up movie entry and queue for deferred event dispatch at ShowFrame
+-    MovieEntry* entry = findMovieEntry(url_utf8);
++    MovieEntry* entry = findMovieEntryForUrl(url_utf8);
+ 
+     // Determine file size for onLoadProgress/getProgress
+     int file_size = 0;
+@@ -43830,7 +43872,7 @@ void actionFirePendingLoadInits(SWFAppContext* app_context)
+         if (loads[i].target != NULL) {
+             if (loads[i].entry != NULL) {
+                 // Note: dynamic_props clearing already happened in actionLoadClip before FlashVars were set
+-                constructChildURL(loads[i].target->url, sizeof(loads[i].target->url), loads[i].entry->filename);
++                constructLoadedURL(loads[i].target->url, sizeof(loads[i].target->url), loads[i].url, loads[i].entry);
+                 loads[i].target->swf_version = (u16)loads[i].entry->swf_version;
+                 // Image MovieEntry (swf_version==0): set image dimensions
+                 if (loads[i].entry->swf_version == 0) {
+@@ -49194,7 +49236,14 @@ static void initSystemObject(SWFAppContext* app_context)
+ 		// hasAudio
+ 		setProperty(app_context, caps_obj, "hasAudio", 8, &bv_true);
+ 		// serverString
+-		ActionVar ss = makeStringActionVar(app_context, "", 0);
++		// The same facts as the properties around it, URL-encoded. Only PT= is pinned by a
++		// Flash recording; the other fields and their order are unverified on Flash 32.
++		char srv[512];
++		int srv_len = snprintf(srv, sizeof(srv),
++			"A=t&SA=t&SV=t&EV=t&MP3=t&AE=t&VE=t&ACC=f&PR=t&SP=f&SB=f&DEB=f%s"
++			"&R=1536x864&DP=72&COL=color&AR=1.0%s&L=en&IME=f&PT=" PLAYER_TYPE_STR
++			"&AVD=f&LFD=f&WD=f", PLAYER_SRV_IDENT);
++		ActionVar ss = makeStringActionVar(app_context, srv, (u32) srv_len);
+ 		setProperty(app_context, caps_obj, "serverString", 12, &ss);
+ 		// version
+ 		ActionVar ver_val = {0}; ver_val.type = ACTION_STACK_VALUE_STRING;
+@@ -49215,8 +49264,8 @@ static void initSystemObject(SWFAppContext* app_context)
+ 		// isDebugger
+ 		setProperty(app_context, caps_obj, "isDebugger", 10, &bv_false);
+ 		// playerType
+-		ActionVar pt_val = {0}; pt_val.type = ACTION_STACK_VALUE_STRING;
+-		pt_val.str_size = 10; VAL(u64, &pt_val.data.numeric_value) = (u64)u16_StandAlone;
++		ActionVar pt_val = makeStringActionVar(app_context, PLAYER_TYPE_STR,
++		                                       (u32) strlen(PLAYER_TYPE_STR));
+ 		setProperty(app_context, caps_obj, "playerType", 10, &pt_val);
+ 		// avHardwareDisable
+ 		setProperty(app_context, caps_obj, "avHardwareDisable", 17, &bv_false);
+@@ -49599,6 +49648,29 @@ void avm1AmfInitArrayProto(SWFAppContext* app_context, ASArray* arr)
+ 	initArrayProto(app_context, arr);
+ }
+ 
++// The Date rule for loading a SharedObject file that holds a Date (avm1_amf.c
++// so_read_file_into; Ruffle shared_object.rs deserialize_lso, Flash-recorded in
++// avm1/shared_object_deserialize_amf0_*): one ordinary read of `_global.Date`,
++// so a getter runs and an ASSetPropFlags-hidden binding is missing.
++//   1  the native Date constructor: Dates load
++//   0  missing, not a function, or another native: each Date reads undefined
++//  -1  a script-defined function: Flash refuses the whole load
++int avm1SoDatePolicy(SWFAppContext* app_context)
++{
++	if (getProperty(global_object, "Date", 4) == NULL) return 0;
++	ASProperty* p = findPropertyRaw(global_object, "Date", 4);
++	if (p == NULL) return 0;
++	ActionVar v = (p->getter != NULL)
++		? invokeVirtualGetter(app_context, p, global_object) : p->value;
++	if (v.type != ACTION_STACK_VALUE_FUNCTION) return 0;
++	ASFunction* fn = (ASFunction*) (uintptr_t) v.data.numeric_value;
++	if (fn == NULL) return 0;
++	if (fn->advanced_func != NULL
++	    && fn->advanced_func == actionDateGetConstructor(app_context)->advanced_func)
++		return 1;
++	return (fn->swf_version != 0) ? -1 : 0;   // only script functions carry a version
++}
++
+ // Filter clone method: shallow-copies all own properties to a new filter object
+ static ASFunction g_filter_clone_funcs[10]; // one per filter type
+ // Filter prototype lookup by type (1=blur, 2=dropshadow, 3=glow, 4=bevel,
+@@ -59520,7 +59592,7 @@ void actionGetURL2(SWFAppContext* app_context, u8 send_vars_method, u8 load_targ
+ 			_gu2_query++;
+ 		}
+ 
+-		MovieEntry* entry = findMovieEntry(url_utf8);
++		MovieEntry* entry = findMovieEntryForUrl(url_utf8);
+ 		if (entry != NULL) {
+ 			// Clear dynamic_props when loading new content (Phase 6: variable clearing)
+ 			if (_gu2_mc != NULL) actionDeferDpropsRelease(app_context, _gu2_mc);
+@@ -59572,7 +59644,7 @@ void actionGetURL2(SWFAppContext* app_context, u8 send_vars_method, u8 load_targ
+ 					max_depth = 0;
+ 				}
+ 				// Set child SWF URL and version on target MC
+-				constructChildURL(_gu2_mc->url, sizeof(_gu2_mc->url), entry->filename);
++				constructLoadedURL(_gu2_mc->url, sizeof(_gu2_mc->url), url_utf8, entry);
+ 				_gu2_mc->swf_version = (u16)entry->swf_version;
+ 				_gu2_mc->movie_id = entry->movie_id;
+ 				// Run child synchronously for root replacement
+@@ -59604,6 +59676,7 @@ void actionGetURL2(SWFAppContext* app_context, u8 send_vars_method, u8 load_targ
+ 					pdl->target = _gu2_mc;
+ 					pdl->entry = entry;
+ 					pdl->is_level = 0;
++					snprintf(pdl->url, sizeof(pdl->url), "%s", url_utf8);
+ 				}
+ 			}
+ 		} else if (_gu2_mc != NULL) {
+@@ -84827,7 +84900,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 					if (mc != NULL) mc->unloaded = 0;
+ 					// Strip query string (FlashVars) and set on target MC
+ 					parseAndSetFlashVars(app_context, _lm_url, mc);
+-					MovieEntry* entry = findMovieEntry(_lm_url);
++					MovieEntry* entry = findMovieEntryForUrl(_lm_url);
+ 					if (entry != NULL && mc != NULL) {
+ 						// Defer child init to next frame (async loading)
+ 						if (direct_load_room()) {
+@@ -84835,6 +84908,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 							pdl->target = mc;
+ 							pdl->entry = entry;
+ 							pdl->is_level = 0;
++							snprintf(pdl->url, sizeof(pdl->url), "%s", _lm_url);
+ 						}
+ 					} else if (mc != NULL) {
+ 						// Failed load: defer state change to next frame
+diff --git a/SWFModernRuntime/src/actionmodern/avm1_amf.c b/SWFModernRuntime/src/actionmodern/avm1_amf.c
+index fc996421..f4bf9d31 100644
+--- a/SWFModernRuntime/src/actionmodern/avm1_amf.c
++++ b/SWFModernRuntime/src/actionmodern/avm1_amf.c
+@@ -38,6 +38,7 @@
+ #include <actionmodern/avm1_amf.h>
+ #include <actionmodern/actiondate.h>
+ #include <actionmodern/actionregclass.h>
++#include <amf_lso.h>
+ #include <amf_packet.h>
+ 
+ // AMF0 markers.
+@@ -686,7 +687,8 @@ static void w0_object(Amf0Wr* w, ASObject* obj)
+ 	// XML serializes as its own markup, re-generated through toString.
+ 	if (obj->native_type == NATIVE_XML)
+ 	{
+-		if (w0_ref_or_claim(w, obj)) return;
++		// ...and takes no reference slot in a SharedObject file.
++		if (!w->lso_mode && w0_ref_or_claim(w, obj)) return;
+ 		ActionVar ov = {0};
+ 		ov.type = ACTION_STACK_VALUE_OBJECT;
+ 		ov.data.numeric_value = (u64) (uintptr_t) obj;
+@@ -854,9 +856,19 @@ unsigned char* avm1AmfWriteLsoBody(SWFAppContext* app_context, ASObject* data,
+ 	amf_buf_init(&b);
+ 	if (data != NULL)
+ 	{
+-		// The LSO body is bare name/value pairs, each name a short string and
+-		// each value terminated the way a .sol expects: no enclosing object
+-		// header, and every pair followed by the 0x09 end marker.
++		// The body is bare name/value pairs, each followed by one 00 byte: no
++		// enclosing object header and no terminator. One reference table spans
++		// the whole body, and `data` itself holds slot 0 although it is never
++		// written (Ruffle new_lso; shared_object_self_ref's Flash-written
++		// RuffleTestRef.sol names `foo` as reference 1).
++		Amf0Wr w;
++		w.app = app_context;
++		w.out = &b;
++		w.lso_mode = 1;
++		w.lc_mode = 0;
++		w.depth = 0;
++		w.refs[0] = data;
++		w.ref_count = 1;
+ 		for (u32 i = 0; i < data->num_used; i++)
+ 		{
+ 			ASProperty* p = &data->properties[i];
+@@ -868,16 +880,9 @@ unsigned char* avm1AmfWriteLsoBody(SWFAppContext* app_context, ASObject* data,
+ 			ActionVar val;
+ 			amf_prop_value(p, &val);
+ 			if (val.type == ACTION_STACK_VALUE_FUNCTION) continue;
+-			Amf0Wr w;
+-			w.app = app_context;
+-			w.out = &b;
+-			w.lso_mode = 1;
+-			w.lc_mode = 0;
+-			w.depth = 0;
+-			w.ref_count = 0;
+ 			amf_buf_short_str(&b, name, len);
+ 			w0_value(&w, &val);
+-			amf_buf_u8(&b, M0_OBJEND);
++			amf_buf_u8(&b, 0);
+ 		}
+ 	}
+ 	if (out_len != NULL) *out_len = b.len;
+@@ -916,6 +921,8 @@ typedef struct
+ 	ActionVar refs[AMF_MAX_REFS];
+ 	int ref_count;
+ 	int lc_refs;   // LocalConnection: populate the table, sibling rule (below)
++	int so_refs;   // SharedObject .sol body: populate the table, XML takes no slot
++	int so_no_date; // .sol body: no usable Date constructor, Dates read undefined
+ } Amf0Rd;
+ 
+ static ActionVar rd0_value(Amf0Rd* r);
+@@ -992,7 +999,7 @@ static const unsigned char* rd_bytes(Amf0Rd* r, size_t n)
+ // stays visible to every property.
+ static int rd_ref_claim(Amf0Rd* r, ActionVar v)
+ {
+-	if (!r->lc_refs || r->ref_count >= AMF_MAX_REFS) return -1;
++	if (!(r->lc_refs || r->so_refs) || r->ref_count >= AMF_MAX_REFS) return -1;
+ 	r->refs[r->ref_count] = v;
+ 	return r->ref_count++;
+ }
+@@ -1037,7 +1044,7 @@ static u32 rd_name(Amf0Rd* r, char* out, size_t cap)
+ // Read name/value pairs terminated by "" + 0x09 into an object.
+ static void rd0_pairs_into_object(Amf0Rd* r, ASObject* obj)
+ {
+-	for (int guard = 0; guard < 4096 && !r->bad; guard++)
++	while (!r->bad)   // every round consumes input or sets `bad`
+ 	{
+ 		char name[256];
+ 		u32 len = rd_name(r, name, sizeof(name));
+@@ -1059,7 +1066,7 @@ static void rd0_pairs_into_object(Amf0Rd* r, ASObject* obj)
+ // Read name/value pairs into an array, routing index keys to elements.
+ static void rd0_pairs_into_array(Amf0Rd* r, ASArray* arr)
+ {
+-	for (int guard = 0; guard < 4096 && !r->bad; guard++)
++	while (!r->bad)   // every round consumes input or sets `bad`
+ 	{
+ 		char name[256];
+ 		u32 len = rd_name(r, name, sizeof(name));
+@@ -1087,7 +1094,10 @@ static void rd0_pairs_into_array(Amf0Rd* r, ASArray* arr)
+ 		if (canon && amf_key_is_index(name, len, &idx)
+ 		    && (idx < 1048576UL || idx < arr->capacity))
+ 		{
+-			setArrayElement(r->app, arr, (u32) idx, &v);
++			// The array is being filled for the first time, so past its end the
++			// index is new (65,535 pairs in ..._date_reference_limit).
++			if (idx >= arr->length) setNewArrayElement(r->app, arr, (u32) idx, &v);
++			else setArrayElement(r->app, arr, (u32) idx, &v);
+ 		}
+ 		else
+ 		{
+@@ -1235,6 +1245,7 @@ static ActionVar rd0_value(Amf0Rd* r)
+ 			double millis = rd_f64(r);
+ 			(void) rd_u16(r);   // timezone: Flash writes 0 and ignores it
+ 			if (r->bad) break;
++			if (r->so_no_date) { rd_ref_claim(r, out); break; }
+ 			ActionVar arg = {0};
+ 			arg.type = ACTION_STACK_VALUE_F64;
+ 			VAL(double, &arg.data.numeric_value) = millis;
+@@ -1261,7 +1272,7 @@ static ActionVar rd0_value(Amf0Rd* r)
+ 				// LocalConnection (Ruffle `deserialize_lso_value`): an XML value
+ 				// does NOT take a reference slot on read, although the writer
+ 				// counted one, so later references shift (f6dd758c2).
+-				if (!r->lc_refs) rd_ref_claim(r, out);
++				if (!r->lc_refs && !r->so_refs) rd_ref_claim(r, out);
+ 			}
+ 			break;
+ 		}
+@@ -1288,6 +1299,8 @@ ActionVar avm1AmfReadValue(SWFAppContext* app_context,
+ 	r.depth = 0;
+ 	r.ref_count = 0;
+ 	r.lc_refs = 0;
++	r.so_refs = 0;
++	r.so_no_date = 0;
+ 	ActionVar v = rd0_value(&r);
+ 	if (r.bad) return rd_undef();
+ 	return v;
+@@ -1306,6 +1319,8 @@ ActionVar avm1AmfDeserializeArg(SWFAppContext* app_context,
+ 	r.depth = 0;
+ 	r.ref_count = 0;
+ 	r.lc_refs = 1;
++	r.so_refs = 0;
++	r.so_no_date = 0;
+ 	ActionVar v = rd0_value(&r);
+ 	if (r.bad) return rd_undef();
+ 	return v;
+@@ -1317,15 +1332,14 @@ ActionVar avm1AmfDeserializeArg(SWFAppContext* app_context,
+ 
+ // getLocal returns the SAME instance for the same full name within a run, which
+ // is what amf0_serde_suite's "VERIFYING CHANNEL: SharedObject" block reads back
+-// — it inspects the live cached object, not a deserialized file. There is no
+-// disk: Ruffle's test storage backend is an in-memory map that starts empty, so
+-// a `.sol` shipped beside a test is an expected output, never an input.
++// — it inspects the live cached object, not a deserialized file. The first
++// getLocal of a name reads the test harness's store (amf_lso.h) when there is
++// one; flush() writes to it. Everywhere else nothing outlives the run.
+ #define AMF_SO_CACHE_MAX 64
+ 
+ typedef struct
+ {
+-	char key[320];
+-	char name[256];
++	char key[AMF_LSO_KEY_MAX];
+ 	ASObject* so;
+ } SoCacheEntry;
+ 
+@@ -1335,17 +1349,6 @@ static int g_so_cache_count;
+ static ASFunction g_so_funcs[4];
+ static ASObject* g_so_ctor_proto;
+ 
+-// Flash rejects these outright and getLocal returns null.
+-static int so_name_is_valid(const char* name)
+-{
+-	if (name == NULL || name[0] == '\0') return 0;
+-	for (const char* p = name; *p; p++)
+-	{
+-		if (strchr("~%&\\;:\"',<>?# ", *p) != NULL) return 0;
+-	}
+-	return 1;
+-}
+-
+ static ASObject* so_lookup(const char* key)
+ {
+ 	for (int i = 0; i < g_so_cache_count; i++)
+@@ -1353,13 +1356,121 @@ static ASObject* so_lookup(const char* key)
+ 	return NULL;
+ }
+ 
+-static const char* so_name_of(ASObject* so)
++static const char* so_key_of(ASObject* so)
+ {
+ 	for (int i = 0; i < g_so_cache_count; i++)
+-		if (g_so_cache[i].so == so) return g_so_cache[i].name;
++		if (g_so_cache[i].so == so) return g_so_cache[i].key;
+ 	return "";
+ }
+ 
++// --- reading a .sol body ---
++
++// Walk one AMF0 value without building anything. Returns 0 when it is
++// malformed; sets *has_date when it holds a Date at any depth.
++static int so_scan_value(Amf0Rd* r, int* has_date);
++
++static int so_scan_pairs(Amf0Rd* r, int* has_date)
++{
++	while (!r->bad)
++	{
++		unsigned len = rd_u16(r);
++		(void) rd_bytes(r, len);
++		if (r->bad) return 0;
++		if (len == 0 && r->pos < r->n && r->p[r->pos] == M0_OBJEND)
++		{
++			r->pos++;
++			return 1;
++		}
++		if (!so_scan_value(r, has_date)) return 0;
++	}
++	return 0;
++}
++
++static int so_scan_value(Amf0Rd* r, int* has_date)
++{
++	if (r->depth >= AMF_MAX_DEPTH) return 0;
++	r->depth++;
++	int ok = 1;
++	switch (rd_u8(r))
++	{
++		case M0_NUM: (void) rd_bytes(r, 8); break;
++		case M0_BOOL: (void) rd_bytes(r, 1); break;
++		case M0_STR: (void) rd_bytes(r, rd_u16(r)); break;
++		case M0_NULL: case M0_UNDEF: case M0_UNSUPPORTED: break;
++		case M0_REF: (void) rd_bytes(r, 2); break;
++		case M0_LONGSTR: case M0_XML: (void) rd_bytes(r, (size_t) rd_u32(r)); break;
++		case M0_DATE: *has_date = 1; (void) rd_bytes(r, 10); break;
++		case M0_TYPED: (void) rd_bytes(r, rd_u16(r)); ok = so_scan_pairs(r, has_date); break;
++		case M0_OBJECT: ok = so_scan_pairs(r, has_date); break;
++		case M0_ECMA: (void) rd_u32(r); ok = so_scan_pairs(r, has_date); break;
++		case M0_STRICT:
++		{
++			unsigned long count = rd_u32(r);
++			for (unsigned long i = 0; ok && !r->bad && i < count; i++)
++				ok = so_scan_value(r, has_date);
++			break;
++		}
++		default: ok = 0; break;
++	}
++	r->depth--;
++	return ok && !r->bad;
++}
++
++// action.c: how the script-visible `_global.Date` lets a .sol's Dates load.
++int avm1SoDatePolicy(SWFAppContext* app_context);
++
++// Fill `data` from a stored .sol file. 1 = loaded; 0 = not a readable AMF0
++// file (the object starts empty); -1 = Flash refuses the load, and getLocal
++// returns undefined without caching: the file holds a Date and the global Date
++// is a script-defined function
++// (shared_object_deserialize_amf0_date_constructor_fallbacks). `Date` is only
++// looked up when the file holds one, because the lookup can run a getter.
++static int so_read_file_into(SWFAppContext* app_context, ASObject* data,
++                             const unsigned char* bytes, size_t n)
++{
++	int format = 0;
++	const unsigned char* body = NULL;
++	size_t body_len = 0;
++	if (!amf_lso_parse(bytes, n, &format, &body, &body_len)) return 0;
++	if (format != AMF_LSO_FORMAT_AMF0) return 0;
++
++	Amf0Rd r;
++	memset(&r, 0, sizeof(r));
++	r.app = app_context;
++	r.p = body;
++	r.n = body_len;
++	int has_date = 0;
++	while (r.pos < r.n)
++	{
++		(void) rd_bytes(&r, rd_u16(&r));
++		if (r.bad || !so_scan_value(&r, &has_date) || rd_u8(&r) != 0) return 0;
++	}
++	if (r.bad) return 0;
++
++	if (has_date)
++	{
++		int policy = avm1SoDatePolicy(app_context);
++		if (policy < 0) return -1;
++		r.so_no_date = (policy == 0);
++	}
++	r.pos = 0;
++	r.so_refs = 1;
++	ActionVar root = {0};
++	root.type = ACTION_STACK_VALUE_OBJECT;
++	root.data.numeric_value = (u64) (uintptr_t) data;
++	rd_ref_claim(&r, root);   // slot 0, as the writer reserves it
++	while (r.pos < r.n && !r.bad)
++	{
++		unsigned len = rd_u16(&r);
++		const unsigned char* name = rd_bytes(&r, len);
++		ActionVar v = rd0_value(&r);
++		(void) rd_u8(&r);
++		if (r.bad || name == NULL) break;
++		setProperty(app_context, data, (const char*) name, len, &v);
++	}
++	return 1;
++}
++
+ static ActionVar builtin_so_getLocal(SWFAppContext* app_context, ActionVar* args,
+                                      u32 arg_count, ActionVar* registers,
+                                      void* this_obj)
+@@ -1372,42 +1483,50 @@ static ActionVar builtin_so_getLocal(SWFAppContext* app_context, ActionVar* args
+ 	u32 nlen = 0;
+ 	char* name = actionVarToUtf8Alloc(app_context, &args[0], &nlen);
+ 	if (name == NULL) return ret;
+-	if (!so_name_is_valid(name)) { free(name); return ret; }
++	char* local_path = NULL;
++	if (arg_count > 1 && args[1].type == ACTION_STACK_VALUE_STRING)
++		local_path = actionVarToUtf8Alloc(app_context, &args[1], NULL);
+ 	// secure === true (only the boolean, never coerced: "true"/1/objects all
+-	// create) refuses a movie not served over HTTPS -- which a local test
+-	// movie never is -- so getLocal returns null (shared_object_secure,
++	// create) refuses a movie not served over HTTPS (shared_object_secure,
+ 	// Ruffle 42a8541b7 / Flash-recorded).
+-	if (arg_count > 2 && args[2].type == ACTION_STACK_VALUE_BOOLEAN && args[2].data.numeric_value)
+-	{
+-		free(name);
+-		return ret;
+-	}
+-
+-	char local_path[256];
+-	local_path[0] = '\0';
+-	if (arg_count > 1 && args[1].type == ACTION_STACK_VALUE_STRING)
+-	{
+-		u32 plen = 0;
+-		char* lp = actionVarToUtf8Alloc(app_context, &args[1], &plen);
+-		if (lp != NULL)
+-		{
+-			snprintf(local_path, sizeof(local_path), "%s", lp);
+-			free(lp);
+-		}
+-	}
+-
+-	char key[320];
+-	snprintf(key, sizeof(key), "%s/%s", local_path, name);
++	int secure = arg_count > 2 && args[2].type == ACTION_STACK_VALUE_BOOLEAN
++	             && args[2].data.numeric_value;
++	// The key comes from the calling movie's own URL, so a child loaded over
++	// http stores apart from a local root (shared_object_localhost_network).
++	const char* url = (g_current_context != NULL && g_current_context->url[0] != '\0')
++		? g_current_context->url : root_movieclip.url;
++	char key[AMF_LSO_KEY_MAX];
++	int valid = name[0] != '\0'
++		&& amf_so_full_key(url, name, local_path, secure, 1, key, sizeof(key));
++	free(name);
++	free(local_path);
++	if (!valid) return ret;
+ 
+ 	ASObject* so = so_lookup(key);
+ 	if (so != NULL)
+ 	{
+-		free(name);
+ 		ret.type = ACTION_STACK_VALUE_OBJECT;
+ 		ret.data.numeric_value = (u64) (uintptr_t) so;
+ 		return ret;
+ 	}
+ 
++	ASObject* data = allocObject(app_context, 8);
++	retainObject(data);
++	setObjectProto(app_context, data);
++	if (amf_so_store_enabled())
++	{
++		size_t n = 0;
++		unsigned char* bytes = amf_so_store_load(key, &n);
++		int loaded = (bytes != NULL) ? so_read_file_into(app_context, data, bytes, n) : 0;
++		free(bytes);
++		if (loaded < 0)
++		{
++			releaseObject(app_context, data);
++			ret.type = ACTION_STACK_VALUE_UNDEFINED;
++			return ret;
++		}
++	}
++
+ 	so = allocObject(app_context, 4);
+ 	retainObject(so);
+ 	if (g_so_ctor_proto != NULL)
+@@ -1423,9 +1542,6 @@ static ActionVar builtin_so_getLocal(SWFAppContext* app_context, ActionVar* args
+ 		setObjectProto(app_context, so);
+ 	}
+ 	// `data` is DontDelete: `delete so.data` fails and the bag survives.
+-	ASObject* data = allocObject(app_context, 8);
+-	retainObject(data);
+-	setObjectProto(app_context, data);
+ 	ActionVar dv = {0};
+ 	dv.type = ACTION_STACK_VALUE_OBJECT;
+ 	dv.data.numeric_value = (u64) (uintptr_t) data;
+@@ -1436,10 +1552,8 @@ static ActionVar builtin_so_getLocal(SWFAppContext* app_context, ActionVar* args
+ 	{
+ 		SoCacheEntry* e = &g_so_cache[g_so_cache_count++];
+ 		snprintf(e->key, sizeof(e->key), "%s", key);
+-		snprintf(e->name, sizeof(e->name), "%s", name);
+ 		e->so = so;
+ 	}
+-	free(name);
+ 
+ 	ret.type = ACTION_STACK_VALUE_OBJECT;
+ 	ret.data.numeric_value = (u64) (uintptr_t) so;
+@@ -1454,24 +1568,39 @@ static ASObject* so_data_of(ASObject* so)
+ 	return (ASObject*) (uintptr_t) dv->data.numeric_value;
+ }
+ 
++// flush() writes the .sol file. Flash reports success as `true` (not the
++// "pending" string, which only appears when a disk quota prompt is needed) and
++// writes nothing for an empty object. The body is serialized even when there
++// is no store, because serializing runs script (an XML value's toString).
+ static ActionVar builtin_so_flush(SWFAppContext* app_context, ActionVar* args,
+                                   u32 arg_count, ActionVar* registers,
+                                   void* this_obj)
+ {
+-	(void) app_context; (void) args; (void) arg_count; (void) registers;
+-	(void) this_obj;
+-	// Nothing is written anywhere, but the write would have succeeded, and
+-	// Flash reports success as `true` (not the "pending" string, which only
+-	// appears when a disk quota prompt is needed).
++	(void) args; (void) arg_count; (void) registers;
++	ASObject* so = (ASObject*) this_obj;
++	ASObject* data = so_data_of(so);
++	const char* key = so_key_of(so);
++	if (data != NULL && key[0] != '\0')
++	{
++		size_t body_len = 0, n = 0;
++		unsigned char* body = avm1AmfWriteLsoBody(app_context, data, &body_len);
++		if (body_len > 0 && amf_so_store_enabled())
++		{
++			unsigned char* file = amf_lso_build(key, AMF_LSO_FORMAT_AMF0, body,
++			                                    body_len, &n);
++			amf_so_store_put(key, file, n);
++			free(file);
++		}
++		free(body);
++	}
+ 	ActionVar ret = {0};
+ 	ret.type = ACTION_STACK_VALUE_BOOLEAN;
+ 	ret.data.numeric_value = 1;
+ 	return ret;
+ }
+ 
+-// getSize() is the byte length the full .sol file WOULD have: the AMF0 body
+-// plus the LSO header (magic + size + "TCSO" + padding + the u16-prefixed name
+-// + the version word).
++// getSize() is the length of the .sol file flush() would write: 0 for an empty
++// object, otherwise header included.
+ static ActionVar builtin_so_getSize(SWFAppContext* app_context, ActionVar* args,
+                                     u32 arg_count, ActionVar* registers,
+                                     void* this_obj)
+@@ -1485,10 +1614,8 @@ static ActionVar builtin_so_getSize(SWFAppContext* app_context, ActionVar* args,
+ 	if (data != NULL)
+ 	{
+ 		size_t body = 0;
+-		unsigned char* bytes = avm1AmfWriteLsoBody(app_context, data, &body);
+-		free(bytes);
+-		size_t name_len = strlen(so_name_of(so));
+-		size = (double) (body + 10 + (2 + name_len) + 3 + 1 + 6);
++		free(avm1AmfWriteLsoBody(app_context, data, &body));
++		if (body > 0) size = (double) amf_lso_file_size(so_key_of(so), body);
+ 	}
+ 	VAL(double, &ret.data.numeric_value) = size;
+ 	return ret;
+@@ -1501,6 +1628,8 @@ static ActionVar builtin_so_clear(SWFAppContext* app_context, ActionVar* args,
+ 	(void) args; (void) arg_count; (void) registers;
+ 	ActionVar ret = {0};
+ 	ret.type = ACTION_STACK_VALUE_UNDEFINED;
++	const char* key = so_key_of((ASObject*) this_obj);
++	if (key[0] != '\0') amf_so_store_remove(key);
+ 	ASObject* data = so_data_of((ASObject*) this_obj);
+ 	if (data == NULL) return ret;
+ 	// Emptied IN PLACE: script references to so.data keep pointing at the same
+diff --git a/SWFModernRuntime/src/actionmodern/object.c b/SWFModernRuntime/src/actionmodern/object.c
+index ab22f4e3..79d184ee 100644
+--- a/SWFModernRuntime/src/actionmodern/object.c
++++ b/SWFModernRuntime/src/actionmodern/object.c
+@@ -1494,6 +1494,8 @@ void printArray(ASArray* arr)
+ 
+ // Track key insertion order for Flash-compatible for-in enumeration.
+ // Only adds the key if it's not already in the list (first-write wins).
++static void arrayAppendKey(ASArray* arr, const char* key, u32 key_len);
++
+ void arrayTrackKey(ASArray* arr, const char* key, u32 key_len)
+ {
+ 	// Check if already tracked
+@@ -1503,7 +1505,12 @@ void arrayTrackKey(ASArray* arr, const char* key, u32 key_len)
+ 		    memcmp(arr->enum_keys[i], key, key_len) == 0)
+ 			return;  // Already tracked
+ 	}
++	arrayAppendKey(arr, key, key_len);
++}
+ 
++// arrayTrackKey for a key known not to be tracked yet (skips the linear search).
++static void arrayAppendKey(ASArray* arr, const char* key, u32 key_len)
++{
+ 	// Grow if needed
+ 	if (arr->enum_count >= arr->enum_capacity)
+ 	{
+@@ -1722,7 +1729,21 @@ ActionVar* getArrayElement(ASArray* arr, u32 index)
+ 	return &arr->elements[index];
+ }
+ 
++static void setArrayElementImpl(SWFAppContext* app_context, ASArray* arr, u32 index,
++                                ActionVar* value, int key_is_new);
++
+ void setArrayElement(SWFAppContext* app_context, ASArray* arr, u32 index, ActionVar* value)
++{
++	setArrayElementImpl(app_context, arr, index, value, 0);
++}
++
++void setNewArrayElement(SWFAppContext* app_context, ASArray* arr, u32 index, ActionVar* value)
++{
++	setArrayElementImpl(app_context, arr, index, value, 1);
++}
++
++static void setArrayElementImpl(SWFAppContext* app_context, ASArray* arr, u32 index,
++                                ActionVar* value, int key_is_new)
+ {
+ 	GC_POISON_ARR(arr, "setArrayElement");
+ 	if (arr == NULL || value == NULL)
+@@ -1811,7 +1832,8 @@ void setArrayElement(SWFAppContext* app_context, ASArray* arr, u32 index, Action
+ 	{
+ 		char idx_buf[12];
+ 		int len = snprintf(idx_buf, sizeof(idx_buf), "%u", index);
+-		arrayTrackKey(arr, idx_buf, (u32)len);
++		if (key_is_new) arrayAppendKey(arr, idx_buf, (u32)len);
++		else arrayTrackKey(arr, idx_buf, (u32)len);
+ 	}
+ 
+ 	// Update length if needed
+diff --git a/SWFModernRuntime/src/amf_packet.c b/SWFModernRuntime/src/amf_packet.c
+index c15a08a6..aee574f8 100644
+--- a/SWFModernRuntime/src/amf_packet.c
++++ b/SWFModernRuntime/src/amf_packet.c
+@@ -4,9 +4,11 @@
+ // serializes its own AMF0 values and hands the byte ranges over, and AVM2's
+ // NetConnection will do the same.
+ 
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include <amf_lso.h>
+ #include <amf_packet.h>
+ 
+ void amf_buf_init(AmfBuf* b)
+@@ -178,3 +180,200 @@ int amf_packet_parse(const unsigned char* p, size_t n,
+ 	}
+ 	return r.bad ? 0 : 1;
+ }
++
++// ------------------------------------------------------------------
++// Local shared objects: .sol container, storage key, harness store
++// (see amf_lso.h)
++// ------------------------------------------------------------------
++
++static const unsigned char LSO_SIGNATURE[10] =
++	{ 'T', 'C', 'S', 'O', 0x00, 0x04, 0x00, 0x00, 0x00, 0x00 };
++
++static const char* lso_leaf_name(const char* name)
++{
++	const char* slash = strrchr(name, '/');
++	return (slash != NULL) ? slash + 1 : name;
++}
++
++size_t amf_lso_file_size(const char* name, size_t body_len)
++{
++	// marker + length + signature + name + padding + format
++	return 2 + 4 + sizeof(LSO_SIGNATURE) + 2 + strlen(lso_leaf_name(name))
++	       + 3 + 1 + body_len;
++}
++
++unsigned char* amf_lso_build(const char* name, int format,
++                             const unsigned char* body, size_t body_len,
++                             size_t* out_len)
++{
++	const char* leaf = lso_leaf_name(name);
++	static const unsigned char pad[3] = { 0, 0, 0 };
++	AmfBuf b;
++	amf_buf_init(&b);
++	amf_buf_u16be(&b, 0x00BF);
++	amf_buf_u32be(&b, (unsigned long) (amf_lso_file_size(name, body_len) - 6));
++	amf_buf_put(&b, LSO_SIGNATURE, sizeof(LSO_SIGNATURE));
++	amf_buf_short_str(&b, leaf, strlen(leaf));
++	amf_buf_put(&b, pad, sizeof(pad));
++	amf_buf_u8(&b, (unsigned) format);
++	amf_buf_put(&b, body, body_len);
++	*out_len = b.len;
++	return b.data;
++}
++
++int amf_lso_parse(const unsigned char* p, size_t n, int* format,
++                  const unsigned char** body, size_t* body_len)
++{
++	const size_t name_at = 2 + 4 + sizeof(LSO_SIGNATURE);
++	if (p == NULL || n < name_at + 2) return 0;
++	if (p[0] != 0x00 || p[1] != 0xBF) return 0;
++	if (memcmp(p + 6, LSO_SIGNATURE, sizeof(LSO_SIGNATURE)) != 0) return 0;
++	size_t name_len = ((size_t) p[name_at] << 8) | p[name_at + 1];
++	size_t pos = name_at + 2 + name_len;
++	if (pos + 4 > n) return 0;
++	if (p[pos] != 0 || p[pos + 1] != 0 || p[pos + 2] != 0) return 0;
++	int fmt = p[pos + 3];
++	if (fmt != AMF_LSO_FORMAT_AMF0 && fmt != AMF_LSO_FORMAT_AMF3) return 0;
++	*format = fmt;
++	*body = p + pos + 4;
++	*body_len = n - (pos + 4);
++	return 1;
++}
++
++// Port of Ruffle core/src/shared_object.rs::local_shared_object_key. Rejects:
++// invalid name characters, an empty localPath, a localPath that is not a
++// '/'-bounded prefix of the SWF path, secure from a non-https movie, and any
++// path segment starting with '.'.
++int amf_so_full_key(const char* url, const char* name, const char* local_path,
++                    int secure, int split_localhost, char* out, size_t out_cap)
++{
++	if (strpbrk(name, "~%&\\;:\"',<>?# ") != NULL) return 0;
++	const char* sep = strstr(url, "://");
++	if (sep == NULL) return 0;
++	size_t scheme_len = (size_t) (sep - url);
++	int is_file = scheme_len == 4 && strncmp(url, "file", 4) == 0;
++	int is_https = scheme_len == 5 && strncmp(url, "https", 5) == 0;
++	if (secure && !is_https) return 0;
++	const char* auth = sep + 3;
++	const char* path = auth + strcspn(auth, "/?#");
++	char host[256];
++	snprintf(host, sizeof(host), "%.*s", (int) (path - auth), auth);
++	{
++		// Strip userinfo and port from the authority (url::Url::host_str).
++		char* at = strrchr(host, '@');
++		if (at != NULL) memmove(host, at + 1, strlen(at + 1) + 1);
++		char* colon = strchr(host, ':');
++		if (colon != NULL) *colon = '\0';
++	}
++	size_t plen = strcspn(path, "?#");
++	// Remove leading/trailing slashes.
++	if (plen > 0 && path[0] == '/') { path++; plen--; }
++	if (plen > 0 && path[plen - 1] == '/') plen--;
++	if (is_file)
++	{
++		// Drop a Windows drive letter ("C:/..."), as Ruffle does.
++		if (plen >= 3 && path[1] == ':' && path[2] == '/') { path += 3; plen -= 3; }
++		snprintf(host, sizeof(host), "localhost");
++	}
++	else if (split_localhost && strcmp(host, "localhost") == 0)
++	{
++		snprintf(host, sizeof(host), "#localhost");
++	}
++	const char* lp = path;
++	size_t lplen = plen;
++	if (local_path != NULL)
++	{
++		lp = local_path;
++		lplen = strlen(local_path);
++		if (lplen == 0) return 0;
++		if (lp[lplen - 1] == '/') lplen--;
++		if (lplen > 0 && lp[0] == '/') { lp++; lplen--; }
++		int ok = lplen <= plen && strncmp(path, lp, lplen) == 0
++			&& (lplen == 0 || lplen == plen || path[lplen] == '/');
++		if (!ok) return 0;
++	}
++	int n = snprintf(out, out_cap, "%s/%.*s/%s%s", host, (int) lplen, lp,
++	                 strchr(name, '/') != NULL ? "#" : "", name);
++	if (n < 0 || (size_t) n >= out_cap) return 0;
++	// No path segment may start with '.' (blocks "..").
++	for (const char* s = out; s != NULL; s = strchr(s, '/'))
++	{
++		if (*s == '/') s++;
++		if (*s == '.') return 0;
++	}
++	return 1;
++}
++
++#ifdef __EMSCRIPTEN__
++int amf_so_store_enabled(void) { return 0; }
++unsigned char* amf_so_store_load(const char* key, size_t* out_len)
++{
++	(void) key; *out_len = 0; return NULL;
++}
++int amf_so_store_put(const char* key, const unsigned char* bytes, size_t len)
++{
++	(void) key; (void) bytes; (void) len; return 0;
++}
++void amf_so_store_remove(const char* key) { (void) key; }
++#else
++// Path of `key`'s file, or 0 (no store, or a key too long for one file name).
++// verify_output.py so_store_filename() spells the same encoding.
++static int so_store_path(const char* key, char* out, size_t cap)
++{
++	const char* dir = getenv("SWF_SO_STORE_DIR");
++	if (dir == NULL || dir[0] == '\0') return 0;
++	int n = snprintf(out, cap, "%s/", dir);
++	if (n < 0 || (size_t) n >= cap) return 0;
++	size_t pos = (size_t) n;
++	size_t leaf_at = pos;
++	for (const unsigned char* s = (const unsigned char*) key; *s; s++)
++	{
++		int plain = (*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z')
++			|| (*s >= '0' && *s <= '9') || *s == '_' || *s == '-' || *s == '.';
++		if (pos + 4 > cap || pos - leaf_at > 250) return 0;
++		if (plain) out[pos++] = (char) *s;
++		else pos += (size_t) snprintf(out + pos, cap - pos, "%%%02X", *s);
++	}
++	out[pos] = '\0';
++	return pos > leaf_at;
++}
++
++int amf_so_store_enabled(void)
++{
++	const char* dir = getenv("SWF_SO_STORE_DIR");
++	return dir != NULL && dir[0] != '\0';
++}
++
++unsigned char* amf_so_store_load(const char* key, size_t* out_len)
++{
++	*out_len = 0;
++	char path[2048];
++	if (!so_store_path(key, path, sizeof(path))) return NULL;
++	FILE* f = fopen(path, "rb");
++	if (f == NULL) return NULL;
++	AmfBuf b;
++	amf_buf_init(&b);
++	char chunk[4096];
++	size_t got;
++	while ((got = fread(chunk, 1, sizeof(chunk), f)) > 0) amf_buf_put(&b, chunk, got);
++	fclose(f);
++	*out_len = b.len;
++	return b.data;
++}
++
++int amf_so_store_put(const char* key, const unsigned char* bytes, size_t len)
++{
++	char path[2048];
++	if (!so_store_path(key, path, sizeof(path))) return 0;
++	FILE* f = fopen(path, "wb");
++	if (f == NULL) return 0;
++	size_t put = fwrite(bytes, 1, len, f);
++	return (fclose(f) == 0) && put == len;
++}
++
++void amf_so_store_remove(const char* key)
++{
++	char path[2048];
++	if (so_store_path(key, path, sizeof(path))) remove(path);
++}
++#endif
+diff --git a/SWFModernRuntime/src/avm2/avm2_amf.c b/SWFModernRuntime/src/avm2/avm2_amf.c
+index 40a5ce7c..9085590b 100644
+--- a/SWFModernRuntime/src/avm2/avm2_amf.c
++++ b/SWFModernRuntime/src/avm2/avm2_amf.c
+@@ -42,6 +42,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include <amf_lso.h>
+ #include <avm2/avm2_class.h>
+ #include <avm2/avm2_e4x.h>
+ #include <avm2/avm2_error.h>
+@@ -1975,10 +1976,10 @@ static Avm2Value net_get_class_by_alias(Avm2Activation* act)
+ 
+ // ---------------------------------------------------------------------------
+ // flash.net.SharedObject (Stage 10). Minimal in-process model: getLocal(name)
+-// returns a per-name SharedObject whose `data` is a dynamic Object. Persistence
+-// to a .sol file + AMF `size` accounting are NOT modeled (the full shared_object
+-// test needs the two-run .sol harness); flush reports "flushed" so the common
+-// getLocal/data/flush path works (shared_object_no_root).
++// returns a per-name SharedObject whose `data` is a dynamic Object. `size` is the
++// length of the .sol file flush() would write. The test harness's store
++// (amf_lso.h, SWF_SO_STORE_DIR) is the only place .sol files are read or
++// written; without it flush() only reports "flushed" (shared_object_no_root).
+ //
+ // HOST HOOK (browser wasm only): when the page installs
+ // Module.swfSharedObjectHost = { load, store }, persistence goes through it:
+@@ -2214,75 +2215,91 @@ static void so_store_entry(Avm2Context* ctx, SoCacheEntry* e)
+ }
+ #endif
+ 
+-// Port of Ruffle core/src/shared_object.rs::local_shared_object_key: the
+-// storage key "host/localPath/name" for getLocal(name, localPath, secure)
+-// from the root movie's URL, or 0 when Flash can't create the shared object
+-// (getLocal then throws #2134). Rejects: invalid name characters, an empty
+-// localPath, a localPath that is not a '/'-bounded prefix of the SWF path,
+-// secure=true from a non-https movie, and any path segment starting with '.'.
+ static Avm2Value so_get_or_create(Avm2Context* ctx, const Avm2String* name);
+ static Avm2Value so_get_or_create_hooked(Avm2Context* ctx, const Avm2String* name,
+                                          const char* as_name, const char* as_path);
+ 
++// Storage key "host/localPath/name" from the root movie's URL, or 0 when Flash
++// can't create the shared object (getLocal then throws #2134).
+ static int so_full_key(const char* name, const char* local_path, int secure,
+                        char* out, size_t out_cap)
+ {
+-	if (strpbrk(name, "~%&\\;:\"',<>?# ") != NULL) return 0;
+ #ifdef SWF_URL
+ 	const char* url = SWF_URL;
+ #else
+ 	const char* url = "file:///test.swf";
+ #endif
+-	const char* sep = strstr(url, "://");
+-	if (sep == NULL) return 0;
+-	size_t scheme_len = (size_t) (sep - url);
+-	int is_file = scheme_len == 4 && strncmp(url, "file", 4) == 0;
+-	int is_https = scheme_len == 5 && strncmp(url, "https", 5) == 0;
+-	if (secure && !is_https) return 0;
+-	const char* auth = sep + 3;
+-	const char* path = auth + strcspn(auth, "/?#");
+-	char host[256];
+-	snprintf(host, sizeof(host), "%.*s", (int) (path - auth), auth);
+-	{
+-		// Strip userinfo and port from the authority (url::Url::host_str).
+-		char* at = strrchr(host, '@');
+-		if (at != NULL) memmove(host, at + 1, strlen(at + 1) + 1);
+-		char* colon = strchr(host, ':');
+-		if (colon != NULL) *colon = '\0';
+-	}
+-	size_t plen = strcspn(path, "?#");
+-	// Remove leading/trailing slashes.
+-	if (plen > 0 && path[0] == '/') { path++; plen--; }
+-	if (plen > 0 && path[plen - 1] == '/') plen--;
+-	if (is_file)
+-	{
+-		// Drop a Windows drive letter ("C:/..."), as Ruffle does.
+-		if (plen >= 3 && path[1] == ':' && path[2] == '/') { path += 3; plen -= 3; }
+-		snprintf(host, sizeof(host), "localhost");
+-	}
+-	const char* lp = path;
+-	size_t lplen = plen;
+-	if (local_path != NULL)
+-	{
+-		lp = local_path;
+-		lplen = strlen(local_path);
+-		if (lplen == 0) return 0;
+-		if (lp[lplen - 1] == '/') lplen--;
+-		if (lplen > 0 && lp[0] == '/') { lp++; lplen--; }
+-		int ok = lplen <= plen && strncmp(path, lp, lplen) == 0
+-			&& (lplen == 0 || lplen == plen || path[lplen] == '/');
+-		if (!ok) return 0;
+-	}
+-	int n = snprintf(out, out_cap, "%s/%.*s/%s%s", host, (int) lplen, lp,
+-	                 strchr(name, '/') != NULL ? "#" : "", name);
+-	if (n < 0 || (size_t) n >= out_cap) return 0;
+-	// No path segment may start with '.' (blocks "..").
+-	for (const char* s = out; s != NULL; s = strchr(s, '/'))
+-	{
+-		if (*s == '/') s++;
+-		if (*s == '.') return 0;
++	// The browser host hook is handed this key and pages persist under it, so
++	// that build keeps the plain "localhost" spelling it has always had.
++#ifdef SO_HOST_HOOK
++	int split_localhost = 0;
++#else
++	int split_localhost = 1;
++#endif
++	return amf_so_full_key(url, name, local_path, secure, split_localhost, out, out_cap);
++}
++
++static const char* so_key_of(Avm2Object* obj)
++{
++	for (uint32_t i = 0; i < g_so_cache_count; i++)
++		if (g_so_cache[i].obj == obj) return g_so_cache[i].name;
++	return "";
++}
++
++// The AMF3 body of a .sol file: { name, value, 00 } per enumerable property,
++// functions skipped, one reference-table set for the whole body (Ruffle
++// shared_object.rs new_lso + flash-lso amf3 write_body). malloc'd.
++static unsigned char* so_write_lso_body(Avm2Context* ctx, Avm2Object* data, size_t* out_len)
++{
++	Amf3Wr w;
++	memset(&w, 0, sizeof(w));
++	w.ctx = ctx;
++	w.out.ctx = ctx;
++	for (uint32_t i = avm2_object_next_enumerant(data, 0); i != 0;
++	     i = avm2_object_next_enumerant(data, i))
++	{
++		Avm2Value val = avm2_object_enumerant_value(ctx, data, i);
++		if (value_is_function(val)) continue;
++		const Avm2String* k = avm2_coerce_to_string(ctx, avm2_object_enumerant_name(ctx, data, i));
++		w3_str(&w, k->utf8, k->len);
++		w3_value(&w, val);
++		buf_u8(&w.out, 0);
+ 	}
+-	return 1;
++	return amf_copy_out(&w, out_len);
++}
++
++// Fill a fresh `data` from a stored .sol file. A file that does not decode
++// leaves 0, and the caller starts from an empty object (as Ruffle does).
++static int so_read_lso_into(Avm2Context* ctx, Avm2Object* data,
++                            const unsigned char* bytes, size_t n)
++{
++	int format = 0;
++	const unsigned char* body = NULL;
++	size_t body_len = 0;
++	if (!amf_lso_parse(bytes, n, &format, &body, &body_len)) return 0;
++	volatile int ok = 0;
++	Rd r;
++	memset(&r, 0, sizeof(r));
++	r.ctx = ctx;
++	r.p = body;
++	r.n = (uint32_t) body_len;
++	Avm2TryFrame tf;
++	avm2_try_push_catch_all_silent(ctx, &tf);
++	if (setjmp(tf.jb) == 0)
++	{
++		while (r.pos < r.n)
++		{
++			int amf3 = format == AMF_LSO_FORMAT_AMF3;
++			const Avm2String* k = amf3 ? rd3_str(&r) : rd0_short_str(&r);
++			Avm2Value v = amf3 ? rd3_value(&r) : rd0_value(&r);
++			if (rd_u8(&r) != 0) rd_fail(&r);
++			avm2_set_public_property(ctx, avm2_object_value(data), k->utf8, k->len, v);
++		}
++		ok = 1;
++	}
++	avm2_try_pop_frame(&tf);
++	amf_rd_free(&r);
++	return ok;
+ }
+ 
+ static Avm2Value so_get_local(Avm2Activation* act)
+@@ -2360,6 +2377,14 @@ static Avm2Value so_get_or_create_hooked(Avm2Context* ctx, const Avm2String* nam
+ 		g_so_cache[g_so_cache_count].as_name = so_strdup(ctx, as_name);
+ 		g_so_cache[g_so_cache_count].as_path = so_strdup(ctx, as_path);
+ 		g_so_cache_count++;
++		if (as_name != NULL && ext != NULL && amf_so_store_enabled())
++		{
++			size_t n = 0;
++			unsigned char* b = amf_so_store_load(copy, &n);
++			if (b != NULL && !so_read_lso_into(ctx, ext->data, b, n))
++				ext->data = so_new_data(ctx);
++			free(b);
++		}
+ #ifdef SO_HOST_HOOK
+ 		// First getLocal of this key in the page's life: ask the host once.
+ 		// (Later getLocals — including after clear() — hit the cache above.)
+@@ -2386,14 +2411,39 @@ static Avm2Value so_get_data(Avm2Activation* act)
+ 	return avm2_object_value(ext->data);
+ }
+ 
++// The byte length of the .sol file flush() would write; 0 when there is
++// nothing to save.
+ static Avm2Value so_get_size(Avm2Activation* act)
+ {
+-	(void) act;
+-	return avm2_uint_value(0);
++	Avm2Object* self = this_obj_amf(act);
++	Avm2SharedObjectExt* ext = so_ext_of(act->ctx, self);
++	if (ext == NULL || ext->data == NULL) return avm2_uint_value(0);
++	size_t body_len = 0;
++	free(so_write_lso_body(act->ctx, ext->data, &body_len));
++	if (body_len == 0) return avm2_uint_value(0);
++	return avm2_uint_value((uint32_t) amf_lso_file_size(so_key_of(self), body_len));
++}
++
++// flush() into the harness store. Flash writes no file for an empty object.
++static void so_store_flush(Avm2Context* ctx, Avm2Object* self)
++{
++	Avm2SharedObjectExt* ext = so_ext_of(ctx, self);
++	const char* key = so_key_of(self);
++	if (ext == NULL || ext->data == NULL || key[0] == '\0') return;
++	size_t body_len = 0, n = 0;
++	unsigned char* body = so_write_lso_body(ctx, ext->data, &body_len);
++	if (body_len > 0)
++	{
++		unsigned char* file = amf_lso_build(key, AMF_LSO_FORMAT_AMF3, body, body_len, &n);
++		amf_so_store_put(key, file, n);
++		free(file);
++	}
++	free(body);
+ }
+ 
+ static Avm2Value so_flush(Avm2Activation* act)
+ {
++	if (amf_so_store_enabled()) so_store_flush(act->ctx, this_obj_amf(act));
+ #ifdef SO_HOST_HOOK
+ 	if (so_ext_of(act->ctx, this_obj_amf(act)) != NULL && so_host_present())
+ 	{
+@@ -2409,6 +2459,8 @@ static Avm2Value so_clear(Avm2Activation* act)
+ {
+ 	Avm2SharedObjectExt* ext = so_ext_of(act->ctx, this_obj_amf(act));
+ 	if (ext != NULL) ext->data = so_new_data(act->ctx);
++	if (ext != NULL && amf_so_store_enabled())
++		amf_so_store_remove(so_key_of(this_obj_amf(act)));
+ #ifdef SO_HOST_HOOK
+ 	if (ext != NULL && so_host_present())
+ 	{
+diff --git a/SWFRecompDocs/plans/variant-grading.md b/SWFRecompDocs/plans/variant-grading.md
+index 0643f599..6eeb6086 100644
+--- a/SWFRecompDocs/plans/variant-grading.md
++++ b/SWFRecompDocs/plans/variant-grading.md
+@@ -140,3 +140,23 @@ A bare-name prefix match also mislabelled a from_avmplus test whose directory na
+ (`ecma3/Boolean/e15_6_4`). Both are fixed. `RUFFLE_COMPARISON.md` was then regenerated from the merged JSONs in a clean `git worktree` at
+ HEAD, which has no untracked `_results` dirs or stale mirrors, and committed (`6b6cd147b`). That makes a CI re-run
+ unnecessary when only a generator failed; a republish run that had been started was cancelled.
++
++## Named sets: shared objects and the AIR runtime (2026-12-23)
++
++A third kind of set is graded per variant: subtests that differ by their shared objects (`initialize` starts with an
++empty storage and saves; `reload` starts from the saved `.sol`) or by `player_options.runtime`. It qualifies when
++there are two or more subtests, every one has an `output_path`, and any of them has `shared_objects` or a `runtime`.
++None carries a version, so the bare row keeps grading the first one (`initialize`, `flash`), as before. It adds 10 rows:
++
++- avm1 `__reload`: `shared_object`, `shared_object_self_ref`, `shared_object_serialize_xml_node_unsupported`, and
++  `shared_object_deserialize_amf0_` + `date_constructor_fallbacks`, `date_lookup_without_date`,
++  `native_date_constructor_declines`, `native_date_without_constructor`, `strict_array_date_detection`
++- avm2 `__reload`: `shared_object`
++- avm1 `system_capabilities_player_type__air`, built with `-DSWF_RUNTIME_AIR=1`
++
++`[shared_objects."KEY"]` in `test.toml`, at the top level or in a subtest, works for every row, not only these. The
++harness makes a storage directory per run and hands it to the runtime as `SWF_SO_STORE_DIR`
++(`SWFModernRuntime/include/amf_lso.h`). `load = "X"` puts `X.sol` there before the run. `expected = "X"` compares what
++the run left there with `X.sol`. **That comparison is report-only.** It is stored in the row's `shared_objects` field
++(`match`, `ruffle_match`, `mismatch` with sizes and first differing offset, `missing`, `no_fixture`) and does not change
++the row's status, which is still the trace comparison: no summary or diff tool has a status for "trace right, file wrong".
+diff --git a/ruffle-tests/verify_output.py b/ruffle-tests/verify_output.py
+index a61964aa..5d1004a7 100644
+--- a/ruffle-tests/verify_output.py
++++ b/ruffle-tests/verify_output.py
+@@ -533,6 +533,11 @@ def resolve_expected_filename(test_dir, suffix_override=None):
+ # meaning the same thing; each further variant is its own row
+ # `<test>__<variant>` (the `__` join the image axis already uses for its
+ # `<subtest>__<cmp>` split), graded against that variant's `output_path`.
++# A third kind (s31 w1-shared-objects):
++#   * named sets, where the subtests differ by preloaded/expected shared objects
++#     (`initialize` writes a .sol, `reload` starts from it) or by
++#     `player_options.runtime` (AIR). Every subtest must have an output_path.
++#     No versions, so the bare row stays the FIRST one (`initialize`, `flash`).
+ # Two variants may share an output_path (gnash `output.fp9-14.txt`): they are
+ # still separate rows, as Ruffle runs them separately.
+ ALLOW_NETWORKING_LEVELS = {"all": 0, "internal": 1, "none": 2}
+@@ -547,11 +552,17 @@ def _subtest_version(v):
+     return int(ver) if isinstance(ver, (int, float)) else None
+ 
+ 
++def _subtest_runtime(v):
++    po = v.get("player_options")
++    return po.get("runtime") if isinstance(po, dict) else None
++
++
+ def graded_variants(test_dir):
+     """[{name, output_path, level, version}] for a test whose `[subtests]` set
+-    is graded per variant (allow_networking or player-version sets, see
++    is graded per variant (allow_networking, player-version or named sets, see
+     above), in test.toml order; [] otherwise. `level` is the ALLOW_NETWORKING
+-    level or None; `version` the player version or None."""
++    level or None; `version` the player version or None. Named sets add `air`
++    and `shared_objects`."""
+     toml_path = test_dir / "test.toml"
+     if not toml_path.is_file():
+         return []
+@@ -581,6 +592,14 @@ def graded_variants(test_dir):
+         return net
+     if len(subs) >= 2 and len(ver) == len(subs):
+         return ver
++    if (len(subs) >= 2 and len(subs) == len(subtests)
++            and any(isinstance(v.get("shared_objects"), dict)
++                    or _subtest_runtime(v) for _, v in subs)):
++        return [{"name": n, "output_path": v["output_path"],
++                 "level": None, "version": None,
++                 "air": _subtest_runtime(v) == "AIR",
++                 "shared_objects": v.get("shared_objects") or {}}
++                for n, v in subs]
+     return []
+ 
+ 
+@@ -641,7 +660,7 @@ def current_row_variant(test_dir):
+ 
+ def variant_defines(test_dir):
+     """-D flags for the graded variant's player_options (networking level,
+-    player version)."""
++    player version, AIR runtime)."""
+     v = current_row_variant(test_dir)
+     out = []
+     if v is None:
+@@ -650,9 +669,89 @@ def variant_defines(test_dir):
+         out.append(f"-DALLOW_NETWORKING={v['level']}")
+     if v.get("version") is not None:
+         out.append(f"-DPLAYER_VERSION={v['version']}")
++    if v.get("air"):
++        out.append("-DSWF_RUNTIME_AIR=1")
+     return out
+ 
+ 
++# --- Shared objects -------------------------------------------------------
++# `[shared_objects."<storage key>"]` (top level, or inside a subtest) names .sol
++# files in the test dir: `load` is put in the player's storage before the run,
++# `expected` is what the run should leave there. The storage is a directory in
++# the build dir, handed to the runtime as SWF_SO_STORE_DIR (amf_lso.h).
++# `expected` is REPORT-ONLY: the verdict goes in the row's `shared_objects`
++# field and never changes its status, which stays the trace comparison.
++
++def row_shared_objects(test_dir):
++    """{storage key: {load, expected}} for the row now running."""
++    toml_path = test_dir / "test.toml"
++    if not toml_path.is_file():
++        return {}
++    try:
++        with open(toml_path, "rb") as f:
++            base = tomllib.load(f).get("shared_objects")
++    except Exception:
++        return {}
++    out = {}
++    variant = current_row_variant(test_dir) or {}
++    for table in (base, variant.get("shared_objects")):
++        if isinstance(table, dict):
++            for key, cfg in table.items():
++                if isinstance(cfg, dict):
++                    out.setdefault(key, {}).update(cfg)
++    return out
++
++
++def so_store_filename(key):
++    """File name of a storage key; amf_packet.c so_store_path() must agree."""
++    return re.sub(rb"[^A-Za-z0-9_.-]", lambda m: b"%%%02X" % m.group()[0],
++                  key.encode("utf-8")).decode("ascii")
++
++
++def prepare_so_store(test_dir, store, shared_objects):
++    """Create the run's storage directory with its `load` files in place."""
++    shutil.rmtree(store, ignore_errors=True)  # SWF_KEEP_BUILD_DIR reuses the dir
++    store.mkdir()
++    for key, cfg in shared_objects.items():
++        if cfg.get("load"):
++            shutil.copyfile(test_dir / f"{cfg['load']}.sol",
++                            store / so_store_filename(key))
++
++
++def check_so_store(test_dir, store, shared_objects):
++    """{key: {status, ...}} comparing the storage with each `expected` file.
++    status: match | ruffle_match (equals Ruffle's own `<name>.ruffle.sol`) |
++    mismatch (with both lengths and the first differing offset) | missing |
++    no_fixture. `nondeterministic = true` means Flash's file varies between
++    runs and only Ruffle's is shipped, so that one is compared."""
++    report = {}
++    for key, cfg in shared_objects.items():
++        if not cfg.get("expected"):
++            continue
++        ruffle = test_dir / f"{cfg['expected']}.ruffle.sol"
++        want_path = (ruffle if cfg.get("nondeterministic")
++                     else test_dir / f"{cfg['expected']}.sol")
++        if not want_path.is_file():
++            report[key] = {"status": "no_fixture"}
++            continue
++        want = want_path.read_bytes()
++        actual_path = store / so_store_filename(key)
++        if not actual_path.exists():
++            report[key] = {"status": "missing", "expected_size": len(want)}
++            continue
++        got = actual_path.read_bytes()
++        if got == want:
++            report[key] = {"status": "ruffle_match" if want_path == ruffle else "match"}
++        elif ruffle.is_file() and got == ruffle.read_bytes():
++            report[key] = {"status": "ruffle_match"}
++        else:
++            first = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b),
++                         min(len(got), len(want)))
++            report[key] = {"status": "mismatch", "size": len(got),
++                           "expected_size": len(want), "first_diff": first}
++    return report
++
++
+ # Platform the per-check `filter` expressions are evaluated against. Ruffle
+ # evaluates them against the host's `std::env::consts` (OS/ARCH/FAMILY); our
+ # grading platform is CI's Linux x86_64 (lavapipe), and pinning it keeps a
+@@ -5067,6 +5166,11 @@ def main():
+                 socket_script = build_dir / "socket_script.txt"
+                 preprocess_socket_json(socket_json, socket_script)
+                 run_env["SWF_SOCKET_SCRIPT"] = str(socket_script)
++            shared_objects = row_shared_objects(test_dir)
++            so_store = build_dir / "so_store"
++            if shared_objects:
++                prepare_so_store(test_dir, so_store, shared_objects)
++                run_env["SWF_SO_STORE_DIR"] = str(so_store)
+             if has_image_cmps and args.uses_dawn:
+                 triggers = []
+                 main_msaa = get_msaa_samples(test_dir)
+@@ -5089,6 +5193,13 @@ def main():
+             raw_output, rc, run_stderr = run_binary(build_dir, event_file=event_file,
+                                                     extra_env=run_env if run_env else None)
+             phase_times["run"] = round(time.perf_counter() - _t, 3)
++            if shared_objects:
++                so_report = check_so_store(test_dir, so_store, shared_objects)
++                if so_report:
++                    entry["shared_objects"] = so_report
++                    if args.verbose:
++                        for _key, _r in so_report.items():
++                            print(f"[shared object {_key}: {json.dumps(_r)}]", end=" ")
+             if (raw_output is not None and has_image_cmps and args.uses_dawn
+                     and not args.wasm):
+                 _rerun_subtest_variants(test_dir, num_frames, build_dir, args,
