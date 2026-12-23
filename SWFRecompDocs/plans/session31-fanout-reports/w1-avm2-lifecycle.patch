@@ -1,0 +1,1413 @@
+diff --git a/SWFModernRuntime/include/avm2/avm2_filters.h b/SWFModernRuntime/include/avm2/avm2_filters.h
+index 1cc74e62..67279992 100644
+--- a/SWFModernRuntime/include/avm2/avm2_filters.h
++++ b/SWFModernRuntime/include/avm2/avm2_filters.h
+@@ -47,6 +47,12 @@ typedef struct Avm2FilterVal
+ 	int32_t blur_x, blur_y;             // Fixed16
+ 	int32_t angle, distance;            // Fixed16 (radians / pixels)
+ 	int16_t strength;                   // Fixed8
++	// A script-set filter reads back the angle it was given, in degrees; only
++	// a tag-authored one reads back its Fixed16 radians (Flash:
++	// avm2/gradient_values_readback "angle: 45" against
++	// avm2/gradient_bevel_filter's 44.999253346524966).
++	uint8_t has_angle_deg;
++	double angle_deg;
+ 	uint8_t quality;                    // passes, 0..15
+ 	uint8_t inner, knockout, on_top, hide_object;
+ 	uint32_t color;  uint8_t alpha;     // shadow / glow / convolution default
+diff --git a/SWFModernRuntime/include/avm2/avm2_globals.h b/SWFModernRuntime/include/avm2/avm2_globals.h
+index 57ea238d..0d707f9b 100644
+--- a/SWFModernRuntime/include/avm2/avm2_globals.h
++++ b/SWFModernRuntime/include/avm2/avm2_globals.h
+@@ -725,6 +725,11 @@ typedef struct Avm2DisplayObjectExt
+ 	// `__blendShader` dyn slot). blend_mode_id stays 0 for it; the render walk
+ 	// takes the CPU PixelBender arm (avm2_render_blend_shader) instead.
+ 	uint8_t blend_shader_on;
++
++	// 1 while a SWF<=9 goto run during the Construct walk waits for the end of
++	// the phase to construct the children it placed (swf9_construct_goto_push).
++	uint8_t swf9_goto_construct_queued;
++	uint8_t nested_script_pass;
+ } Avm2DisplayObjectExt;
+ 
+ // Compatibility alias: MovieClip state is the shared display ext.
+diff --git a/SWFModernRuntime/include/avm2/avm2_ops.h b/SWFModernRuntime/include/avm2/avm2_ops.h
+index e3136b9f..57eeb804 100644
+--- a/SWFModernRuntime/include/avm2/avm2_ops.h
++++ b/SWFModernRuntime/include/avm2/avm2_ops.h
+@@ -763,6 +763,9 @@ _Noreturn void avm2_op_throw(Avm2Activation* act, Avm2Value v);
+ _Noreturn void avm2_unimplemented_op(Avm2Activation* act, const char* op_name, uint32_t op_index);
+ // VerifyError bodies throw a catchable VerifyError (verify_* tests).
+ _Noreturn void avm2_verify_error_body(Avm2Activation* act, const char* message);
++// Same, for the stub that stands in for a whole ABC the parser rejected.
++_Noreturn void avm2_abc_load_error_body(Avm2Activation* act, const char* message);
++extern int g_avm2_abc_rejected;
+ _Noreturn void avm2_fatal(const char* fmt, ...);
+ 
+ #endif // AVM2_OPS_H
+diff --git a/SWFModernRuntime/src/avm2/avm2_array.c b/SWFModernRuntime/src/avm2/avm2_array.c
+index 9db3f878..bbec2b1a 100644
+--- a/SWFModernRuntime/src/avm2/avm2_array.c
++++ b/SWFModernRuntime/src/avm2/avm2_array.c
+@@ -43,6 +43,20 @@ static Avm2Value arg_or_undef(Avm2Activation* act, uint32_t i)
+ // the same generic paths apply to writes too, which cannot create a property
+ // on a sealed object: #1056. That is the "sealed" column of _swf13.
+ 
++// The length avmplus's generic Array code sees: `uint(o.length)`, a property
++// read, so a subclass's own `length` getter decides it
++// (from_avmplus as3/Array/bug_535446). A plain Array takes the fast arm.
++static uint32_t array_visible_length(Avm2Context* ctx, Avm2Object* arr)
++{
++	uint32_t own = avm2_array_ext(arr)->length;
++	Avm2Class* base = ctx->builtins.array_class;
++	if (arr->cls == NULL || arr->cls == base || arr->vtable == NULL) return own;
++	const Avm2PropEntry* e = avm2_vtable_find_public(arr->vtable, "length", 6);
++	if (e == NULL || e->defining_class == NULL || e->defining_class == base) return own;
++	return avm2_coerce_to_u32(ctx, avm2_get_public_property(ctx,
++		avm2_object_value(arr), "length", 6, NULL));
++}
++
+ // A sealed `extends Array` receiver, and only that: an unrelated sealed
+ // builtin borrowing an Array method through .call() keeps the pre-existing
+ // neutral-return behaviour (as3/Array/length_mods runs
+@@ -176,7 +190,7 @@ static const Avm2String* array_join_inner(Avm2Context* ctx, Avm2Object* arr,
+                                           const Avm2String* sep)
+ {
+ 	Avm2ArrayExt* ext = avm2_array_ext(arr);
+-	uint32_t n = ext->length;
++	uint32_t n = array_visible_length(ctx, arr);
+ 	if (n > ARRAY_JOIN_MAX_LEN) n = ext->dense_len;
+ 	const Avm2String* out = avm2_string_from_literal(ctx, "");
+ 	for (uint32_t i = 0; i < n; i++)
+@@ -379,19 +393,28 @@ static Avm2Value array_reverse(Avm2Activation* act)
+ 	return act->this_val;
+ }
+ 
++// Append `src`'s elements, holes included, up to its visible length.
++static void concat_append(Avm2Context* ctx, Avm2Object* out, Avm2Object* src)
++{
++	uint32_t n = array_visible_length(ctx, src);
++	Avm2ArrayExt* ext = avm2_array_ext(src);
++	uint32_t dense = ext->dense_len;
++	// Only an overridden getter makes the visible length differ from storage
++	// on purpose; plain (possibly sparse) arrays keep the storage walk.
++	if (n == ext->length || n > ARRAY_JOIN_MAX_LEN) n = dense;
++	Avm2Value hole = { AVM2_VALUE_HOLE, 0, { 0 } };
++	for (uint32_t i = 0; i < n; i++)
++	{
++		avm2_array_push(ctx, out, i < dense ? ext->elems[i] : hole);
++	}
++}
++
+ static Avm2Value array_concat(Avm2Activation* act)
+ {
+ 	Avm2Context* ctx = act->ctx;
+ 	Avm2Object* out = avm2_array_new(ctx, 0);
+ 	Avm2Object* arr = this_array(act);
+-	if (arr != NULL)
+-	{
+-		Avm2ArrayExt* ext = avm2_array_ext(arr);
+-		for (uint32_t i = 0; i < ext->dense_len; i++)
+-		{
+-			avm2_array_push(ctx, out, ext->elems[i]);
+-		}
+-	}
++	if (arr != NULL) concat_append(ctx, out, arr);
+ 	for (uint32_t a = 0; a < act->argc; a++)
+ 	{
+ 		Avm2Value v = act->args[a];
+@@ -399,10 +422,7 @@ static Avm2Value array_concat(Avm2Activation* act)
+ 			? avm2_array_ext(v.u.obj) : NULL;
+ 		if (aext != NULL)
+ 		{
+-			for (uint32_t i = 0; i < aext->dense_len; i++)
+-			{
+-				avm2_array_push(ctx, out, aext->elems[i]);
+-			}
++			concat_append(ctx, out, v.u.obj);
+ 		}
+ 		else
+ 		{
+@@ -444,6 +464,13 @@ static Avm2Value array_splice(Avm2Activation* act)
+ 	}
+ 	if (act->argc == 0) return avm2_undefined();
+ 	Avm2ArrayExt* ext = avm2_array_ext(arr);
++	// splice writes the length it read back, so an overridden getter that
++	// reports more than storage holds grows the array with holes first.
++	uint32_t seen = array_visible_length(ctx, arr);
++	if (seen > ext->length && seen <= ARRAY_JOIN_MAX_LEN)
++	{
++		avm2_array_set_length(ctx, arr, seen);
++	}
+ 	uint32_t len = ext->dense_len;
+ 	uint32_t start = wrap_index(avm2_coerce_to_number(ctx, act->args[0]), len);
+ 	uint32_t del;
+diff --git a/SWFModernRuntime/src/avm2/avm2_display.c b/SWFModernRuntime/src/avm2/avm2_display.c
+index 5620aedd..806a798d 100644
+--- a/SWFModernRuntime/src/avm2/avm2_display.c
++++ b/SWFModernRuntime/src/avm2/avm2_display.c
+@@ -283,6 +283,67 @@ static void swf9_goto_cleanup_push(Avm2Context* ctx, Avm2Object* obj,
+ 	avm2_display_mark_frame_work(ctx, obj);
+ }
+ 
++// SWF<=9 gotos run while the Construct phase walks the display list (an
++// ADDED / ADDED_TO_STAGE handler of a clip the timeline just placed). Flash
++// constructs the children of the new frames at the END of that phase, before
++// frameConstructed, in the order of the gotos and not in display-list order
++// (FP32 goldens avm2/swf_9_goto_in_added_handler{,_order},
++// _added_to_stage_handler). Ruffle constructs them when the walk reaches the
++// clip, or a frame late if it already passed it.
++static Avm2Object** g_swf9_cgoto;
++static uint32_t g_swf9_cgoto_count, g_swf9_cgoto_cap;
++static uint8_t g_swf9_cgoto_walking;  // inside the tick's Construct walk
++
++static void check_has_pending_script(Avm2DisplayObjectExt* ext);
++static void construct_frame_obj(Avm2Context* ctx, Avm2Object* obj);
++
++static void swf9_construct_goto_push(Avm2Context* ctx, Avm2Object* obj,
++                                     Avm2DisplayObjectExt* ext)
++{
++	// A clip still inside its own constructor keeps the constructor-time
++	// rules (Sprite.constructChildren owns its children).
++	if (ctx->frame_phase != PHASE_CONSTRUCT || !ext->initialized) return;
++	if (!g_swf9_cgoto_walking)
++	{
++		// frameConstructed handler: the walk is over, so only the frame
++		// script still has to be armed. The frame-script pass constructs the
++		// children right before it (swf9_construct_goto_children; FP32 golden
++		// avm2/swf_9_goto_in_frame_constructed_handler).
++		check_has_pending_script(ext);
++		return;
++	}
++	if (ext->swf9_goto_construct_queued) return;
++	if (g_swf9_cgoto_count == g_swf9_cgoto_cap)
++	{
++		uint32_t nc = g_swf9_cgoto_cap > 0 ? g_swf9_cgoto_cap * 2 : 8;
++		Avm2Object** grown = avm2_alloc(ctx, nc * sizeof(Avm2Object*));
++		if (g_swf9_cgoto_count > 0)
++			memcpy(grown, g_swf9_cgoto, g_swf9_cgoto_count * sizeof(Avm2Object*));
++		if (g_swf9_cgoto != NULL) heap_free(ctx->app, g_swf9_cgoto);
++		g_swf9_cgoto = grown;
++		g_swf9_cgoto_cap = nc;
++	}
++	g_swf9_cgoto[g_swf9_cgoto_count++] = obj;
++	ext->swf9_goto_construct_queued = 1;
++}
++
++// End of the tick's Construct walk. A constructor run here can goto another
++// clip, which joins the tail, so the bound is re-read.
++static void swf9_construct_goto_drain(Avm2Context* ctx)
++{
++	for (uint32_t i = 0; i < g_swf9_cgoto_count; i++)
++	{
++		Avm2Object* obj = g_swf9_cgoto[i];
++		Avm2DisplayObjectExt* ext = avm2_display_ext_of(ctx, obj);
++		if (ext == NULL) continue;
++		ext->swf9_goto_construct_queued = 0;
++		avm2_display_mark_frame_work(ctx, obj);
++		construct_frame_obj(ctx, obj);
++	}
++	g_swf9_cgoto_count = 0;
++	g_swf9_cgoto_walking = 0;
++}
++
+ // Class -> SymbolClass char binding (built at stage build).
+ typedef struct SymbolClassMap
+ {
+@@ -1255,6 +1316,16 @@ static Avm2Object* avm2_root_of(Avm2Context* ctx, Avm2Object* obj)
+ 	return NULL;
+ }
+ 
++// A Loader-loaded IMAGE is an AVM2 root of its own (`root` and `loaderInfo`,
++// avm2/loader_image_root) but not a movie: it has no stage-space transform and
++// no default PerspectiveProjection.
++static int is_loaded_image_root(Avm2Context* ctx, Avm2Object* obj,
++                                const Avm2DisplayObjectExt* ext)
++{
++	return ext->is_root && ext->loader_info != NULL
++	       && class_is_a(obj->cls, ctx->builtins.bitmap_class);
++}
++
+ static Avm2Object* stage_of(Avm2Context* ctx, Avm2Object* obj)
+ {
+ 	Avm2Object* node = obj;
+@@ -2436,6 +2507,7 @@ static void enter_frame_obj(Avm2Context* ctx, Avm2Object* obj)
+ {
+ 	Avm2DisplayObjectExt* ext = avm2_display_ext_of(ctx, obj);
+ 	if (ext == NULL) return;
++	ext->nested_script_pass = 0;
+ 	int skip = ext->skip_next_enter_frame;
+ 	// Children first, REVERSED render order.
+ 	for (uint32_t i = ext->render_len; i > 0; i--)
+@@ -2552,6 +2624,13 @@ static void construct_frame_obj(Avm2Context* ctx, Avm2Object* obj)
+ 			{
+ 				continue;
+ 			}
++			// Placed by a SWF<=9 goto during this walk: constructed at the end
++			// of the phase (swf9_construct_goto_drain).
++			if (cext != NULL && !cext->constructed
++			    && ext->swf9_goto_construct_queued)
++			{
++				continue;
++			}
+ 			// A child reserved for Sprite.constructChildren (placed before
+ 			// the parent's ctor) is never constructed by the catchup pass
+ 			// (movieclip_frameconstruct_skipped: the root ctor never calls
+@@ -2813,7 +2892,7 @@ static void run_frame_script_cleanup(Avm2Context* ctx)
+ {
+ 	// Ruffle's queue is a VecDeque drained with pop_front, and the drain is
+ 	// re-entrant: a queued script can run a no-op goto, and
+-	// run_inner_goto_frame CLEARS the queue (g_fs_cleanup_count = 0) and then
++	// run_inner_goto_frame EMPTIES the queue (g_fs_cleanup_count = 0) and then
+ 	// lets the inner walk push fresh entries onto it. A read index into the
+ 	// array loses those (it is already past the front), so pop from the front
+ 	// for real.
+@@ -2844,6 +2923,17 @@ void avm2_display_inner_goto_frame(Avm2Context* ctx)
+ 		return;  // caller sets skip_next_enter_frame instead
+ 	}
+ 	uint8_t old_phase = ctx->frame_phase;
++	// The nested frame's own script pass runs the clips on the cleanup queue,
++	// even one whose script was REPLACED after it already ran on this frame
++	// (FP32 golden timeline/frame_script_cleanup_replace_then_goto; Ruffle
++	// ec0cb89c2).
++	for (uint32_t i = 0; i < g_fs_cleanup_count; i++)
++	{
++		Avm2DisplayObjectExt* qe = avm2_display_ext_of(ctx, g_fs_cleanup[i]);
++		if (qe == NULL) continue;
++		qe->last_queued_script_frame = -1;
++		avm2_display_mark_frame_work(ctx, g_fs_cleanup[i]);
++	}
+ 	g_fs_cleanup_count = 0;
+ 
+ 	int prof = goto_prof_on();
+@@ -3366,6 +3456,7 @@ static void run_goto(Avm2Context* ctx, Avm2Object* obj, uint16_t frame, int is_i
+ 		{
+ 			ext->skip_next_enter_frame = 1;
+ 			swf9_goto_cleanup_push(ctx, obj, ext);
++			swf9_construct_goto_push(ctx, obj, ext);
+ 		}
+ 		else
+ 		{
+@@ -3403,7 +3494,10 @@ static void mc_goto_frame(Avm2Context* ctx, Avm2Object* obj, uint16_t frame, int
+ 		ext->queued_goto_frame = frame;
+ 		ext->queued_goto_stop = (stop == MC_GOTO_PLAY_FLAG) ? MC_GOTO_PLAY_FLAG
+ 		                      : (stop ? 1 : 0);
+-		if (frame < ext->frame_script_cap
++		// SWF<=9 only: from SWF 10 on the goto's nested frame runs the target
++		// script, and since that frame re-arms every queued clip, queueing the
++		// clip here would make it rerun its script forever (Ruffle ec0cb89c2).
++		if (ctx->swf_version <= 9 && frame < ext->frame_script_cap
+ 		    && ext->frame_scripts[frame].kind == AVM2_VALUE_OBJECT)
+ 		{
+ 			fs_cleanup_push(ctx, obj);
+@@ -4007,6 +4101,7 @@ void avm2_display_run_tick(Avm2Context* ctx)
+ 	timer_run_overdue_pass(ctx);
+ 
+ 	ctx->frame_phase = PHASE_CONSTRUCT;
++	g_swf9_cgoto_walking = 1;
+ 	for (uint32_t i = 0, snap = orphan_walk_bound();
+ 	     i < snap && i < orphan_walk_bound(); i++)
+ 	{
+@@ -4021,6 +4116,7 @@ void avm2_display_run_tick(Avm2Context* ctx)
+ 			construct_frame_obj(ctx, sext->render_list[i]);
+ 		}
+ 	}
++	swf9_construct_goto_drain(ctx);
+ 	broadcast_named(ctx, "frameConstructed");
+ 
+ 	// Orphans BEFORE the stage, as in the Enter and Construct phases above
+@@ -4200,6 +4296,11 @@ void avm2_display_build_stage(Avm2Context* ctx, const char* root_class_name)
+ 			       (int) bound->name.name_len, bound->name.name);
+ 		}
+ 	}
++	else if (root_class_name != NULL && g_avm2_abc_rejected)
++	{
++		printf("ReferenceError: Error #1065: Variable %s is not defined.\n",
++		       root_class_name);
++	}
+ 
+ 	g_timeline_instantiation = 1;
+ 	Avm2Object* root = display_alloc_instance(ctx, root_cls);
+@@ -4611,7 +4712,11 @@ static Avm2Value do_hit_test_point(Avm2Activation* act)
+ 		{
+ 			Avm2DisplayObjectExt* e = avm2_display_ext_of(ctx, n);
+ 			if (e == NULL) break;
+-			if (e->is_root && !e->is_stage) { root = n; break; }
++			if (e->is_root && !e->is_stage && !is_loaded_image_root(ctx, n, e))
++			{
++				root = n;
++				break;
++			}
+ 			n = e->parent;
+ 		}
+ 		Avm2DisplayObjectExt* rext = root != NULL
+@@ -5237,6 +5342,9 @@ typedef struct Avm2LoaderInfoExt
+ 	// inside the loadBytes() call (see loader_deliver). Static storage, so the
+ 	// conservative native_ext scan can only over-retain it.
+ 	const Avm2MovieTables* pending_boot;
++	// This loadBytes was issued by an init/complete handler of the exit-frame
++	// flush, so its root boots at the end of that same flush.
++	uint8_t boot_this_flush;
+ 	// Decoded image content that is NOT the Loader's child yet. Ruffle builds
+ 	// the Bitmap during movie_loader_data but only calls
+ 	// `loader.insert_at_index(dobj, 0)` from movie_loader_complete
+@@ -6046,6 +6154,7 @@ static void loaderinfo_reset_stream(Avm2LoaderInfoExt* lx)
+ 	lx->app_domain = NULL;
+ 	lx->url = NULL;
+ 	lx->loader_url = NULL;
++	lx->boot_this_flush = 0;
+ 	lx->pending_boot = NULL;
+ 	lx->bytes = NULL;
+ 	lx->bytes_len = 0;
+@@ -6708,6 +6817,13 @@ static void loader_deliver(Avm2Context* ctx, Avm2Object* li,
+ 			if (lext != NULL) lext->content = bmp;
+ 			// Child 0 only at movie_loader_complete time -- see pending_child.
+ 			lx->pending_child = bmp;
++			// Its own root, even while the Loader is off the stage.
++			Avm2DisplayObjectExt* bext = avm2_display_ext_of(ctx, bmp);
++			if (bext != NULL)
++			{
++				bext->is_root = 1;
++				bext->loader_info = li;
++			}
+ 		}
+ 	}
+ 
+@@ -6829,6 +6945,9 @@ static void avm2_loader_run_pending(Avm2Context* ctx)
+ 	}
+ }
+ 
++// 1 while the flush below dispatches a child's init/complete.
++static uint8_t g_loader_firing_events;
++
+ // Every tracked LoaderInfo whose stream reached Swf fires init and then
+ // complete. Entries whose load has not resolved yet stay tracked; errored and
+ // completed ones drop out.
+@@ -6877,9 +6996,31 @@ static void avm2_loader_run_exit_frame(Avm2Context* ctx)
+ 			loader_boot_child_swf(ctx, batch[i], lx, t);
+ 			continue;
+ 		}
+-		if (lx->loaded) loaderinfo_fire_init_and_complete(ctx, batch[i]);
++		if (lx->loaded)
++		{
++			g_loader_firing_events = 1;
++			loaderinfo_fire_init_and_complete(ctx, batch[i]);
++			g_loader_firing_events = 0;
++		}
+ 		else loader_track_active(batch[i]);
+ 	}
++	// A loadBytes from one of those handlers queued its boot during the exit
++	// phase, ahead of the post-frame callbacks that run it (Ruffle player.rs
++	// run_frame), so the root is constructed in THIS tick and init follows in
++	// the next one (avm2/loader_applicationDomain: two chained loadBytes in
++	// num_ticks = 4). A loadBytes from a child's constructor is issued by such
++	// a callback and still waits a tick.
++	n = g_active_loader_info_count;
++	memcpy(batch, g_active_loader_infos, n * sizeof(Avm2Object*));
++	for (uint32_t i = 0; i < n; i++)
++	{
++		Avm2LoaderInfoExt* lx = loaderinfo_ext_of(ctx, batch[i]);
++		if (lx == NULL || !lx->boot_this_flush) continue;
++		lx->boot_this_flush = 0;
++		const Avm2MovieTables* t = lx->pending_boot;
++		lx->pending_boot = NULL;
++		if (t != NULL) loader_boot_child_swf(ctx, batch[i], lx, t);
++	}
+ }
+ 
+ // End-of-frame hook, run right after the root LoaderInfo's own init/complete.
+@@ -7092,6 +7233,59 @@ static Avm2Value loader_load(Avm2Activation* act)
+ 	return avm2_undefined();
+ }
+ 
++// One DER element at d[*pos]: its tag and content range; *pos moves past it.
++static int der_next(const uint8_t* d, uint32_t end, uint32_t* pos,
++                    uint8_t* tag, uint32_t* body, uint32_t* body_end)
++{
++	uint32_t p = *pos;
++	if (p >= end || end - p < 2) return 0;
++	*tag = d[p++];
++	uint32_t len = d[p++];
++	if (len & 0x80)
++	{
++		uint32_t n = len & 0x7F;
++		if (n == 0 || n > 4 || end - p < n) return 0;
++		len = 0;
++		while (n-- > 0) len = (len << 8) | d[p++];
++	}
++	if (len > end - p) return 0;
++	*body = p;
++	*body_end = p + len;
++	*pos = p + len;
++	return 1;
++}
++
++// The SWF inside a signed `.swz` (Adobe RSL): a DER CMS wrapper,
++//   ContentInfo { OID, [0] SignedData { version, digests,
++//                                       { OID, [0] OCTET STRING swf } ... } }
++// (Ruffle swf::read::extract_swz). The signature is not checked: Flash's own
++// check needs a wall clock inside the 2011-2026 certificate. Returns 0 when
++// the bytes are anything else.
++static int swz_unwrap(const uint8_t* d, uint32_t len,
++                      const uint8_t** out, uint32_t* out_len)
++{
++	uint8_t tag;
++	uint32_t pos = 0, b, e;
++	if (d == NULL || !der_next(d, len, &pos, &tag, &b, &e) || tag != 0x30) return 0;
++	pos = b;
++	do { if (!der_next(d, e, &pos, &tag, &b, &pos)) return 0; } while (tag != 0xA0);
++	e = pos; pos = b;
++	if (!der_next(d, e, &pos, &tag, &b, &e) || tag != 0x30) return 0;
++	pos = b;
++	for (int i = 0; i < 3; i++)
++		if (!der_next(d, e, &pos, &tag, &b, &pos)) return 0;
++	if (tag != 0x30) return 0;
++	e = pos; pos = b;
++	for (int i = 0; i < 2; i++)
++		if (!der_next(d, e, &pos, &tag, &b, &pos)) return 0;
++	if (tag != 0xA0) return 0;
++	e = pos; pos = b;
++	if (!der_next(d, e, &pos, &tag, &b, &e) || tag != 0x04) return 0;
++	*out = d + b;
++	*out_len = e - b;
++	return 1;
++}
++
+ // flash.display.Loader.loadBytes(bytes, context). No fetch, so no `open` event
+ // and no deferral: Flash (and Ruffle) run the whole sequence synchronously —
+ // loader_bytes_unknown_content prints every event before the line that follows
+@@ -7124,6 +7318,11 @@ static Avm2Value loader_load_bytes(Avm2Activation* act)
+ 	pl.len = ba->len;
+ 	pl.url = loader_dynamic_url(ctx, lx != NULL ? lx->loader_url : NULL);
+ 	pl.content_type = loader_sniff(ba->bytes, ba->len);
++	if (pl.content_type == LI_CT_UNKNOWN
++	    && swz_unwrap(ba->bytes, ba->len, &pl.data, &pl.len))
++	{
++		pl.content_type = loader_sniff(pl.data, pl.len);
++	}
+ 	// A loadBytes SWF payload carries no filename, so it is matched to a
+ 	// recompiled sibling movie by its file size — the payload IS one of the
+ 	// test's own .swf files, embedded (loader_loadbytes_events embeds
+@@ -7136,7 +7335,7 @@ static Avm2Value loader_load_bytes(Avm2Activation* act)
+ 		{
+ 			MovieEntry* m = getMovieEntryAt(i);
+ 			if (m == NULL) break;
+-			if (m->avm2_tables == NULL || m->file_size != ba->len) continue;
++			if (m->avm2_tables == NULL || m->file_size != pl.len) continue;
+ 			pl.tables = (const Avm2MovieTables*) m->avm2_tables;
+ 			pl.swf_bytes = m->swf_bytes;
+ 			pl.swf_bytes_len = m->swf_bytes_len;
+@@ -7146,6 +7345,8 @@ static Avm2Value loader_load_bytes(Avm2Activation* act)
+ 	pl.app_domain = act->argc > 1 ? loader_context_domain(ctx, act->args[1]) : NULL;
+ 	pl.scope = act->argc > 1 ? loader_context_scope(ctx, act->args[1]) : NULL;
+ 	loader_deliver(ctx, cli, &pl, 1);
++	if (lx != NULL && lx->pending_boot != NULL && g_loader_firing_events)
++		lx->boot_this_flush = 1;
+ 	loader_track_active(cli);   // init/complete still land at the frame's end
+ 	return avm2_undefined();
+ }
+@@ -8658,7 +8859,15 @@ static Avm2Value mc_add_frame_script(Avm2Activation* act)
+ 		ext->frame_scripts[frame_id] = fn;
+ 		if (fn.kind == AVM2_VALUE_OBJECT && frame_id == ext->current_frame)
+ 		{
+-			if (ctx->frame_phase == PHASE_FRAME_SCRIPTS)
++			if (ctx->frame_phase == PHASE_FRAME_SCRIPTS && ext->nested_script_pass)
++			{
++				// `new Clip()` in a frame script, whose super() built a
++				// button and so already ran a nested frame-script pass:
++				// that pass was this clip's, and it had no script yet.
++				ext->has_pending_script = 0;
++				ext->last_queued_script_frame = (int32_t) frame_id;
++			}
++			else if (ctx->frame_phase == PHASE_FRAME_SCRIPTS)
+ 			{
+ 				fs_cleanup_push(ctx, this_obj(act));
+ 				// The clip now has frame-script work outstanding, so it
+@@ -8681,6 +8890,7 @@ static Avm2Value mc_add_frame_script(Avm2Activation* act)
+ 			}
+ 		}
+ 	}
++	ext->nested_script_pass = 0;
+ 	return avm2_undefined();
+ }
+ 
+@@ -13186,6 +13396,7 @@ static int do_pp_get(Avm2Context* ctx, Avm2Object* target,
+ 	{
+ 		Avm2DisplayObjectExt* ext = avm2_display_ext_of(ctx, target);
+ 		if (ext == NULL || (!ext->is_stage && !ext->is_root)) return 0;
++		if (is_loaded_image_root(ctx, target, ext)) return 0;
+ 		do_pp_default(ext, fov, cx, cy);
+ 		do_pp_set(ctx, target, 1, *fov, *cx, *cy);
+ 		return 1;
+@@ -13446,7 +13657,8 @@ static Avm2Value transform_set_perspective_projection(Avm2Activation* act)
+ 		// 2773-2784) both refuse None and re-mint their per-kind default;
+ 		// every other display object really does go back to null.
+ 		Avm2DisplayObjectExt* ext = avm2_display_ext_of(ctx, target);
+-		if (ext != NULL && (ext->is_stage || ext->is_root))
++		if (ext != NULL && (ext->is_stage || ext->is_root)
++		    && !is_loaded_image_root(ctx, target, ext))
+ 		{
+ 			double fov, cx, cy;
+ 			do_pp_default(ext, &fov, &cx, &cy);
+@@ -14046,7 +14258,9 @@ static void button_construct_states(Avm2Context* ctx, Avm2Object* button)
+ 
+ 	// A MovieClip in the up state (SWF>9) makes avmplus run a NESTED
+ 	// construct/framescript/exit frame before the button's own ctor —
+-	// with the one-shot up/over/down/hit framescript order.
++	// with the one-shot up/over/down/hit framescript order. One frame per
++	// MovieClip: two in the up state run two
++	// (avm2/simplebutton_childevents_multichild).
+ 	int has_mc = 0;
+ 	if (ext->btn_up != NULL)
+ 	{
+@@ -14058,7 +14272,7 @@ static void button_construct_states(Avm2Context* ctx, Avm2Object* button)
+ 				if (class_is_a(uext->render_list[i]->cls,
+ 				               ctx->builtins.movieclip_class))
+ 				{
+-					has_mc = 1;
++					has_mc++;
+ 				}
+ 			}
+ 		}
+@@ -14067,9 +14281,10 @@ static void button_construct_states(Avm2Context* ctx, Avm2Object* button)
+ 			has_mc = 1;
+ 		}
+ 	}
+-	if (has_mc && ctx->swf_version > 9 && ctx->stage != NULL)
++	for (int pass = 0; pass < has_mc && ctx->swf_version > 9 && ctx->stage != NULL;
++	     pass++)
+ 	{
+-		ext->btn_weird_order = 1;
++		if (pass == 0) ext->btn_weird_order = 1;
+ 		uint8_t old_phase = ctx->frame_phase;
+ 		Avm2DisplayObjectExt* stext = avm2_display_ext_of(ctx, ctx->stage);
+ 		ctx->frame_phase = PHASE_CONSTRUCT;
+@@ -14084,6 +14299,17 @@ static void button_construct_states(Avm2Context* ctx, Avm2Object* button)
+ 			run_frame_scripts_obj(ctx, stext->render_list[i]);
+ 		}
+ 		run_frame_script_cleanup(ctx);
++		// A clip whose constructor is still running (it is what placed this
++		// button) has had its frame-script pass now: a script it registers
++		// afterwards for the current frame never runs
++		// (timeline/frame_script_button_order).
++		for (Avm2Object* p = ext->parent; p != NULL;)
++		{
++			Avm2DisplayObjectExt* pe = display_ext_fast(p);
++			if (pe == NULL) break;
++			if (pe->running_construct_frame) pe->nested_script_pass = 1;
++			p = pe->parent;
++		}
+ 		ctx->frame_phase = PHASE_EXIT;
+ 		broadcast_named(ctx, "exitFrame");
+ 		ctx->frame_phase = old_phase;
+@@ -15334,6 +15560,7 @@ void avm2_gc_mark_roots_display(Avm2Context* ctx)
+ 	// Seedling idle leaked exactly 2 TextFields + 6 strings per tick). Dead
+ 	// entries are pruned post-mark via avm2_display_gc_prune_dead_orphans().
+ 	for (uint32_t i = 0; i < g_fs_cleanup_count; i++) avm2_gc_mark_object(g_fs_cleanup[i]);
++	for (uint32_t i = 0; i < g_swf9_cgoto_count; i++) avm2_gc_mark_object(g_swf9_cgoto[i]);
+ 	avm2_gc_mark_object(g_stage_focus);
+ 	avm2_gc_mark_object(g_root_loader_info);
+ 	avm2_gc_mark_object(g_stage_loader_info);
+diff --git a/SWFModernRuntime/src/avm2/avm2_filters.c b/SWFModernRuntime/src/avm2/avm2_filters.c
+index c6212cb8..e2c0d75e 100644
+--- a/SWFModernRuntime/src/avm2/avm2_filters.c
++++ b/SWFModernRuntime/src/avm2/avm2_filters.c
+@@ -253,6 +253,11 @@ static uint8_t passes_of_i32(int32_t quality)
+ }
+ 
+ static double deg_of_rad(double r) { return r * (180.0 / 3.14159265358979323846); }
++
++static double readback_angle(const Avm2FilterVal* v)
++{
++	return v->has_angle_deg ? v->angle_deg : deg_of_rad(un_fixed16(v->angle));
++}
+ static double rad_of_deg(double d) { return d * (3.14159265358979323846 / 180.0); }
+ 
+ // f32 widening: the graded 0.10000000149011612 / 1.100000023841858 are doubles
+@@ -382,8 +387,13 @@ int avm2_filter_from_object(Avm2Context* ctx, Avm2Object* obj, Avm2FilterVal* ou
+ 	out->blur_x = fixed16(e->blur_x > 0.0 ? e->blur_x : 0.0);
+ 	out->blur_y = fixed16(e->blur_y > 0.0 ? e->blur_y : 0.0);
+ 	out->angle = fixed16(rad_of_deg(e->angle));
++	out->has_angle_deg = 1;
++	out->angle_deg = e->angle;
+ 	out->distance = fixed16(e->distance);
+-	out->strength = fixed8(clamp_d(e->strength, 0.0, 255.0));
++	// Past int range the 8.8 conversion yields INT_MIN, whose low half is 0
++	// (avm2/gradient_values_readback "strength huge").
++	out->strength = e->strength * 256.0 >= 2147483648.0
++		? 0 : fixed8(clamp_d(e->strength, 0.0, 255.0));
+ 	out->color = e->color & 0xFFFFFF;
+ 	out->alpha = alpha_byte(e->alpha);
+ 	out->color2 = e->color2 & 0xFFFFFF;
+@@ -542,7 +552,7 @@ Avm2Value avm2_filter_to_object(Avm2Context* ctx, const Avm2FilterVal* v)
+ 			break;
+ 		case AVM2_FILTER_DROP_SHADOW:
+ 			args[argc++] = avm2_number(un_fixed16(v->distance));
+-			args[argc++] = avm2_number(deg_of_rad(un_fixed16(v->angle)));
++			args[argc++] = avm2_number(readback_angle(v));
+ 			args[argc++] = avm2_number((double) v->color);
+ 			args[argc++] = avm2_number(un_alpha(v->alpha));
+ 			args[argc++] = avm2_number(un_fixed16(v->blur_x));
+@@ -565,7 +575,7 @@ Avm2Value avm2_filter_to_object(Avm2Context* ctx, const Avm2FilterVal* v)
+ 			break;
+ 		case AVM2_FILTER_BEVEL:
+ 			args[argc++] = avm2_number(un_fixed16(v->distance));
+-			args[argc++] = avm2_number(deg_of_rad(un_fixed16(v->angle)));
++			args[argc++] = avm2_number(readback_angle(v));
+ 			args[argc++] = avm2_number((double) v->color2);
+ 			args[argc++] = avm2_number(un_alpha(v->alpha2));
+ 			args[argc++] = avm2_number((double) v->color);
+@@ -622,7 +632,7 @@ Avm2Value avm2_filter_to_object(Avm2Context* ctx, const Avm2FilterVal* v)
+ 				avm2_array_push(ctx, ratios, avm2_number((double) v->grad_ratios[i]));
+ 			}
+ 			args[argc++] = avm2_number(un_fixed16(v->distance));
+-			args[argc++] = avm2_number(deg_of_rad(un_fixed16(v->angle)));
++			args[argc++] = avm2_number(readback_angle(v));
+ 			args[argc++] = avm2_object_value(colors);
+ 			args[argc++] = avm2_object_value(alphas);
+ 			args[argc++] = avm2_object_value(ratios);
+diff --git a/SWFModernRuntime/src/avm2/avm2_ops.c b/SWFModernRuntime/src/avm2/avm2_ops.c
+index 7f274fc6..b446c29c 100644
+--- a/SWFModernRuntime/src/avm2/avm2_ops.c
++++ b/SWFModernRuntime/src/avm2/avm2_ops.c
+@@ -149,6 +149,18 @@ _Noreturn void avm2_verify_error_body(Avm2Activation* act, const char* message)
+ 	avm2_throw_error(act->ctx, act->ctx->builtins.verify_error_class, "%s", message);
+ }
+ 
++// Set once a rejected ABC has left its classes undefined, so the document
++// class binding reports #1065 (Flash: slot_id_exceeds_trait_count #1107,
++// verify_method_info_duplicate #1121). The one Flash golden that stops after
++// the VerifyError is #1027's verify_method_info_oob.
++int g_avm2_abc_rejected = 0;
++
++_Noreturn void avm2_abc_load_error_body(Avm2Activation* act, const char* message)
++{
++	if (strncmp(message, "Error #1027:", 12) != 0) g_avm2_abc_rejected = 1;
++	avm2_verify_error_body(act, message);
++}
++
+ // ---------------------------------------------------------------------------
+ // Property resolution engine
+ // ---------------------------------------------------------------------------
+diff --git a/SWFModernRuntime/src/avm2/avm2_text.c b/SWFModernRuntime/src/avm2/avm2_text.c
+index c698c1da..af8434ea 100644
+--- a/SWFModernRuntime/src/avm2/avm2_text.c
++++ b/SWFModernRuntime/src/avm2/avm2_text.c
+@@ -823,6 +823,9 @@ struct Avm2EditTextExt
+ 	// defaultTextFormat setter so the next text/htmlText assignment applies
+ 	// (re-formatting with the default) even when the text is unchanged.
+ 	uint8_t force_next_text_update;
++	// replaceSelectedText changed the text: from then on assigning the same
++	// text re-applies the default format every time.
++	uint8_t selection_replaced;
+ };
+ typedef struct Avm2EditTextExt Avm2EditTextExt;
+ 
+@@ -1118,6 +1121,39 @@ static void spans_replace_text(Avm2Context* ctx, Avm2EditTextExt* et,
+ 	spans_normalize(ctx, et);
+ }
+ 
++// appendText / replaceText / replaceSelectedText (Flash,
++// avm2/edittext_set_text_same_after_edits): text added at the end takes the
++// last character's format, not the default one, and the format at the edit
++// becomes the field's default format, even when nothing was inserted. An
++// empty field keeps its default. Text with a line break keeps the plain rules:
++// there Flash does something else, not worked out (from_shumway acid-textfield
++// appends in the original colour after a closing </p>;
++// avm2/edittext_set_html_same keeps its default). Keyboard and IME input do
++// not come here.
++static void spans_script_replace_text(Avm2Context* ctx, Avm2EditTextExt* et,
++                                      uint32_t from, uint32_t to,
++                                      const Avm2String* with)
++{
++	uint32_t len = u16_length(et->text);
++	uint32_t with_len = u16_length(with);
++	int multi_line = memchr(et->text->utf8, '\n', et->text->len) != NULL
++	                 || memchr(et->text->utf8, '\r', et->text->len) != NULL;
++	if (len == 0 || to < from || multi_line || et->style_sheet != NULL)
++	{
++		spans_replace_text(ctx, et, from, to, with);
++		return;
++	}
++	uint32_t at = from < len ? from : len - 1;
++	Avm2TextFormatFields fmt = spans_get_format(et, at, at + 1);
++	spans_replace_text(ctx, et, from, to, with);
++	if (with_len > 0)
++	{
++		if (from >= len) spans_set_format(ctx, et, len, len + with_len, &fmt);
++		else fmt = spans_get_format(et, from, from + 1);
++	}
++	spans_set_default_format(ctx, et, &fmt);
++}
++
+ // ===========================================================================
+ // HTML parser (FormatSpans::from_html port)
+ // ===========================================================================
+@@ -4511,7 +4547,14 @@ static Avm2Value txt_set_text(Avm2Activation* act)
+ 	const Avm2String* s = avm2_coerce_to_string(act->ctx, v);
+ 	uint8_t force_update = et->force_next_text_update;
+ 	et->force_next_text_update = 0;
+-	if (str_eq(et->text, s) && !force_update) return avm2_undefined();
++	if (str_eq(et->text, s))
++	{
++		if (!force_update && !et->selection_replaced) return avm2_undefined();
++	}
++	else
++	{
++		et->selection_replaced = 0;
++	}
+ 	if (et->style_sheet != NULL)
+ 	{
+ 		spans_from_html(act->ctx, et, s, et->multiline, et->condense_white);
+@@ -5007,6 +5050,16 @@ static Avm2Value txt_get_selected_text(Avm2Activation* act)
+ 	return avm2_string(avm2_string_new(act->ctx, et->text->utf8 + bb, eb - bb));
+ }
+ 
++static int et_on_stage(Avm2Context* ctx, Avm2Object* obj)
++{
++	while (obj != NULL && obj != ctx->stage)
++	{
++		Avm2DisplayObjectExt* e = avm2_display_ext_of(ctx, obj);
++		obj = e != NULL ? e->parent : NULL;
++	}
++	return obj != NULL;
++}
++
+ static Avm2Value txt_replace_selected_text(Avm2Activation* act)
+ {
+ 	Avm2EditTextExt* et = this_et(act);
+@@ -5017,8 +5070,14 @@ static Avm2Value txt_replace_selected_text(Avm2Activation* act)
+ 		throw_2007(act->ctx, "value");
+ 	}
+ 	const Avm2String* s = avm2_coerce_to_string(act->ctx, v);
+-	spans_replace_text(act->ctx, et, (uint32_t) et->sel_begin,
+-	                   (uint32_t) et->sel_end, s);
++	uint32_t begin = (uint32_t) et->sel_begin;
++	uint32_t end = (uint32_t) et->sel_end;
++	// Off the stage the selection is only a caret: the text is inserted at
++	// its start and nothing is removed (same golden).
++	if (et->owner == NULL || !et_on_stage(act->ctx, et->owner)) end = begin;
++	if (begin == end && s->len == 0) return avm2_undefined();
++	spans_script_replace_text(act->ctx, et, begin, end, s);
++	et->selection_replaced = 1;
+ 	et_relayout(act->ctx, et);
+ 	et_sync_mirror(act, et);
+ 	return avm2_undefined();
+@@ -5148,7 +5207,7 @@ static Avm2Value txt_append_text(Avm2Activation* act)
+ 	}
+ 	const Avm2String* s = avm2_coerce_to_string(act->ctx, v);
+ 	uint32_t len = u16_length(et->text);
+-	spans_replace_text(act->ctx, et, len, len, s);
++	spans_script_replace_text(act->ctx, et, len, len, s);
+ 	et_relayout(act->ctx, et);
+ 	et_sync_mirror(act, et);
+ 	return avm2_undefined();
+@@ -5166,7 +5225,7 @@ static Avm2Value txt_replace_text(Avm2Activation* act)
+ 		throw_2007(act->ctx, "text");
+ 	}
+ 	const Avm2String* s = avm2_coerce_to_string(act->ctx, v);
+-	spans_replace_text(act->ctx, et, (uint32_t) begin, (uint32_t) end, s);
++	spans_script_replace_text(act->ctx, et, (uint32_t) begin, (uint32_t) end, s);
+ 	et_relayout(act->ctx, et);
+ 	et_sync_mirror(act, et);
+ 	return avm2_undefined();
+diff --git a/SWFModernRuntime/src/avm2/avm2_xml.c b/SWFModernRuntime/src/avm2/avm2_xml.c
+index c14a4bdf..52f9b656 100644
+--- a/SWFModernRuntime/src/avm2/avm2_xml.c
++++ b/SWFModernRuntime/src/avm2/avm2_xml.c
+@@ -423,6 +423,69 @@ static int name_parses_index(const E4XName* name, uint32_t* out)
+ 	return 1;
+ }
+ 
++// XML.setNotification: node-level notifications (FP32 golden
++// from_avmplus/e4x/XML/setNotification grades the command names; the
++// value/detail arguments of the node commands are unverified). Building the
++// arguments allocates wrappers, so callers ask xml_notify_needed first.
++static int xml_notify_needed(const E4XNode* node)
++{
++	for (; node != NULL; node = node->parent)
++		if (node->notify != NULL) return 1;
++	return 0;
++}
++
++static Avm2Value xml_node_value(Avm2Context* ctx, E4XNode* node)
++{
++	return avm2_object_value(avm2_xml_object_for_node(ctx, node));
++}
++
++// `value` became a child of `parent`: one nodeAdded per node of a list.
++static void xml_notify_added(Avm2Context* ctx, E4XNode* parent, Avm2Value value)
++{
++	if (!xml_notify_needed(parent)) return;
++	Avm2XmlListExt* vl = avm2_xmllist_ext_of(value);
++	if (vl == NULL)
++	{
++		avm2_xml_notify(ctx, parent, "nodeAdded", value, avm2_undefined());
++		return;
++	}
++	for (uint32_t i = 0; i < vl->count; i++)
++	{
++		avm2_xml_notify(ctx, parent, "nodeAdded",
++		                xml_node_value(ctx, vl->items[i]), avm2_undefined());
++	}
++}
++
++// `value` took the place of `prior` under `parent`.
++static void xml_notify_changed(Avm2Context* ctx, E4XNode* parent,
++                               Avm2Value value, E4XNode* prior)
++{
++	if (!xml_notify_needed(parent)) return;
++	avm2_xml_notify(ctx, parent, "nodeChanged", value, xml_node_value(ctx, prior));
++}
++
++static void xml_notify_text(Avm2Context* ctx, E4XNode* node, const Avm2String* text)
++{
++	if (!xml_notify_needed(node)) return;
++	avm2_xml_notify(ctx, node, "textSet", avm2_string(text), avm2_undefined());
++}
++
++// `node` left `parent`.
++static void xml_notify_removed(Avm2Context* ctx, E4XNode* parent, E4XNode* node)
++{
++	if (!xml_notify_needed(parent)) return;
++	if (node->kind != E4X_ATTRIBUTE)
++	{
++		avm2_xml_notify(ctx, parent, "nodeRemoved", xml_node_value(ctx, node),
++		                avm2_undefined());
++	}
++	else if (node->local != NULL)
++	{
++		avm2_xml_notify(ctx, parent, "attributeRemoved", avm2_string(node->local),
++		                avm2_string(node->text));
++	}
++}
++
+ static void xml_set_local(Avm2Context* ctx, Avm2Object* xml_obj, E4XNode* node,
+                           const E4XName* name, Avm2Value value)
+ {
+@@ -534,7 +597,7 @@ static void xml_set_local(Avm2Context* ctx, Avm2Object* xml_obj, E4XNode* node,
+ 	int primitive_assign = c_is_string && !any_name;
+ 
+ 	uint32_t index;
+-	E4XNode* first;
++	E4XNode* first = NULL;
+ 	if (avm2_e4x_remove_matching(ctx, node, name, 0, &index, &first))
+ 	{
+ 		avm2_e4x_insert_at(ctx, node, index, first);
+@@ -562,11 +625,17 @@ static void xml_set_local(Avm2Context* ctx, Avm2Object* xml_obj, E4XNode* node,
+ 		{
+ 			avm2_e4x_replace(ctx, slot, 0, avm2_string(c_str));
+ 		}
++		if (first != NULL) xml_notify_text(ctx, slot, c_str);
++		else if (xml_notify_needed(node))
++			xml_notify_added(ctx, node, xml_node_value(ctx, slot));
+ 	}
+ 	else
+ 	{
+ 		Avm2Value cv = c_is_string ? avm2_string(c_str) : c;
+ 		avm2_e4x_replace(ctx, node, index, cv);
++		if (c_is_string) xml_notify_text(ctx, node, c_str);
++		else if (first != NULL) xml_notify_changed(ctx, node, cv, first);
++		else xml_notify_added(ctx, node, cv);
+ 	}
+ }
+ 
+@@ -594,7 +663,8 @@ static void list_set_index(Avm2Context* ctx, Avm2Object* list_obj, uint32_t inde
+ 		if (r == NULL) return;
+ 	}
+ 
+-	if (index >= list->count)
++	int appended = (index >= list->count);
++	if (appended)
+ 	{
+ 		// Appending: reduce r to a single element node.
+ 		E4XNode* r_node = NULL;
+@@ -724,6 +794,8 @@ static void list_set_index(Avm2Context* ctx, Avm2Object* list_obj, uint32_t inde
+ 			if (q >= 0)
+ 			{
+ 				avm2_e4x_replace(ctx, parent, (uint32_t) q, value);
++				if (appended) xml_notify_added(ctx, parent, value);
++				else xml_notify_changed(ctx, parent, value, child);
+ 			}
+ 		}
+ 		// Splice the list contents in place of items[index].
+@@ -750,6 +822,9 @@ static void list_set_index(Avm2Context* ctx, Avm2Object* list_obj, uint32_t inde
+ 			{
+ 				avm2_e4x_replace(ctx, parent, (uint32_t) q, value);
+ 				list->items[index] = parent->children[q];
++				if (appended) xml_notify_added(ctx, parent, value);
++				else if (vx != NULL) xml_notify_changed(ctx, parent, value, child);
++				else xml_notify_text(ctx, parent, avm2_coerce_to_string(ctx, value));
+ 				return;
+ 			}
+ 		}
+@@ -825,10 +900,20 @@ static void xml_delete_local(Avm2Context* ctx, E4XNode* node, const E4XName* nam
+ 	{
+ 		uint32_t fi;
+ 		E4XNode* fn;
++		// The removed nodes, for the notifications below.
++		uint32_t n = xml_notify_needed(node) ? node->attr_count : 0;
++		E4XNode** old = n > 0 ? avm2_alloc(ctx, n * sizeof(E4XNode*)) : NULL;
++		if (n > 0) memcpy(old, node->attributes, n * sizeof(E4XNode*));
+ 		avm2_e4x_remove_matching(ctx, node, name, 1, &fi, &fn);
++		for (uint32_t i = 0; i < n; i++)
++			if (old[i]->parent == NULL) xml_notify_removed(ctx, node, old[i]);
++		if (old != NULL) heap_free(ctx->app, old);
+ 		return;
+ 	}
+ 	int any_name = (name->local == NULL && !name->is_qname);
++	uint32_t n_old = xml_notify_needed(node) ? node->child_count : 0;
++	E4XNode** old = n_old > 0 ? avm2_alloc(ctx, n_old * sizeof(E4XNode*)) : NULL;
++	if (n_old > 0) memcpy(old, node->children, n_old * sizeof(E4XNode*));
+ 	uint32_t w = 0;
+ 	for (uint32_t i = 0; i < node->child_count; i++)
+ 	{
+@@ -845,6 +930,9 @@ static void xml_delete_local(Avm2Context* ctx, E4XNode* node, const E4XName* nam
+ 		}
+ 	}
+ 	node->child_count = w;
++	for (uint32_t i = 0; i < n_old; i++)
++		if (old[i]->parent == NULL) xml_notify_removed(ctx, node, old[i]);
++	if (old != NULL) heap_free(ctx->app, old);
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -992,6 +1080,7 @@ int avm2_xml_delete_name(Avm2Context* ctx, Avm2Value recv, const E4XName* name,
+ 			list_remove_at(le, idx);
+ 			if (node->parent != NULL)
+ 			{
++				E4XNode* old_parent = node->parent;
+ 				if (node->kind == E4X_ATTRIBUTE)
+ 				{
+ 					avm2_e4x_remove_attribute(node->parent, node);
+@@ -1005,6 +1094,7 @@ int avm2_xml_delete_name(Avm2Context* ctx, Avm2Value recv, const E4XName* name,
+ 				// paths already null it via avm2_e4x_remove_matching /
+ 				// avm2_e4x_delete_by_index) — avm2/xml_list_delete_clear_parent.
+ 				node->parent = NULL;
++				xml_notify_removed(ctx, old_parent, node);
+ 			}
+ 		}
+ 		*out = avm2_bool(true);
+@@ -1686,6 +1776,11 @@ static Avm2Value n_xml_set_namespace(Avm2Activation* act)
+ 	{
+ 		avm2_e4x_add_in_scope_namespace(ctx, node, &ns);
+ 	}
++	if (xml_notify_needed(node))
++	{
++		avm2_xml_notify(ctx, node, "namespaceSet",
++		                avm2_object_value(ns_to_object(ctx, &ns)), avm2_undefined());
++	}
+ 	return avm2_undefined();
+ }
+ 
+@@ -2092,6 +2187,7 @@ static Avm2Value n_xml_prepend_child(Avm2Activation* act)
+ 	E4XNode* node = this_xml_node(act);
+ 	Avm2Value child = maybe_escape_child(act, arg_or_undef(act, 0));
+ 	avm2_e4x_insert_value(ctx, node, 0, child);
++	if (node->kind == E4X_ELEMENT) xml_notify_added(ctx, node, child);
+ 	return act->this_val;
+ }
+ 
+@@ -2122,6 +2218,7 @@ static Avm2Value xml_insert_child(Avm2Activation* act, int after)
+ 			if (node->children[i] == ref)
+ 			{
+ 				avm2_e4x_insert_value(ctx, node, after ? i + 1 : i, child2);
++				xml_notify_added(ctx, node, child2);
+ 				return act->this_val;
+ 			}
+ 		}
+@@ -2130,6 +2227,7 @@ static Avm2Value xml_insert_child(Avm2Activation* act, int after)
+ 	if (child1.kind == AVM2_VALUE_NULL)
+ 	{
+ 		avm2_e4x_insert_value(ctx, node, after ? 0 : node->child_count, child2);
++		xml_notify_added(ctx, node, child2);
+ 		return act->this_val;
+ 	}
+ 	return avm2_undefined();
+@@ -2658,7 +2756,9 @@ void avm2_xml_notify(Avm2Context* ctx, E4XNode* target, const char* command,
+ static Avm2Value n_xml_set_notification(Avm2Activation* act)
+ {
+ 	E4XNode* node = this_xml_node(act);
+-	Avm2Value f = arg_or_undef(act, 0);
++	// The parameter is typed Function: anything else is #1034.
++	Avm2Value f = avm2_coerce_to_class(act->ctx, act->ctx->builtins.function_class,
++	                                   arg_or_undef(act, 0));
+ 	node->notify = (f.kind == AVM2_VALUE_OBJECT) ? f.u.obj : NULL;
+ 	return avm2_undefined();
+ }
+diff --git a/SWFRecomp/include/abc/abc_emit.hpp b/SWFRecomp/include/abc/abc_emit.hpp
+index a2ba8429..b8236583 100644
+--- a/SWFRecomp/include/abc/abc_emit.hpp
++++ b/SWFRecomp/include/abc/abc_emit.hpp
+@@ -51,6 +51,7 @@ namespace abc
+ 		bool verified = false;
+ 		IrMethod ir;
+ 		std::string verify_error;
++		bool load_error = false;  // the stub for a whole rejected ABC
+ 	};
+ 
+ 	class AbcEmitter
+diff --git a/SWFRecomp/src/abc/abc_emit.cpp b/SWFRecomp/src/abc/abc_emit.cpp
+index f36fe486..da384a69 100644
+--- a/SWFRecomp/src/abc/abc_emit.cpp
++++ b/SWFRecomp/src/abc/abc_emit.cpp
+@@ -2707,7 +2707,8 @@ namespace abc
+ 
+ 		if (!body.verified)
+ 		{
+-			out << "\tavm2_verify_error_body(act, \""
++			out << (body.load_error ? "\tavm2_abc_load_error_body(act, \""
++			                        : "\tavm2_verify_error_body(act, \"")
+ 			    << escapeCString(body.verify_error) << "\");" << endl
+ 			    << "}" << endl << endl;
+ 			return;
+@@ -4453,6 +4454,7 @@ namespace abc
+ 
+ 		std::vector<EmitBody> bodies(1);
+ 		bodies[0].verified = false;
++		bodies[0].load_error = true;
+ 		bodies[0].verify_error = message;
+ 		emitAbcTag(stub, bodies);
+ 	}
+diff --git a/SWFRecomp/src/abc/abc_parser.cpp b/SWFRecomp/src/abc/abc_parser.cpp
+index 58cc0ad1..4524a79f 100644
+--- a/SWFRecomp/src/abc/abc_parser.cpp
++++ b/SWFRecomp/src/abc/abc_parser.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include <abc/abc_parser.hpp>
+ 
+ #include <cstdio>
+@@ -558,6 +559,74 @@ namespace abc
+ 		return body;
+ 	}
+ 
++	static bool sameQName(const ConstantPool& pool, u32 a, u32 b)
++	{
++		if (a == b) return true;
++		if (a >= pool.multinames.size() || b >= pool.multinames.size()) return false;
++		const AbcMultiname& ma = pool.multinames[a];
++		const AbcMultiname& mb = pool.multinames[b];
++		return ma.kind == mb.kind && ma.ns == mb.ns && ma.name == mb.name;
++	}
++
++	// avmplus Traits::buildBindings: when a class's whole ancestry is this ABC
++	// plus Object, its slot ids are taken as written, and one past the number of
++	// traits is #1107: the ABC never loads (Flash: avm2/slot_holes_fail,
++	// avm2/slot_id_exceeds_trait_count). Below a class from elsewhere that may
++	// have slots of its own, the ids are ignored instead
++	// (avm2/slots_force_autoassigned), so such classes are not checked.
++	// Only instance traits are checked. The limit is the class's own count: a
++	// subclass numbered on from its parent's slots is rejected too
++	// (slot_id_exceeds_trait_count's C).
++	static void checkInstanceSlotIds(const AbcFile& abc)
++	{
++		for (const AbcInstance& inst : abc.instances)
++		{
++			u32 max_slot = 0;
++			for (const AbcTrait& t : inst.traits)
++			{
++				if (t.kind == TraitKindType::Slot || t.kind == TraitKindType::Const)
++				{
++					max_slot = std::max(max_slot, t.slot_or_disp_id);
++				}
++			}
++			size_t limit = inst.traits.size();
++			if (max_slot <= limit || inst.is_interface) continue;
++
++			const AbcInstance* cur = &inst;
++			bool rooted_in_object = false;
++			for (size_t depth = 0; depth < abc.instances.size(); ++depth)
++			{
++				const AbcInstance* base = nullptr;
++				for (const AbcInstance& other : abc.instances)
++				{
++					if (cur->super_name != 0
++					    && sameQName(abc.pool, other.name, cur->super_name))
++					{
++						base = &other;
++						break;
++					}
++				}
++				if (base == nullptr)
++				{
++					if (cur->super_name != 0
++					    && cur->super_name < abc.pool.multinames.size())
++					{
++						u32 n = abc.pool.multinames[cur->super_name].name;
++						rooted_in_object = n < abc.pool.strings.size()
++							&& abc.pool.strings[n] == "Object";
++					}
++					break;
++				}
++				cur = base;
++			}
++			if (rooted_in_object)
++			{
++				throw AbcError("slot id " + std::to_string(max_slot)
++				               + " exceeds the trait count " + std::to_string(limit));
++			}
++		}
++	}
++
+ 	void parseAbcFile(AbcReader& r, AbcFile& out)
+ 	{
+ 		out.minor_version = r.readU16();
+@@ -631,6 +700,8 @@ namespace abc
+ 			out.methods[body.method].body = (s32) i;
+ 			out.method_bodies.push_back(body);
+ 		}
++
++		checkInstanceSlotIds(out);
+ 	}
+ 
+ 	bool parseAbc(const u8* data, size_t len, AbcFile& out, string& error,
+diff --git a/ruffle-tests/policy/ACCEPTED_DIFFS.md b/ruffle-tests/policy/ACCEPTED_DIFFS.md
+index b315152c..8722472e 100644
+--- a/ruffle-tests/policy/ACCEPTED_DIFFS.md
++++ b/ruffle-tests/policy/ACCEPTED_DIFFS.md
+@@ -130,7 +130,12 @@ There is no parse-stage property that distinguishes the two SWFs (they differ by
+ one patched byte, and both errors come out of the same loop), so no principled
+ discriminator exists.
+ 
+-**Decision:** accept the 1-line diff; keep `_oob` Flash-correct. Listed in
++**RESOLVED s31 (2026-12-23).** A third Flash capture of a rejected ABC exists: `avm2/slot_id_exceeds_trait_count`
++(`#1107`, FP32) prints the `#1065`. Two error codes out of three do, so the runtime prints it after every load error
++except `#1027` (`avm2_abc_load_error_body`, `avm2_ops.c`). Both `_duplicate` and `_oob` pass. Why `#1027` differs in
++Flash is unknown. The decision below is kept as history.
++
++**Decision (until s31):** accept the 1-line diff; keep `_oob` Flash-correct. Listed in
+ `ruffle-tests/tests/swfs/avm2/ignored_tests.txt` (suite-local — the test has no
+ `[[image_comparisons]]` block, so a global entry would wrongly disposition a
+ pixel-axis row). **`verify_method_info_oob` is NOT ignore-listed: it passes**, and
+@@ -1088,29 +1093,18 @@ and would still leave Ruffle unmatched. Added to
+ 
+ ---
+ 
+-## Category 13: Signed-RSL `.swz` loads (`URLRequest.digest`): **2026-11-29: the goldens are Flash; both rows fail on a missing feature**
++## Category 13: Signed-RSL `.swz` loads (`URLRequest.digest`): **RESOLVED s31 (2026-12-23): both rows pass**
+ 
+-**Current (2026-11-29).** Ruffle's goldens for `avm2/swz` and `avm2/loader_applicationDomain` are FP32 output. FP32
+-checks the `.swz`'s signature against the wall clock, and the file's Adobe Flex leaf certificate expired on
+-2026-02-25. With the projector's clock inside the validity, FP32 loads the file and prints both goldens byte for byte
++`avm2/swz` and `avm2/loader_applicationDomain` load a signed Flex framework RSL. Ruffle's goldens are FP32 output
+ ([`SWFRecompDocs/upstream-comparison/2026-11-swz-signature.md`](../../SWFRecompDocs/upstream-comparison/2026-11-swz-signature.md)).
+-The s29 `flash_fixes` swaps to the #2046 capture are retired (`RUFFLE_VS_FLASH_RETIRED.md`), and the runtime no
+-longer raises #2046: a `URLRequest.digest` is ignored and the file loads, as in Ruffle (#8069).
+-
+-Both rows now fail, and our output is empty. The `URLLoader` delivers the `.swz` bytes, but `Loader.loadBytes` of a
+-DER PKCS#7 / CMS wrapper does nothing. Ruffle unwraps it (`swf::read::extract_swz`, called from
+-`movie_loader_data` when the content type sniffs as unknown) and runs the inner 322 640-byte Flex framework SWF.
+-For us that SWF would also have to be recompiled ahead of time as a child movie. This is a missing feature, not a
+-ceiling.
++`Loader.loadBytes` now unwraps the CMS (PKCS#7) container (`swz_unwrap`, `avm2_display.c`), and the test runner
++extracts the inner 322 640-byte SWF and recompiles it as a child movie (`swz_payload`, `verify_output.py`).
+ 
+-**Decision: won't-do for now.** Both are listed in `ruffle-tests/tests/swfs/avm2/ignored_tests.txt` (suite-local,
+-TRACE axis only; neither test has image comparisons). Prune criterion: SWZ unwrap plus child-movie recompilation of
+-the inner SWF lands, or a session prices it as worth doing.
++Two limits remain. The signature and the certificate dates are not checked (Flash refuses an expired certificate with
++`#2046`). `Loader.load()` of a `.swz` URL is not unwrapped, only `loadBytes`.
+ 
+-(History: until s29 both rows were filed here as a permanent AOT ceiling. In s28–s29 the FP32 #2046 capture was taken
+-as Flash behaviour: `flash_fixes` swaps plus a runtime #2046 path made both rows pass from s29 FINAL (CI run
+-45938113471) until 2026-11-29, when the capture turned out to be an expired certificate. The resolved
+-`avm2/swz` "[file:line] stack suffixes" subsection that stood here is superseded and removed.)
++(History: filed as a permanent ceiling until s29; passed on a swapped #2046 golden from s29 to 2026-11-29; failed on
++the missing feature until s31.)
+ 
+ ---
+ 
+@@ -1246,13 +1240,13 @@ other mechanism of these rows is fixed. The rows stay in `ruffle-tests/ignored_t
+ | ~~`from_shumway/bitmapdata/getpixel-from-embedded`~~ | ~~JPEG decoder parity (Category 9)~~ | **0** | **RESOLVED 2026-11-24 (s27 `w2-jpeg-flash-decode`): IJG v7+ DCT-scaled chroma + truncating YCbCr reproduce Flash `200d04`; ignore entry pruned** |
+ | ~~`visual/simple_shapes/masks`~~ | ~~Graphics: 1-sample rasteriser tie (Category 11)~~ | **0** | **RESOLVED 2026-10-16 (s22 `w2-float-verts`) — vertex quantization, not a tie; image-axis exclusion withdrawn** |
+ | ~~`visual/simple_shapes/masks_equal_clipdepth`~~ | ~~Graphics: 1-sample rasteriser tie (Category 11)~~ | **0** | **RESOLVED 2026-10-16 (s22 `w2-float-verts`) — vertex quantization, not a tie; image-axis exclusion withdrawn** |
+-| `avm2/verify_method_info_duplicate` | Cross-test inconsistent Flash captures (Category 2) — the trailing `#1065` contradicts the PASSING `verify_method_info_oob` | 1 of 2 | Accept; the +1 is only reachable by keying the error on `1121`, which would demote `_oob` to `ruffle_matched`. Suite-local ignore only |
++| `avm2/verify_method_info_duplicate` | Cross-test inconsistent Flash captures (Category 2): the trailing `#1065`, absent from `verify_method_info_oob` | all lines match | **RESOLVED s31**: a third capture (`slot_id_exceeds_trait_count`, `#1107`) prints the `#1065` too, so it is the rule and `#1027` the exception |
+ | ~~`watch_special_recursion_swf7`~~ (= `watch_recursion_swf7`) | ~~Deep watch re-entrancy (SWF7) + o2 addProperty/watch interplay~~ | **0** | **RESOLVED 2026-08-12 — passes 1042/1042. De-listed from `ignored_tests.txt`; see Category 10** |
+ | ~~`watch_special_recursion_double_swf7`~~ (= `watch_recursion_double_swf7`) | ~~Deep mutual watch re-entrancy (130-deep, overflows C stack) + o2 interplay~~ | **0** | **RESOLVED 2026-08-12 — passes 3118/3118. De-listed; see Category 10** |
+ | `avm2/bom` | FP32 for-in order nondeterministic between runs (Category 12) | 3 of 9 | Accept; the golden is one FP32 run's hash order |
+ | `avm2/loader_load` | FP32 for-in order nondeterministic between runs (Category 12) | 2 of 128 | Accept; same mechanism as `bom` |
+ | `from_avmplus/ecma3/Statements/eforin_001` | Implementation-defined `for...in` order (Category 12) | 4 of 16 | Accept; every line is `PASSED!` on both sides, only the sequence differs; avmplus, Ruffle and we produce three different orders; ours is `newobject` insertion order (last pair first), not source order |
+ | `from_avmplus/ecma3/Statements/eforin_002` | Implementation-defined `for...in` order (Category 12) | 10 of 10 | Accept; ours IS insertion order (the ES2015+ rule); `ruffle_matched` unreachable because Ruffle's order differs from ours too |
+-| `avm2/swz`, `avm2/loader_applicationDomain` | Signed `.swz` loadBytes: CMS unwrap + inner Flex SWF as a recompiled child movie not implemented (Category 13) | 2 of 2; 4 of 4 | Accept for now (missing feature, not a ceiling). The s29 #2046 swaps were retired 2026-11-29 (expired certificate) |
++| `avm2/swz`, `avm2/loader_applicationDomain` | Signed `.swz` loadBytes (Category 13) | all lines match | **RESOLVED s31**: CMS unwrap plus the inner SWF as a recompiled child movie |
+ | `avm2/number_tostring` | Corrupt upstream oracle: 31 impossible base-N digits in the Flash capture; upstream `ignore = true` (Category 14) | 168 of 1050 | **RESOLVED s28** (w2b-avm2-d2a): the "impossible digits" ARE Flash's base-N printer, and the exact avmplus D2A port reproduces them: passes (168 → 0). Ignore entry pruned |
+ | `global_proto_decls_delete`, gnash `argstest-v6/v7` | Host-dependent FP32 member order: `System.capabilities.manufacturer` (Category 15) | 2 each | Accept; WIN golden ≠ LNX (3/3 fresh LNX captures agree with ours); no swap |
+diff --git a/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md b/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md
+index b1df7a2d..946fe2ba 100644
+--- a/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md
++++ b/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md
+@@ -1643,3 +1643,39 @@ FP32 SWF6: `ASnative(901,0) == MovieClip.prototype.createEmptyMovieClip` is **fa
+ compared are **false**; SWF5 prints true/true. Ruffle's side was not checked (no corpus row grades it); this is an
+ ours≠Flash record more than a Ruffle≠Flash one. **Decision:** match Flash (landed: `actionMCNativeByASnativeId` returns a fresh wrapper
+ of the stub at SWF6+, mapped back by `actionMCNativeStubOf`). Prune criterion: none.
++
++## s31 AVM2 lifecycle, E4X, filter and text rules where Ruffle's own goldens differ from Ruffle (s31 w1-avm2-lifecycle, 2026-12-23)
++
++Each row's `output.txt` is Ruffle's Flash recording and its `output.ruffle.txt` is what Ruffle prints. None was
++re-captured on our FP32 projector in this session, so anything beyond the golden is marked unverified.
++**Decision for all:** match Flash (landed). Prune criterion: Ruffle deletes the test's `output.ruffle.txt`.
++
++- **SWF ≤ 9 goto during the Construct phase** (`avm2/swf_9_goto_in_{added_handler,added_handler_order,added_to_stage_handler,frame_constructed_handler}`).
++  A goto in an `added`, `addedToStage` or `frameConstructed` handler does not construct its new children on the spot.
++  Flash constructs them after the running Construct walk, in goto order, before `frameConstructed` is broadcast; Ruffle
++  constructs them later or in tree order. Unverified: a goto inside a constructor, and two gotos on one clip (we keep
++  its first place in the order).
++- **Nested frames under a SimpleButton** (`avm2/simplebutton_childevents_multichild`, `timeline/frame_script_button_order`).
++  Flash runs one nested construct/script/exit frame per MovieClip in the up state; Ruffle runs one in all. A clip made
++  with `new` in a frame script, whose `super()` built such a button, has had its script pass by the time it calls
++  `addFrameScript`: its frame 1 script never runs in Flash, and does in Ruffle.
++- **`XML.setNotification`** (`from_avmplus/e4x/XML/setNotification`). Flash also notifies `nodeAdded`, `nodeChanged`,
++  `nodeRemoved`, `textSet`, `attributeRemoved` and `namespaceSet`, and a non-Function argument is TypeError #1034.
++  Unverified: the `value` and `detail` arguments of the node, text and namespace commands (the golden prints only
++  their names).
++- **An overridden `length` getter on an Array subclass** (`from_avmplus/as3/Array/bug_535446`). `join`, `toString`,
++  `concat` and `splice` use the getter's value in Flash and the storage length in Ruffle.
++- **`filters` readback of a script-set filter** (`avm2/gradient_values_readback`; also the exact `45`, `51.23` and
++  `15.5` in `avm2/{drop_shadow,bevel}_filter`). `angle` comes back as the Number given. Only a filter placed by the
++  SWF reads back fixed-point radians (`44.999253346524966`). A `strength` of 1e10 reads back 0. Ruffle rounds every
++  filter through fixed point and saturates the strength.
++- **`TextField.appendText` / `replaceText` / `replaceSelectedText`** (`avm2/edittext_set_text_same_after_edits`). Text
++  added at the end takes the last character's format, not `defaultTextFormat`, and the format at the edit becomes
++  `defaultTextFormat`, even for an empty string. For a field that is not on the stage, `replaceSelectedText` inserts at
++  the start of the selection and removes nothing. Ruffle uses and keeps the default format, and replaces the
++  selection. Text with a line break follows some other rule in Flash (`from_shumway/acid/acid-textfield`,
++  `avm2/edittext_set_html_same`), not worked out; we leave it alone. Unverified: an insertion between two formats, and
++  `replaceSelectedText` on a displayed field.
++- **Slot ids past the trait count** (`avm2/slot_holes_fail`, `avm2/slot_id_exceeds_trait_count`; FP32 captures in the
++  s29 slot-id entry above). Now implemented: the ABC is rejected at load with VerifyError #1107. Classes with an
++  ancestor outside the ABC other than `Object` are not checked (`avm2/slots_force_autoassigned`).
+diff --git a/ruffle-tests/tests/swfs/avm2/ignored_tests.txt b/ruffle-tests/tests/swfs/avm2/ignored_tests.txt
+index b7a9ca77..c3b1f825 100644
+--- a/ruffle-tests/tests/swfs/avm2/ignored_tests.txt
++++ b/ruffle-tests/tests/swfs/avm2/ignored_tests.txt
+@@ -198,12 +198,9 @@ freestanding_superclass
+ #    visible. The cluster is live work — see SWFRecompDocs/plans/
+ #    SWFRecomp-CC-history:SWFRecompDocs/plans/session20-fanout-reports/w1-drift-report.md ss2.)
+ graphics_draw_path
+-simplebutton_childevents_multichild
+ simplebutton_childevents_script_order
+-slot_holes_fail
+ slot_id_exceeds_trait_count
+ sprite_dropTarget
+-swf_9_goto_in_construct_frame
+ weird_superinterface_properties
+ 
+ # --- upstream ignore = true in test.toml (Stage 3 audit, 2026-07-11) ---
+@@ -218,13 +215,8 @@ weird_superinterface_properties
+ # nor `ruffle_matched` is reachable. avm1 ACCEPTED_DIFFS.md Category 14.
+ bytearray_oom
+ 
+-# swz, loader_applicationDomain (2026-11-29): the goldens are FP32 (the s28 #2046 capture was the
+-# .swz's expired Adobe certificate; SWFRecompDocs/upstream-comparison/2026-11-swz-signature.md), so the
+-# flash_fixes swaps and the runtime #2046 path were retired. Both now fail with empty output: loadBytes
+-# of the signed .swz needs a CMS unwrap and the inner Flex SWF recompiled as a child movie (missing
+-# feature, won't-do for now). ruffle-tests/policy/ACCEPTED_DIFFS.md Category 13. Prune when that lands.
+-swz
+-loader_applicationDomain
++# swz, loader_applicationDomain: RESOLVED s31 (w1-avm2-lifecycle: loadBytes unwraps the signed .swz and
++# runs its Flex SWF as a recompiled child movie; both pass, entries pruned). ACCEPTED_DIFFS.md Category 13.
+ 
+ # --- 2026-08-06 s13 hygiene: dispositioned won't-dos that were never listed ---
+ # Each of these is already ruled unwinnable in a disposition doc; without an
+@@ -246,15 +238,11 @@ loader_applicationDomain
+ #   "AVM2 for-in order is Flash-nondeterministic" + RVF EOF s29 entry.
+ # (dependent_strings removed 2026-11-26, s29 w2-disposition-land: golden swapped to the FP32
+ #  capture via flash_fixes; FP32 traces "" for each ruffle::isDependent() call, as we do. pass.)
+-# verify_method_info_duplicate: its expected trailing #1065 contradicts the
+-#   PASSING sibling verify_method_info_oob, whose output.txt is the VerifyError
+-#   alone; both errors come out of the same abc_parser.cpp loop, so emitting the
+-#   #1065 flips this test and demotes _oob pass -> ruffle_matched. NOTE: _oob is
+-#   deliberately NOT listed here — it passes, and listing a passing test hides a
+-#   win (the 2026-08-01 prune criterion). avm1 ACCEPTED_DIFFS.md Category 2.
++# (verify_method_info_duplicate pruned s31: it passes. The #1065 after a rejected ABC is now printed for
++#  every load error except #1027, whose golden, verify_method_info_oob, stops at the VerifyError.
++#  ACCEPTED_DIFFS.md Category 2.)
+ loader_load
+ bom
+-verify_method_info_duplicate
+ 
+ # --- sandbox_type_remote (added 2026-10-16, s22) ---
+ # Was ignored only via the root (AVM1) list, which filter_results.py now
+diff --git a/ruffle-tests/verify_output.py b/ruffle-tests/verify_output.py
+index a61964aa..8c52ee86 100644
+--- a/ruffle-tests/verify_output.py
++++ b/ruffle-tests/verify_output.py
+@@ -1600,6 +1600,43 @@ def embedded_swf_payloads(swf_path):
+     return out
+ 
+ 
++def swz_payload(data):
++    """The SWF inside a signed `.swz` (a DER CMS SignedData wrapper), or None.
++
++    Mirrors Ruffle's `swf::read::extract_swz` and the runtime's `swz_unwrap`:
++    ContentInfo { OID, [0] SignedData { version, digests, { OID, [0] OCTET
++    STRING } } }. The signature is not checked.
++    """
++    def elements(pos, end):
++        while pos + 2 <= end:
++            tag, length = data[pos], data[pos + 1]
++            pos += 2
++            if length & 0x80:
++                n = length & 0x7F
++                if n == 0 or n > 4 or pos + n > end:
++                    return
++                length = int.from_bytes(data[pos:pos + n], "big")
++                pos += n
++            if pos + length > end:
++                return
++            yield tag, pos, pos + length
++            pos += length
++
++    try:
++        outer = next(elements(0, len(data)))
++        wrap = next(e for e in elements(*outer[1:]) if e[0] == 0xA0)
++        signed = next(elements(*wrap[1:]))
++        content = list(elements(*signed[1:]))[2]
++        explicit = list(elements(*content[1:]))[1]
++        tag, start, end = next(elements(*explicit[1:]))
++    except (StopIteration, IndexError):
++        return None
++    payload = bytes(data[start:end])
++    if tag != 0x04 or payload[:3] not in (b"FWS", b"CWS", b"ZWS"):
++        return None
++    return payload
++
++
+ def find_child_swfs(test_dir, extract_dir=None):
+     """Find child .swf/.png/.jpg files (non-test.swf) in a test directory.
+ 
+@@ -1658,6 +1695,21 @@ def find_child_swfs(test_dir, extract_dir=None):
+             if not out.exists() or out.read_bytes() != payload:
+                 out.write_bytes(payload)
+             children.append(out)
++        # A signed `.swz` beside test.swf: the wrapper itself stays a data file
++        # (URLLoader fetches it), and the SWF inside it is what
++        # Loader.loadBytes runs (avm2/swz, avm2/loader_applicationDomain).
++        for swz in sorted(Path(test_dir).glob("*.swz")):
++            payload = swz_payload(swz.read_bytes())
++            if payload is None:
++                continue
++            digest = hashlib.sha256(payload).hexdigest()
++            if digest in on_disk:
++                continue
++            on_disk.add(digest)
++            out = Path(extract_dir) / f"{swz.stem.replace('.', '_')}_swz.swf"
++            if not out.exists() or out.read_bytes() != payload:
++                out.write_bytes(payload)
++            children.append(out)
+     return children
+ 
+ 
+@@ -3550,6 +3602,10 @@ def compile_native(test_dir, num_frames, build_dir, mode="no-graphics", has_imag
+             obj = src.with_suffix(".o")
+             objects.append(obj)
+             _flags = browser_flags if (src.name in browser_tus and "-DOFFSCREEN_RENDER" in common_flags) else common_flags
++            # The Flex framework inside a `.swz` is ~20 MB of generated C in one
++            # file: 187 s at -O2, 45 s at -O0. The tests only look classes up.
++            if "_swz_" in src.name and src.name.endswith("_methods.c"):
++                _flags = [*_flags, "-O0"]
+             proc = subprocess.Popen(
+                 [*cc, "-c", src.name, *_flags, "-o", obj.name],
+                 cwd=str(build_dir),
