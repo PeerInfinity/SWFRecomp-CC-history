@@ -18,7 +18,19 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 
 | # | slug | kind | session id / outcome |
 |---|---|---|---|
-@@ROWS@@
+| 1 | w1-avm1-amf0 | IMPL | session_018CoDi6xfHDFj3HizS3hTDd |
+| 2 | w1-shared-objects | IMPL | session_018CoDi478vKFGrEZ7pwWzAR |
+| 3 | w1-avm1-lazy-proto | IMPL | session_018CoDi7JyQBNfTZguUV5JVc |
+| 4 | w1-net-fileref | IMPL | session_018CoDi7VmndfktnTgSV4ZNQ |
+| 5 | w1-bitmap-filters | IMPL | session_018CoDi864JZ4KXUMhTMUyVB |
+| 6 | w1-avm2-transform | IMPL | session_018CoDi5dCxWvzDETAEYj2q1 |
+| 7 | w1-avm2-classes | IMPL | session_018CoDi3p7EeySRHpYJWDDn1 |
+| 8 | w1-avm2-lifecycle | IMPL | session_018CoDi3V1Y1FHrZcv8Citdd |
+| 9 | w1-fonts-embed | IMPL | session_018CoDi6K7oEZE6tLo8gVqKZ |
+| 10 | w1-rm-avm1-gnash | diagnosis | session_018CoDi6THSLq4Phic9HdpeG |
+| 11 | w1-version-gating | diagnosis | session_018CoDi49wrH84YXaez1vq3N |
+| 12 | w1-exec-order | diagnosis | session_018CoDi3P2sRQPoPgAgbCdS5 |
+| 13 | w1-lowq-pixels | diagnosis | waits for the graphics baseline |
 
 ## Grading runs
 
