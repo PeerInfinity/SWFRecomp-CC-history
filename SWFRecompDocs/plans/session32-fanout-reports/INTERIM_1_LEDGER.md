@@ -15,6 +15,12 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 
 **Interim 1 run:** `51656490938` at `6d130077c`, graphics, `full`, `images=true`. It grades the landed rows above only. Expected: trace +20 and one new row (5,295 rows, 5,085 pass); images +1 and one new passing row; no loss.
 
+### Landed after interim 1 started (graded by interim 2)
+
+| slot | state | trace | images | notes |
+|---|---|---|---|---|
+| w1-gnash-textfield | landed `b91f8341e` | +6: gnash `TextField-v6`, `-v7`, `-v8` and their `__fp13` rows | none | the other 9 variant rows record older players. The caret width is fitted to two values: capture 16 tests it |
+
 ## Flash captures waiting for the machine (quiet window until about 13:00 on 2026-12-24)
 
 1. w1-device-text 1: `device_metrics`, Linux and Windows (compile `Test.as` first; install the two fonts of its `test.toml`).
@@ -32,6 +38,7 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 13. w1-platform-rows 2: an uncaught error in a `Timer` listener and in a `setInterval` callback.
 14. w1-lowq-caps 1: round joins with turns of 50 to 80 degrees, and 90 between 45-degree legs, widths 6 to 24, LOW, Linux (probe still to be written).
 15. w1-lowq-caps 2: `low_caps/Test.as` with square caps and mitre joins, plus one turn per cell, LOW, Linux.
+16. w1-gnash-textfield 1 and 2: `create_probe.py` writes `probe_v{6,7,8}.swf`; traces of all three, 10 frames, and a `--screen` image of `probe_v8.swf`.
 
 ## Leads for wave 2
 
@@ -47,3 +54,6 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 - An unloaded AVM1 child under an AVM2 parent keeps running for ever (`loader_drop_content`).
 - `asnative_instrument`: about 30 player-global wrappers would have to look `ASnative` up when called (M).
 - `acid-stroke-0`: 137 of its 148 wrong pixels are one thin rotated rectangle whose corners land 1 px off (path points of a thin pen at LOW).
+- Painted wrap of a word broken by characters (`tf_ww_wrap_line` in `tag.c`, `avm2_text.c` 3835) still puts the trailing space on its own line.
+- A field whose only word is broken by characters counts one line too many (AVM1, SWF 8).
+- Device-text rows filed as untestable can be checked by swapping the test's font for Liberation Serif and comparing with the FP32 capture.
