@@ -57,3 +57,25 @@ and the two `date_clock_changes` tables (the skipped spring hour: AVM1 follows E
 `w2-avm1-paths/` (2026-12-24): the five probes of `w2-avm1-paths-report.md` on Linux, and Windows runs of gnash `getvariable-v6` to `-v8`, `path_format_test` (each identical to its s28 Linux capture, the extra debug line included) and `avm1/netstream_seek_flv` (`Seek.Complete` and `Buffer.Full` swap places against Linux: order not fixed, so no golden swap).
 
 `w2-gradients/` (2026-12-24): gnash `GradientFillTest` on Windows, two identical runs. Equal to the Flash 9 golden; differs from the Flash 10 golden only in lines 225 and 230.
+
+## Taken by s32-coordinator-3 (2026-12-24)
+
+`w2-avm2-rules/` (requests of `w2-avm2-rules-report.md`, Linux unless named):
+
+| file | what it shows |
+|---|---|
+| `timer_*` | a `Timer` listener runs under `_timerDispatch` and `tick`; `timerComplete` under `dispatchEventFunction`, `dispatchEvent`, `tick`. The place of `onFrame` between them changes from run to run. Landed: `regression/avm2_timer_stack_trace` |
+| `blend_zero` | our formula also holds at alpha 0 and 1; only OVERLAY with a transparent source was off. Landed: `regression/avm2_blend_transparent_ends` |
+| `atom_min.{lnx,win}` | ours equals Linux on all 30 lines, -2^31 included |
+| `weak_unread` | equals ours: reading a dictionary does not change the result |
+| `weak_kinds` | against ours: a key in a reference cycle stays for all 300 frames (ours drops it), and a `BitmapData` key stays until frame 30, when the allocations start (ours drops it at once). The other 13 kinds agree |
+| `script_order_*` (`--no-pin`, 3 runs each) | order of the four frame scripts. `corpus`: Down, Main, Up, Over, equal to the golden (the first 87 lines, then the run goes on). `reversed`: Up, Down, Over with Main FIRST. `one_up`: Over, Main, Up, Down. `swapped`: Up, Main, Down, Over. Runs of one probe agree, so it is a fixed function of the movie, but not of record order or role |
+
+The hand-assembled SWF of `regression/avm2_weak_dictionary_keys` lost its keys in frames 2 and 3 in Flash, not in frame 1 as its golden says; the compiled `WeakKeys.as` gives the golden
+(three more runs) and is the fixture now. The other five hand-assembled fixtures of that slot equal their goldens in Flash (the Windows one, `avm2_sort_int_atoms_32bit`, shares its SWF).
+
+`w2-lowq-strokes/lowq_limits.low.lnx.png`: ours differs in 230 px. Rows 0 to 3 (halving limit): 6 px, both in column 5 of row 1 and 3 (bend 10, shifted control). Rows 4 and 5 (halves that turn
+by 95 to 110 degrees): columns 0 to 3 and 10, 11 wrong, so the second-halving limit is not a plain angle. Three-arc joins: 14 of 96 cells wrong by 1 to 10 px. Row 14 (cubics): exact, so 12 px holds.
+
+Mouse replay (`run_trace.py --mouse`) of `loadMovieTest`, `ButtonEventsTest` and `avm2_loads_avm1`: the traces stop where they stopped without a mouse, with three choices of marker and delay. Not usable
+for these three yet; it does work for `regression/avm1_drag_pick_up_again`.

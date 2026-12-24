@@ -61,10 +61,18 @@ Row lists: `interim-baseline-graphics.json`, `interim-2-graphics.json`, `interim
 | browser-path-resolvers, drag | `966510082` | +1 new row (`avm1_drag_pick_up_again`) | none | touches `tag_stubs.c`: interim 3 needs the no-graphics run |
 | w2-avm1-paths step 2 (`eval` line) and five goldens (RULED for four; `path_format_test` by the two-platform rule) | `069b39ee3` | +1 `avm1/asnative_instrument`; +1 new row (`avm1_eval_path_primitive`); `getvariable-v6..8` and `path_format_test` stay pass | none | the `getvariable-v6..8__fp9` rows failed before and still fail |
 
-**Interim 3 so far, against interim 2:** trace +3 `Stage`, +1, +1, +1 = +6 on old rows, and +7 new rows: 5,161 of 5,333. No loss expected.
+| w2-gradients | `cb009077e` | +1 `GradientFillTest__fp9` | +1 `visual/drawing_api/gradient_focal_point` | `categories=full`; the recompiler lost only unused functions |
+| w2-avm2-rules | `2e8066558` (rebased) | +7 new rows, no old row moves | none | `categories=full` |
+| w2-lowq-strokes | `ac363c83e` | +5 new rows | +3: `avm2/graphics_simple_shapes`, `avm2/graphics_gradients`, `from_shumway/acid/acid-stroke-0`; +5 new rows | two passing HIGH pictures change bytes |
 
-**Delivered, not landed:** w2-gradients (`w2-gradients-report.md`): +1 trace `GradientFillTest__fp9`, +1 picture `gradient_focal_point`. The Windows trace it asked for is in
-`wave-1-captures/w2-gradients/`: FP32 Windows equals `output.fp9.txt`, and differs from `output.fp10.txt` only in lines 225 and 230.
+**Interim 3 runs:** graphics `51687788704` (`full`, `images=true`) and no-graphics `51687791066` (`full`), both at `ac363c83e`. Expected against interim 2: trace +7 on old rows and 19 new rows, so
+**5,174 of 5,345**; pictures 640 + 4 + 5 new = **649**. No loss expected.
+
+### Landed after interim 3 started (graded by interim 4)
+
+| slot | state | trace | images | notes |
+|---|---|---|---|---|
+| Flash captures of w2-avm2-rules | Timer frames, OVERLAY on a transparent source, compiled weak-keys fixture | +2 new rows (`avm2_timer_stack_trace`, `avm2_blend_transparent_ends`) | none | `categories=full` |
 
 ## Flash captures
 
