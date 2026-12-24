@@ -45,3 +45,5 @@ Numbers are those of the capture list in `../INTERIM_1_LEDGER.md`.
 | `tf_v8.lnx.png` | last frame of the `w1-gnash-textfield` probe at SWF 8 (`--screen` equals `draw()`) |
 | `joins2.low`, `square_miter.low`, `thick_curves.low`, `cubics.low`, `thin_bends.low` | LOW strokes and cubic fills; the grid is described in each `Test.as` |
 | `turned_smooth_{high,low}` | the cells of `avm2_turned_bitmap` at 5, 15, 60, 120, 240 and 300 degrees |
+
+`lowq_static_text.low.lnx.png` (`draw()`) and `.screen.png`: the probe of `w1-lowq-scenes` (static text and placed AVM1 fields at LOW). The two differ in 10 px.
