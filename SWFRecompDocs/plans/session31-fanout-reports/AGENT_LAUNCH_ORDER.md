@@ -57,7 +57,7 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | 27 | w3-avm2-3d-strokes | session_018CoDi5CVfNsDJZCauZvnC9, by message (base `61a842cc6`); delivers on `fanout/w3-avm2-display-followups`; landed `06a6f0c45` |
 | 28 | w3-bitmap-objects | session_018CoDi7SpSWy37mB2ENMM8E, by message (base: master after w3-minified-bitmaps lands); delivers on `fanout/w3-high-residues`; landed `19bf231ed` |
 | 29 | w3-3d-queries | session_018CoDi5CVfNsDJZCauZvnC9, by message (base: master after row 27); delivers on `fanout/w3-avm2-display-followups`; landed `da3470847` |
-| 30 | w3-low-curves | session_018CoDi6gUh99DWvkvpRvp6b, by message; delivers on `fanout/w3-low-residues` |
+| 30 | w3-low-curves | session_018CoDi6gUh99DWvkvpRvp6b, by message; delivers on `fanout/w3-low-residues`; landed `4ac92a155` |
 | 31 | w3-attach-bitmap | session_018CoDi7SpSWy37mB2ENMM8E, by message; delivers on `fanout/w3-high-residues`; landed `95cf7c04b` |
 
 ## Local one-task sessions
@@ -81,3 +81,4 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | `51522882586` INTERIM 6 (G full images) | `4335a51eb` | results `b4112ff3d`: 5,262 rows, 5,031 pass + 147 rm + 84 failing. Exactly the ledger: 27 new rows, all pass, no existing row moves | 587 pass / 144 fail: 2 new images pass, 0 lost. Three excess counts moved over 5%: `graphics_simple_shapes` 116 to 106, `mouse_pick_dobj_mask` 102 to 96, `loader_events` 124 to 132 (golden not Flash), as priced |
 | `51544458697` INTERIM 7 (G full images) | `da3470847` | results `282d3c438`: 5,287 rows, 5,057 pass + 147 rm + 83 failing. Exactly the ledger: 25 new rows, all pass; `bitmap_data_thorough/pixelDissolve` mismatch to pass; 0 losses | 601 pass / 143 fail: 13 new images pass, `acid-large` to pass, 0 lost. `acid-blend` and `acid-color-0` excess grow, as priced (closer to FP32 LOW) |
 | `51555239207` / `51555266484` INTERIM 8 (G full images / NG full) | `d1d5ee7ae` | G results `ce8f1c4ff`: 5,289 rows, 5,059 pass + 147 rm + 83 failing. Exactly the ledger: 2 new rows, both pass; 0 losses. NG results `48735e7f6`: 5,057 + 147 + 85; differs from G only by `audio/aac` and `avm2/audio_computespectrum`, 0 losses since interim 4 | 616 pass / 130 fail: 13 to pass (12 LOW paths, `BeginBitmapFill`), 2 new pass, 0 lost |
+| `51580925053` / `51580929727` **INTERIM 9 = FINAL** (G full images / NG full) | `4ac92a155` | dispatched 2026-12-24; ledger `interim9-expected-ledger.md` | |
