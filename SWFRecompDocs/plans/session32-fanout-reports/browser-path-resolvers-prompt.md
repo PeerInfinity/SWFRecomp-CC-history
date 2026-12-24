@@ -12,7 +12,7 @@ coordinator `s32-coordinator` launched you and will send a handshake: reply to i
 2. **Children that a looping sprite drops get no unload** (`action_execution_order_test12`).
 3. Only with context to spare: `unload_movie_removed_clip_targets` (most lines missing, cause unknown): find the cause; port if it is a gate.
 
-The cloud slot `w1-avm1-target-paths` is changing the shared path RULES in the same functions: touch only the `#ifdef` arms, and name every line range you edit. The `regression/` fixtures have a real 200 x 200 stage since `5922d822e`, so a browser gate on them is real.
+The cloud slot `w1-avm1-target-paths` changed the shared path RULES in the same functions and is on master (`a3b285c0c`; its report beside this file lists every function touched, for you): start from it, touch only the `#ifdef` arms, and name every line range you edit. The `regression/` fixtures have a real 200 x 200 stage since `5922d822e`, so a browser gate on them is real.
 
 Native must stay byte-identical (preprocessed md5, all define sets). Read the stderr too: `gcc -E` stops at a missing header and then hashes an almost empty file (it needs the test's `RecompiledTags`,
 `third_party/libtess2`, `lib/zlib`). If a fix must change native code, do NOT push it: commit it to a local branch, describe it in the report, and the coordinator will land and grade it.

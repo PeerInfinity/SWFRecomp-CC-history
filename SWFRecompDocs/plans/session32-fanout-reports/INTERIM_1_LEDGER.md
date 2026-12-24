@@ -21,6 +21,7 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 |---|---|---|---|---|
 | w1-gnash-textfield | landed `b91f8341e` | +6: gnash `TextField-v6`, `-v7`, `-v8` and their `__fp13` rows | none | the other 9 variant rows record older players. The caret width is fitted to two values: capture 16 tests it |
 | w1-bitmap-edges | landed `2e76e750f` | +6 new rows (`avm1_loaded_image_{high,low}`, `avm2_turned_bitmap_{high,low}`, `avm1_bitmap_keep`, `avm2_bitmap_keep`) | +1 (`acid-image`), +6 new rows, no loss | needs `images=true`, `full`, AND no-graphics (`verify_output.py` now passes the LOW quality to those builds). The two `bitmap_keep` pictures are computed, not captured: captures 17 and 18 |
+| w1-avm1-target-paths | landed `a3b285c0c` | +3: `avm1/target_paths/swf5`, `swf6`, `avm1/set_property_values/swf4` | none (80 renders identical) | watch for one extra line `Parameters of primitive types...` in rows the worker did not run |
 
 ## Flash captures waiting for the machine (quiet window until about 13:00 on 2026-12-24)
 
@@ -44,6 +45,8 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 18. w1-bitmap-edges 2: `regression/avm1_bitmap_keep`, the same.
 19. w1-bitmap-edges 3: turned, shrunk, smoothed bitmaps at 5, 15, 60, 120, 240 and 300 degrees, HIGH and LOW (change the angle list, build with mxmlc).
 20. w1-bitmap-edges 4: `avm1_attach_bitmap_high` with a transparent `BitmapData` (build with mtasc).
+21. w1-avm1-target-paths 1: `path_probe_swf6` (build with `make_probes.py`), 1 frame, Linux.
+22. w1-avm1-target-paths 2: `scale_probe_swf4`, 1 frame, `--log-warnings`, Linux.
 - Real-GPU timing of kept mip levels: the page of `mip-cost-probe`, once the machine is free (box lock).
 
 ## Leads for wave 2
@@ -65,3 +68,5 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 - Device-text rows filed as untestable can be checked by swapping the test's font for Liberation Serif and comparing with the FP32 capture.
 - Keep the texture of every AVM2 `Bitmap`, not only shrunk ones (about 0.9 ms per 512 x 512 draw). Measure a blitting game first.
 - AVM1 `applyFilter` with `BlurFilter(0, 0)`; `loadBitmap` of a lossless image without alpha probably should answer `transparent == false`. Both need captures.
+- `actionSetProperty` resolves its target with older helpers than `getProperty`: `a/child` and `a:child` probably do not reach a clip (not measured).
+- FP32 prints the debug line for primitives on `eval` paths too; four passing rows (`getvariable-v6..8`, `path_format_test`) have goldens without it. Golden fixes plus one call, no status gain.
