@@ -55,6 +55,7 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | 25 | w3-avm2-display-followups | session_018CoDi5CVfNsDJZCauZvnC9 (base `28748fbfa`); landed `6c04945a8` |
 | 26 | w3-minified-bitmaps | session_018CoDi7SpSWy37mB2ENMM8E, by message (base `301c80c61`) ; delivers on `fanout/w3-high-residues` |
 | 27 | w3-avm2-3d-strokes | session_018CoDi5CVfNsDJZCauZvnC9, by message (base `61a842cc6`); delivers on `fanout/w3-avm2-display-followups` |
+| 28 | w3-bitmap-objects | session_018CoDi7SpSWy37mB2ENMM8E, by message (base: master after w3-minified-bitmaps lands); delivers on `fanout/w3-high-residues` |
 
 ## Local one-task sessions
 
@@ -73,3 +74,4 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | `51467922548` / `51467926570` INTERIM 3 (G full / NG full) | `a6c2271e3` | results `b3310c9b0`: 5,214 rows, 4,946 pass + 175 rm + 93 failing. Exactly the corrected ledger, same moves as no-graphics | not run | results `0d232203c`: 5,214 rows, 4,944 pass + 175 rm + 95 failing. Exactly the corrected ledger: 27 mismatch and 13 rm rows to pass, 3 new rows, and the 5 `avm2/all_classes/display` losses that `716d0d201` repairs |
 | `51485879085` / `51485882638` INTERIM 4 (G full images / NG full) | `662097b28` | results `802f1ea44`: 5,221 rows, 4,985 pass + 152 rm + 84 failing. Exactly the ledger: 23 rm and 9 mismatch rows to pass, 7 new rows, 0 losses | 583 pass / 145 fail, no flips; new `avm1_lines_in_open_fill` passes; failing comparisons: 7 closer (`acid-mask` by a third, `acid-image` 757 to 452), `acid-scale` 44 to 45 and `stage3d_fractal` slightly farther | results `24b73caa1`: 5,221 rows, 4,983 pass + 152 rm + 86 failing, same moves as graphics; only the two usual audio rows differ between modes |
 | `51508563979` INTERIM 5 (G full images) | `28748fbfa` | results `a089fa873`: 5,235 rows, 5,004 pass + 147 rm + 84 failing. Exactly the ledger: 5 rm rows to pass, 14 new rows, 0 losses | 585 pass / 144 fail: `blur_quality` to pass, 0 losses; closer: `symbol_class_conflict` 5,022 to 449, `away3d_advanced_shallow_water_demo` 1.33M to 1.06M | not run |
+| `51522882586` INTERIM 6 (G full images) | `4335a51eb` | results `b4112ff3d`: 5,262 rows, 5,031 pass + 147 rm + 84 failing. Exactly the ledger: 27 new rows, all pass, no existing row moves | 587 pass / 144 fail: 2 new images pass, 0 lost. Three excess counts moved over 5%: `graphics_simple_shapes` 116 to 106, `mouse_pick_dobj_mask` 102 to 96, `loader_events` 124 to 132 (golden not Flash), as priced |

@@ -9,3 +9,5 @@ Run `51522882586`, code `4335a51eb`, graphics, full, images. The browser-only co
 - **w3-oracle-followups** `014ae219a` (both modes; the recompiler changed): 21 new rows, all pass: regression/avm1_init_first_proto_read_v{6,7,8}, avm1_placed_onconstruct_inherited, avm1_rewind_instance_numbers_{button,sprite,text}{,_control},
   avm1_swf5_string_bytes, avm1_textsnapshot_runs, avm2_textfield_replace_caret_v{10,11}, avm2_textfield_replace_selection_v{10,38}, avm2_textline_recreate_reset, avm2_textfield_edit_selection_v{14,15},
   avm2_textfield_default_after_edit_v{9,11}. New image, pass: regression/avm1_embed_mixed_style_v8. avm1/form_loader_encoding_2 stays pass, on its new golden. No existing row or image moves.
+
+**Graded: exact.** 27 new passes, no other status move in 5,235 shared rows and 741 shared images.

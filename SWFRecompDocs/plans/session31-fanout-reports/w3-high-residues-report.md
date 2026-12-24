@@ -1,3 +1,6 @@
+> **Superseded in part.** Item 1 and the patch are replaced by `w3-minified-bitmaps-report.md` / `.patch`: the sampler below was fitted on a LOW
+> recording. Do not apply `w3-high-residues.patch`. Items 2 to 5 stand.
+
 # s31 w3-high-residues: Flash's minified bitmap fills at HIGH, and the other HIGH rows whose golden is Flash
 
 Developed against `e0f9142bf`; the patch is on `301c80c6` (merged after the last full A/B; that commit only changes AVM1 member gating). Upstream Ruffle corpus `a2040c9aea45a91f73cfef708bf5f8a9b74446a4`.
