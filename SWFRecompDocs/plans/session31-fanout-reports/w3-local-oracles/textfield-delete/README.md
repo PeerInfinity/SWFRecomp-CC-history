@@ -15,3 +15,5 @@ With `restrict` fixed, these lines are all that differs from the golden (`output
 | 1199 | 6, 7, 8 | `_root._parent = x` is dropped | `fake_parent` |
 | the "width on autoSize=center" lines (2) | 6, 7, 8 | 60 | 63 |
 | "After reducing _width: textWidth" | 8 | 9 | 10 |
+
+SWF 6, 7 and 10 are the SWF 8 file with its version byte changed: `mtasc` writes a truncated file for this source below SWF 8.
