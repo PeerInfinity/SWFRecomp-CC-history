@@ -56,7 +56,8 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 ## Local one-task sessions
 
 - Browser ladder #1 `browser-replace-setname`: launched 2026-12-23 (brief `browser-replace-setname-prompt.md`), cwd verified. Done: `9c67478dc`, `a9b5c1748` (browser only), and its branch landed as `878a06fc1`.
-- Browser ladder #2 `browser-load-slot`: launched 2026-12-23 (brief `browser-load-slot-prompt.md`).
+- Browser ladder #2 `browser-load-slot`: launched 2026-12-23 (brief `browser-load-slot-prompt.md`). Done: `f4720425d` (browser only) and its branch `c98bbca66`.
+- Browser ladder #3 `browser-root-wrap`: launched 2026-12-23 (brief `browser-root-wrap-prompt.md`).
 
 ## Grading runs
 
