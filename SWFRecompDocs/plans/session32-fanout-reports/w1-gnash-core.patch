@@ -1,0 +1,1876 @@
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index 31bbb742..eed23890 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -4073,16 +4073,18 @@ static ASFunction g_ns_pause_func;
+ typedef struct {
+ 	int active;
+ 	ASObject* ns_obj;
+-	int pending_start;   // play() called, fire Play.Start/Buffer.Full on next tick
++	int pending_start;   // play() called, fire Play.Start on next tick
++	int full_pending;    // Buffer.Full owed; waits while the stream is paused
++	int seek_pending;    // a seek restarted an ended stream: Seek.Complete owed
++	int empty_pending;   // playback ended, Buffer.Empty owed on the next tick
+ 	int playing;
+ 	int paused;
++	int completed;       // playback reached end
+ 	double duration_s;   // video duration from FLV metadata
+ 	double elapsed_ms;   // playback time elapsed
+-	int completed;       // playback reached end
+-	int has_metadata;    // onMetaData should be dispatched
+-	double meta_width;
+-	double meta_height;
+-	double meta_framerate;
++	double last_ts_ms;   // timestamp of the FLV's last audio/video tag
++	const unsigned char* meta;  // AMF0 argument of onMetaData (NULL: none)
++	size_t meta_len;
+ 	double bytes_total;  // loaded FLV byte length (bytesLoaded/bytesTotal getters)
+ } ActiveNetStream;
+ 
+@@ -4650,93 +4652,55 @@ int hasActiveLocalConnections(void)
+ 	return g_lc_message_count > 0;
+ }
+ 
+-// Parse FLV header and extract duration from onMetaData script tag.
+-// Returns duration in seconds, or 0 if parsing fails.
+-static double flv_parse_duration(const unsigned char* data, int len,
+-                                 double* out_width, double* out_height, double* out_framerate)
+-{
+-	*out_width = 0; *out_height = 0; *out_framerate = 0;
+-	if (len < 13 || data[0] != 'F' || data[1] != 'L' || data[2] != 'V') return 0;
+-	int offset = 9; // skip FLV header
+-	offset += 4;    // skip first PreviousTagSize
++typedef struct {
++	const unsigned char* meta;  // the AMF0 value that follows "onMetaData"
++	size_t meta_len;
++	double duration_s;          // its `duration` number, 0 when absent
++	double last_ts_ms;          // timestamp of the last audio or video tag
++} FlvInfo;
++
++// The `duration` number of an onMetaData value: key length, key, number marker,
++// big-endian double.
++static double flv_meta_duration(const unsigned char* meta, size_t len)
++{
++	static const unsigned char key[] = "\0\x08" "duration";  // NUL ends it: the number marker
++	for (size_t p = 0; p + sizeof(key) + 8 <= len; p++)
++	{
++		if (memcmp(meta + p, key, sizeof(key)) != 0) continue;
++		u64 bits = 0;
++		for (int i = 0; i < 8; i++) bits = (bits << 8) | meta[p + sizeof(key) + i];
++		double v;
++		memcpy(&v, &bits, 8);
++		return v;
++	}
++	return 0;
++}
+ 
++// Walk an FLV's tags for the numbers NetStream reports.
++static void flv_scan(const unsigned char* data, int len, FlvInfo* out)
++{
++	static const unsigned char meta_name[] = "\x02\0\x0A" "onMetaData";
++	const int name_len = (int) sizeof(meta_name) - 1;
++	memset(out, 0, sizeof(*out));
++	if (len < 13 || data[0] != 'F' || data[1] != 'L' || data[2] != 'V') return;
++	int offset = 9 + 4;  // FLV header, first PreviousTagSize
+ 	while (offset + 11 < len)
+ 	{
+-		int tag_type = data[offset];
+-		int tag_size = (data[offset+1] << 16) | (data[offset+2] << 8) | data[offset+3];
+-		int tag_data_start = offset + 11;
+-		if (tag_data_start + tag_size > len) break;
+-
+-		if (tag_type == 18) // Script data tag
++		const unsigned char* tag = data + offset;
++		int size = (tag[1] << 16) | (tag[2] << 8) | tag[3];
++		if (offset + 11 + size > len) break;
++		if (tag[0] == 8 || tag[0] == 9)
++			out->last_ts_ms = (double) (((u32) tag[7] << 24) | ((u32) tag[4] << 16)
++			                            | ((u32) tag[5] << 8) | (u32) tag[6]);
++		else if (tag[0] == 18 && out->meta == NULL && size > name_len
++		         && memcmp(tag + 11, meta_name, (size_t) name_len) == 0)
+ 		{
+-			// Parse AMF: expect string "onMetaData" then ECMA array
+-			int p = tag_data_start;
+-			int tag_end = tag_data_start + tag_size;
+-			if (p >= tag_end || data[p] != 0x02) goto next_tag; // AMF string type
+-			p++;
+-			if (p + 2 > tag_end) goto next_tag;
+-			int slen = (data[p] << 8) | data[p+1]; p += 2;
+-			if (p + slen > tag_end) goto next_tag;
+-			if (slen != 10 || memcmp(data + p, "onMetaData", 10) != 0) goto next_tag;
+-			p += slen;
+-
+-			// Expect ECMA array (type 0x08)
+-			if (p >= tag_end || data[p] != 0x08) goto next_tag;
+-			p++;
+-			if (p + 4 > tag_end) goto next_tag;
+-			// int count = (data[p]<<24)|(data[p+1]<<16)|(data[p+2]<<8)|data[p+3];
+-			p += 4;
+-
+-			double duration = 0;
+-			// Parse key-value pairs until end marker
+-			while (p + 3 < tag_end)
+-			{
+-				if (data[p] == 0x00 && data[p+1] == 0x00 && data[p+2] == 0x09) break; // end marker
+-				int klen = (data[p] << 8) | data[p+1]; p += 2;
+-				if (p + klen > tag_end) break;
+-				const char* key = (const char*)(data + p); p += klen;
+-
+-				if (p >= tag_end) break;
+-				int vtype = data[p]; p++;
+-
+-				if (vtype == 0x00) // Number (8 bytes, big-endian double)
+-				{
+-					if (p + 8 > tag_end) break;
+-					// big-endian to host double
+-					unsigned char dbuf[8];
+-					for (int i = 0; i < 8; i++) dbuf[i] = data[p + 7 - i];
+-					double val;
+-					memcpy(&val, dbuf, 8);
+-					p += 8;
+-
+-					if (klen == 8 && memcmp(key, "duration", 8) == 0) duration = val;
+-					else if (klen == 5 && memcmp(key, "width", 5) == 0) *out_width = val;
+-					else if (klen == 6 && memcmp(key, "height", 6) == 0) *out_height = val;
+-					else if (klen == 9 && memcmp(key, "framerate", 9) == 0) *out_framerate = val;
+-				}
+-				else if (vtype == 0x01) // Boolean (1 byte)
+-				{
+-					if (p + 1 > tag_end) break;
+-					p += 1;
+-				}
+-				else if (vtype == 0x02) // String
+-				{
+-					if (p + 2 > tag_end) break;
+-					int vslen = (data[p] << 8) | data[p+1]; p += 2;
+-					if (p + vslen > tag_end) break;
+-					p += vslen;
+-				}
+-				else
+-				{
+-					break; // Unknown type, stop parsing
+-				}
+-			}
+-			return duration;
++			out->meta = tag + 11 + name_len;
++			out->meta_len = (size_t) (size - name_len);
++			out->duration_s = flv_meta_duration(out->meta, out->meta_len);
+ 		}
+-next_tag:
+-		offset = tag_data_start + tag_size + 4; // +4 for PreviousTagSize
++		offset += 11 + size + 4;
+ 	}
+-	return 0;
+ }
+ 
+ // Decode a ScreenVideo (codec 3) keyframe to RGBA pixel buffer.
+@@ -5082,12 +5046,37 @@ int actionGetEmbeddedVideoFramePixels(size_t char_id, u16 frame_num,
+ 	return 0;
+ }
+ 
++// The function a NetStream carries (own or inherited) under a handler name.
++static ASFunction* ns_handler(ASObject* ns, const char* name)
++{
++	ActionVar* handler = getPropertyWithPrototype(ns, name, (u32) strlen(name));
++	if (handler == NULL || handler->type != ACTION_STACK_VALUE_FUNCTION) return NULL;
++	return (ASFunction*)(uintptr_t)handler->data.numeric_value;
++}
++
++// Call a NetStream handler with one argument; `this` is the stream.
++static void ns_call_handler(SWFAppContext* app_context, ASObject* ns, ASFunction* func,
++                            ActionVar* arg)
++{
++	ActionVar this_var = {0};
++	this_var.type = ACTION_STACK_VALUE_OBJECT;
++	this_var.data.numeric_value = (u64)(uintptr_t)ns;
++
++	InvokeOpts opts = { .flags = INV_CAPTURED_SCOPE | INV_LOCAL_SCOPE | INV_BIND_THIS };
++	if (func->function_type == 2) opts.flags |= INV_BASE_CLIP;
++
++	g_special_depth++;
++	if (g_special_depth >= MAX_SPECIAL_DEPTH) { g_special_depth--; return; }
++	g_call_depth++;
++	(void) invokeFunctionValue(app_context, func, &this_var, arg, 1, &opts);
++	g_call_depth--;
++	g_special_depth--;
++}
++
+ static void ns_dispatch_onStatus(SWFAppContext* app_context, ASObject* ns,
+                                   const char* code, const char* level)
+ {
+-	ActionVar* handler = getPropertyWithPrototype(ns, "onStatus", 8);
+-	if (handler == NULL || handler->type != ACTION_STACK_VALUE_FUNCTION) return;
+-	ASFunction* func = (ASFunction*)(uintptr_t)handler->data.numeric_value;
++	ASFunction* func = ns_handler(ns, "onStatus");
+ 	if (func == NULL) return;
+ 
+ 	// Create event object: { code: "...", level: "..." }
+@@ -5102,79 +5091,47 @@ static void ns_dispatch_onStatus(SWFAppContext* app_context, ASObject* ns,
+ 	ActionVar event_arg = {0};
+ 	event_arg.type = ACTION_STACK_VALUE_OBJECT;
+ 	event_arg.data.numeric_value = (u64)event_obj;
+-
+-	g_special_depth++;
+-	if (g_special_depth >= MAX_SPECIAL_DEPTH) { g_special_depth--; return; }
+-
+-	// Migrated to the unified invokeFunctionValue core (Function-Dispatch
+-	// Consolidation, Stage 4) — identical ritual to lc_dispatch_onStatus.
+-	// The old type-1 arm's missing clamp/pad and unchecked simple_func call
+-	// are fixed by the core (the arm is only reachable with an active stream,
+-	// i.e. under HAS_DATA_FILES).
+-	ActionVar this_var = {0};
+-	this_var.type = ACTION_STACK_VALUE_OBJECT;
+-	this_var.data.numeric_value = (u64)(uintptr_t)ns;
+-
+-	InvokeOpts opts = { .flags = INV_CAPTURED_SCOPE | INV_LOCAL_SCOPE };
+-	if (func->function_type == 2) opts.flags |= INV_BASE_CLIP;
+-
+-	g_call_depth++;
+-	(void) invokeFunctionValue(app_context, func, &this_var, &event_arg, 1, &opts);
+-	g_call_depth--;
+-
+-	g_special_depth--;
++	ns_call_handler(app_context, ns, func, &event_arg);
+ }
+ 
+-static void ns_dispatch_onMetaData(SWFAppContext* app_context, ASObject* ns,
+-                                    double duration, double width, double height, double framerate)
++// onMetaData(info): `info` is the script tag's own AMF0 value, so an ECMA array
++// arrives as an Array holding every key of the file, in file order.
++static void ns_dispatch_onMetaData(SWFAppContext* app_context, ActiveNetStream* st)
+ {
+-	ActionVar* handler = getPropertyWithPrototype(ns, "onMetaData", 10);
+-	if (handler == NULL || handler->type != ACTION_STACK_VALUE_FUNCTION) return;
+-	ASFunction* func = (ASFunction*)(uintptr_t)handler->data.numeric_value;
+-	if (func == NULL) return;
+-
+-	// Create metadata object
+-	ASObject* meta = allocObject(app_context, 8);
+-	ActionVar dv = {0}; dv.type = ACTION_STACK_VALUE_F64;
+-	VAL(double, &dv.data.numeric_value) = duration;
+-	setProperty(app_context, meta, "duration", 8, &dv);
+-	VAL(double, &dv.data.numeric_value) = width;
+-	setProperty(app_context, meta, "width", 5, &dv);
+-	VAL(double, &dv.data.numeric_value) = height;
+-	setProperty(app_context, meta, "height", 6, &dv);
+-	VAL(double, &dv.data.numeric_value) = framerate;
+-	setProperty(app_context, meta, "framerate", 9, &dv);
+-
+-	ActionVar meta_arg = {0};
+-	meta_arg.type = ACTION_STACK_VALUE_OBJECT;
+-	meta_arg.data.numeric_value = (u64)meta;
++	ASFunction* func = ns_handler(st->ns_obj, "onMetaData");
++	if (func == NULL || st->meta == NULL) return;
+ 
+-	g_special_depth++;
+-	if (g_special_depth >= MAX_SPECIAL_DEPTH) { g_special_depth--; return; }
+-
+-	// Migrated to the unified invokeFunctionValue core (Function-Dispatch
+-	// Consolidation, Stage 4) — identical ritual to lc_dispatch_onStatus.
+-	// (Note the meta object deliberately has no Object.prototype — pre-existing
+-	// divergence from the onStatus event objects, preserved.)
+-	ActionVar this_var = {0};
+-	this_var.type = ACTION_STACK_VALUE_OBJECT;
+-	this_var.data.numeric_value = (u64)(uintptr_t)ns;
+-
+-	InvokeOpts opts = { .flags = INV_CAPTURED_SCOPE | INV_LOCAL_SCOPE };
+-	if (func->function_type == 2) opts.flags |= INV_BASE_CLIP;
+-
+-	g_call_depth++;
+-	(void) invokeFunctionValue(app_context, func, &this_var, &meta_arg, 1, &opts);
+-	g_call_depth--;
+-
+-	g_special_depth--;
++	ActionVar info;
++	Avm1AmfDates dates = {0};
++	unsigned char* const body = (unsigned char*) st->meta;
++	avm1AmfDeserializeArgs(app_context, &body, &st->meta_len, 1, 0, &info, &dates);
++	avm1AmfFinishDates(app_context, &dates, 1);
++	ns_call_handler(app_context, st->ns_obj, func, &info);
+ }
+ 
+ #ifdef HAS_DATA_FILES
+ extern DataFileEntry* findDataFile(const char* name);
+ #endif
+ 
++// The slot play() uses: the stream's own, else a free one, else one whose
++// stream has ended (an ended stream keeps its slot so `time`, `bytesTotal` and
++// a later seek() still work).
++static ActiveNetStream* ns_claim_slot(ASObject* ns)
++{
++	ActiveNetStream* free_slot = NULL;
++	ActiveNetStream* ended = NULL;
++	for (int i = 0; i < MAX_ACTIVE_NETSTREAMS; i++)
++	{
++		ActiveNetStream* st = &g_active_netstreams[i];
++		if (st->active && st->ns_obj == ns) return st;
++		if (!st->active) { if (free_slot == NULL) free_slot = st; }
++		else if (st->completed && !st->empty_pending && ended == NULL) ended = st;
++	}
++	return free_slot != NULL ? free_slot : ended;
++}
++
+ static void videoProbeStreamSize(ASObject* ns, const unsigned char* data, int len);
++static ActiveNetStream* nsFindActive(ASObject* obj);
+ char* actionVarToUtf8Alloc(SWFAppContext* app_context, ActionVar* v, u32* out_len);
+ static ActionVar builtin_ns_play(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
+ {
+@@ -5215,35 +5172,22 @@ static ActionVar builtin_ns_play(SWFAppContext* app_context, ActionVar* args, u3
+ 	DataFileEntry* entry = findDataFile(basename);
+ 	if (entry == NULL) return ret;
+ 
+-	// Parse FLV to get duration
+-	double width = 0, height = 0, framerate = 0;
+-	double duration = flv_parse_duration((const unsigned char*)entry->content, entry->content_length,
+-	                                      &width, &height, &framerate);
+-	if (duration <= 0) duration = 1.0; // fallback
+-
+-	// Register as active NetStream
+-	int slot = -1;
+-	for (int i = 0; i < MAX_ACTIVE_NETSTREAMS; i++)
+-	{
+-		if (!g_active_netstreams[i].active) { slot = i; break; }
+-		// Reuse slot if same ns_obj (re-play)
+-		if (g_active_netstreams[i].ns_obj == ns) { slot = i; break; }
+-	}
+-	if (slot < 0) return ret;
+-
+-	g_active_netstreams[slot].active = 1;
+-	g_active_netstreams[slot].ns_obj = ns;
+-	g_active_netstreams[slot].pending_start = 1;
+-	g_active_netstreams[slot].playing = 0;
+-	g_active_netstreams[slot].paused = 0;
+-	g_active_netstreams[slot].duration_s = duration;
+-	g_active_netstreams[slot].elapsed_ms = 0;
+-	g_active_netstreams[slot].completed = 0;
+-	g_active_netstreams[slot].has_metadata = 1;
+-	g_active_netstreams[slot].meta_width = width;
+-	g_active_netstreams[slot].meta_height = height;
+-	g_active_netstreams[slot].meta_framerate = framerate;
+-	g_active_netstreams[slot].bytes_total = (double)entry->content_length;
++	FlvInfo flv;
++	flv_scan((const unsigned char*)entry->content, entry->content_length, &flv);
++	if (flv.duration_s <= 0) flv.duration_s = 1.0; // fallback
++
++	ActiveNetStream* st = ns_claim_slot(ns);
++	if (st == NULL) return ret;
++	memset(st, 0, sizeof(*st));
++	st->active = 1;
++	st->ns_obj = ns;
++	st->pending_start = 1;
++	st->full_pending = 1;
++	st->duration_s = flv.duration_s;
++	st->last_ts_ms = flv.last_ts_ms;
++	st->meta = flv.meta;
++	st->meta_len = flv.meta_len;
++	st->bytes_total = (double)entry->content_length;
+ 	g_has_active_netstreams = 1;
+ 
+ 	// Decode first video frame (ScreenVideo only)
+@@ -5260,6 +5204,7 @@ static ActionVar builtin_ns_play(SWFAppContext* app_context, ActionVar* args, u3
+ 	return ret;
+ }
+ 
++static double coerceVarToNumber(SWFAppContext* app_context, ActionVar* v);
+ static ActionVar builtin_ns_seek(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
+ {
+ 	(void)registers;
+@@ -5267,17 +5212,26 @@ static ActionVar builtin_ns_seek(SWFAppContext* app_context, ActionVar* args, u3
+ 	ActionVar ret = {0}; ret.type = ACTION_STACK_VALUE_UNDEFINED;
+ 	if (ns == NULL) return ret;
+ 
+-	// Find the active stream for this ns
+-	for (int i = 0; i < MAX_ACTIVE_NETSTREAMS; i++)
++	ActiveNetStream* st = nsFindActive(ns);
++	if (st == NULL) return ret;
++	if (!st->completed)
+ 	{
+-		if (g_active_netstreams[i].active && g_active_netstreams[i].ns_obj == ns)
+-		{
+-			// Fire Seek.Notify synchronously
+-			ns_dispatch_onStatus(app_context, ns, "NetStream.Seek.Notify", "status");
+-			break;
+-		}
++		// Fire Seek.Notify synchronously
++		ns_dispatch_onStatus(app_context, ns, "NetStream.Seek.Notify", "status");
++		return ret;
+ 	}
+-
++	// A seek on a stream that has ended plays it again: no Seek.Notify, no second
++	// Play.Start or onMetaData, but Buffer.Full and then Seek.Complete, and the
++	// Buffer.Empty of the first ending never comes (NetStream-SquareTest).
++	double to_ms = (arg_count > 0) ? coerceVarToNumber(app_context, &args[0]) * 1000.0 : 0.0;
++	if (!(to_ms > 0.0)) to_ms = 0.0;
++	st->elapsed_ms = to_ms;
++	st->completed = 0;
++	st->empty_pending = 0;
++	st->playing = 1;
++	st->full_pending = 1;
++	st->seek_pending = 1;
++	g_has_active_netstreams = 1;
+ 	return ret;
+ }
+ 
+@@ -5313,66 +5267,65 @@ static ActionVar builtin_ns_pause(SWFAppContext* app_context, ActionVar* args, u
+ 	return ret;
+ }
+ 
++// Advance one stream by a tick. Returns 1 while it still has something to do.
++// A handler can restart the stream with play() or seek(), so the state is read
++// again after every event.
++static int ns_tick(SWFAppContext* app_context, ActiveNetStream* st, double frame_duration_ms)
++{
++	ASObject* ns = st->ns_obj;
++	int opening = st->pending_start;
++	if (opening)
++	{
++		st->pending_start = 0;
++		st->playing = 1;
++		ns_dispatch_onStatus(app_context, ns, "NetStream.Play.Start", "status");
++	}
++	if (st->empty_pending)
++	{
++		st->empty_pending = 0;
++		ns_dispatch_onStatus(app_context, ns, "NetStream.Buffer.Empty", "status");
++	}
++	else if (st->full_pending && st->playing && !st->paused)
++	{
++		// A paused stream reports its full buffer only once it is resumed.
++		int sought = st->seek_pending;
++		st->full_pending = 0;
++		st->seek_pending = 0;
++		ns_dispatch_onStatus(app_context, ns, "NetStream.Buffer.Full", "status");
++		if (sought) ns_dispatch_onStatus(app_context, ns, "NetStream.Seek.Complete", "status");
++	}
++	else if (!opening && st->playing && !st->paused)
++	{
++		st->elapsed_ms += frame_duration_ms;
++		if (st->elapsed_ms >= st->duration_s * 1000.0)
++		{
++			st->completed = 1;
++			st->playing = 0;
++			st->empty_pending = 1;
++			ns_dispatch_onStatus(app_context, ns, "NetStream.Buffer.Flush", "status");
++			if (st->completed) ns_dispatch_onStatus(app_context, ns, "NetStream.Play.Stop", "status");
++		}
++	}
++	if (opening) ns_dispatch_onMetaData(app_context, st);
++	return !st->completed || st->empty_pending;
++}
++
+ void processNetStreams(SWFAppContext* app_context, double frame_duration_ms)
+ {
+ 	if (!g_has_active_netstreams) return;
+ 
+ 	int any_active = 0;
+ 	for (int i = 0; i < MAX_ACTIVE_NETSTREAMS; i++)
+-	{
+-		if (!g_active_netstreams[i].active) continue;
+-
+-		ActiveNetStream* ns = &g_active_netstreams[i];
+-
+-		if (ns->pending_start)
+-		{
+-			ns->pending_start = 0;
+-			ns->playing = 1;
+-			// Fire Play.Start and Buffer.Full
+-			ns_dispatch_onStatus(app_context, ns->ns_obj, "NetStream.Play.Start", "status");
+-			ns_dispatch_onStatus(app_context, ns->ns_obj, "NetStream.Buffer.Full", "status");
+-			// Dispatch onMetaData if we parsed metadata
+-			if (ns->has_metadata)
+-			{
+-				ns_dispatch_onMetaData(app_context, ns->ns_obj,
+-				                        ns->duration_s, ns->meta_width,
+-				                        ns->meta_height, ns->meta_framerate);
+-				ns->has_metadata = 0;
+-			}
+-			any_active = 1;
+-			continue;
+-		}
+-
+-		if (ns->playing && !ns->paused && !ns->completed)
+-		{
+-			ns->elapsed_ms += frame_duration_ms;
+-			if (ns->elapsed_ms >= ns->duration_s * 1000.0)
+-			{
+-				// Playback complete
+-				ns->completed = 1;
+-				ns->playing = 0;
+-				ns_dispatch_onStatus(app_context, ns->ns_obj, "NetStream.Buffer.Flush", "status");
+-				ns_dispatch_onStatus(app_context, ns->ns_obj, "NetStream.Play.Stop", "status");
+-				ns_dispatch_onStatus(app_context, ns->ns_obj, "NetStream.Buffer.Empty", "status");
+-				ns->active = 0;
+-			}
+-			else
+-			{
+-				any_active = 1;
+-			}
+-		}
+-		else
+-		{
+-			any_active = 1; // paused or waiting — still active
+-		}
+-	}
++		if (g_active_netstreams[i].active)
++			any_active |= ns_tick(app_context, &g_active_netstreams[i], frame_duration_ms);
+ 
+-	if (!any_active)
++	// A handler may have started a stream in a slot the loop had already passed.
++	for (int i = 0; i < MAX_ACTIVE_NETSTREAMS && !any_active; i++)
+ 	{
+-		g_has_active_netstreams = 0;
+-		for (int i = 0; i < MAX_ACTIVE_NETSTREAMS; i++)
+-			if (g_active_netstreams[i].active) { g_has_active_netstreams = 1; break; }
++		ActiveNetStream* st = &g_active_netstreams[i];
++		any_active = st->active && (!st->completed || st->empty_pending);
+ 	}
++	g_has_active_netstreams = any_active;
+ }
+ 
+ int hasActiveNetStreams(void)
+@@ -23061,18 +23014,45 @@ static ActionVar builtin_xml_onData(SWFAppContext* app_context, ActionVar* args,
+ // post-load synchronous checks). `content` points at the static
+ // DataFileEntry buffer, so no copy is needed; NULL content means the load
+ // failed and onData(undefined) → onLoad(false) should fire.
+-typedef struct {
++typedef struct XmlLoadDeferred {
+ 	ASObject* doc;
+ 	const char* content;
+ 	u32 content_length;
+ 	u8 byte_strings;   // loaded by SWF 5 or below code: the file is cp1252
++	u8 superseded;     // a later load() on the same document replaced this one
++	struct XmlLoadDeferred* next;
+ } XmlLoadDeferred;
+ 
++// Loads that were requested and have not been delivered yet.
++static XmlLoadDeferred* g_xml_loads_pending = NULL;
++
++// From SWF 8 a document has one load at a time: load() while another one is pending gives one
++// onData / onLoad, not two. gnash XML.as loads gnash.xml twice in a frame and FP32 runs onLoad
++// twice at SWF 5 to 7 and once at SWF 8 (XML-v8). That the later request is the one that
++// survives is not pinned: both ask for the same file there.
++static void xml_supersede_pending_loads(ASObject* doc) {
++	if (EFFECTIVE_SWF_VERSION() < 8 || doc->native_type != NATIVE_XML) return;
++	for (XmlLoadDeferred* p = g_xml_loads_pending; p != NULL; p = p->next)
++		if (p->doc == doc) p->superseded = 1;
++}
++
++static void xml_unlink_pending_load(XmlLoadDeferred* d) {
++	XmlLoadDeferred** link = &g_xml_loads_pending;
++	while (*link != NULL && *link != d) link = &(*link)->next;
++	if (*link == d) *link = d->next;
++}
++
+ static void aq_dispatch_xml_load(SWFAppContext* app_context, void* user) {
+ 	XmlLoadDeferred* d = (XmlLoadDeferred*) user;
+ 	if (d == NULL) return;
+ 	swf_log_fetch_flush();
++	xml_unlink_pending_load(d);
+ 	ASObject* doc = d->doc;
++	if (d->superseded) {
++		releaseObject(app_context, doc);
++		free(d);
++		return;
++	}
+ 	if (doc != NULL) {
+ 		if (d->content != NULL && d->content_length > 0) {
+ 			// Orphan existing children (the real DOM list) before re-parsing
+@@ -23219,6 +23199,10 @@ static ActionVar builtin_xml_load(SWFAppContext* app_context, ActionVar* args, u
+ 	// Defer the parse + onData + onLoad to after the current script completes.
+ 	XmlLoadDeferred* d = (XmlLoadDeferred*) malloc(sizeof(XmlLoadDeferred));
+ 	if (d != NULL) {
++		xml_supersede_pending_loads(doc);
++		d->superseded = 0;
++		d->next = g_xml_loads_pending;
++		g_xml_loads_pending = d;
+ 		d->doc = doc;
+ 		d->content = success ? data->content : NULL;
+ 		d->content_length = success ? (u32)data->content_length : 0;
+@@ -47805,6 +47789,12 @@ static ActiveNetStream* nsFindActive(ASObject* obj)
+ 	return NULL;
+ }
+ 
++// Playback position; a stream that has ended stays at its last tag.
++static double nsPositionMs(const ActiveNetStream* st)
++{
++	return st->completed ? st->last_ts_ms : st->elapsed_ms;
++}
++
+ enum { NS_PROP_BUFFER_LENGTH, NS_PROP_BUFFER_TIME, NS_PROP_BYTES_LOADED,
+        NS_PROP_BYTES_TOTAL, NS_PROP_TIME, NS_PROP_CURRENT_FPS, NS_PROP_LIVE_DELAY,
+        NS_PROP_UNKNOWN };
+@@ -47816,7 +47806,17 @@ static ActionVar nsNativeGet(void* this_obj, int which)
+ 	if (!nsIsNetStreamInstance(ns)) return r;
+ 	double v = 0.0;
+ 	switch (which) {
+-	case NS_PROP_BUFFER_LENGTH:  // Ruffle stub: reports buffer_time
++	case NS_PROP_BUFFER_LENGTH: {
++		// A local file is buffered whole: what is left up to its last tag.
++		ActiveNetStream* a = nsFindActive(ns);
++		if (a != NULL && !a->pending_start)
++		{
++			v = (a->last_ts_ms - nsPositionMs(a)) / 1000.0;
++			if (v < 0.0) v = 0.0;
++			break;
++		}
++	}
++	/* fallthrough */  // no stream yet: buffer_time, as Ruffle's stub reports
+ 	case NS_PROP_BUFFER_TIME: {
+ 		NsNativeState* st = nsFindNativeState(ns);
+ 		v = st ? st->buffer_time : NS_DEFAULT_BUFFER_TIME;
+@@ -47830,7 +47830,7 @@ static ActionVar nsNativeGet(void* this_obj, int which)
+ 	}
+ 	case NS_PROP_TIME: {
+ 		ActiveNetStream* a = nsFindActive(ns);
+-		v = (a && a->playing) ? a->elapsed_ms / 1000.0 : 0.0;
++		v = a ? nsPositionMs(a) / 1000.0 : 0.0;
+ 		break;
+ 	}
+ 	// decodedFrames / videocodec / audiocodec: FP32 defines them, their values
+@@ -48184,10 +48184,14 @@ typedef struct {
+ 	MovieClip* mc;
+ 	ASObject* ns;      // attached NetStream (attachVideo), NULL if none
+ 	int w, h;          // last decoded size (kept after close / detach)
++	int smoothing;     // script-set values; the renderer does not read them yet
++	double deblocking;
+ } VideoInstState;
+ static VideoInstState g_video_inst_states[MAX_VIDEO_INST_STATES];
+ 
+ static ASFunction g_video_width_getter, g_video_height_getter, g_video_size_setter;
++static ASFunction g_video_smoothing_getter, g_video_smoothing_setter;
++static ASFunction g_video_deblocking_getter, g_video_deblocking_setter;
+ 
+ static VideoInstState* videoInstState(MovieClip* mc, int create)
+ {
+@@ -48379,6 +48383,45 @@ static ActionVar videoAttachVideo(SWFAppContext* app_context, ActionVar* args, u
+ 	return as_undef();
+ }
+ 
++// `smoothing` (Boolean) and `deblocking` (Number): Flash defines them on the
++// prototype with width and height (gnash NetStream-SquareTest). Only their
++// presence has been measured; the values here are the documented defaults.
++static ActionVar videoSmoothingGetter(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
++{
++	(void)app_context; (void)args; (void)arg_count; (void)registers;
++	MovieClip* mc = videoReceiverMc(this_obj);
++	if (mc == NULL) return as_undef();
++	VideoInstState* st = videoInstState(mc, 0);
++	return as_bool(st != NULL && st->smoothing);
++}
++
++static ActionVar videoSmoothingSetter(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
++{
++	(void)app_context; (void)registers;
++	MovieClip* mc = videoReceiverMc(this_obj);
++	if (mc != NULL && arg_count > 0)
++		videoInstState(mc, 1)->smoothing = as_truthy(app_context, &args[0]);
++	return as_undef();
++}
++
++static ActionVar videoDeblockingGetter(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
++{
++	(void)app_context; (void)args; (void)arg_count; (void)registers;
++	MovieClip* mc = videoReceiverMc(this_obj);
++	if (mc == NULL) return as_undef();
++	VideoInstState* st = videoInstState(mc, 0);
++	return as_num(st != NULL ? st->deblocking : 0.0);
++}
++
++static ActionVar videoDeblockingSetter(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
++{
++	(void)registers;
++	MovieClip* mc = videoReceiverMc(this_obj);
++	if (mc != NULL && arg_count > 0)
++		videoInstState(mc, 1)->deblocking = coerceVarToNumber(app_context, &args[0]);
++	return as_undef();
++}
++
+ static void videoDefineLazyProps(SWFAppContext* app_context, ASObject* proto)
+ {
+ 	if (g_video_width_getter.advanced_func == NULL)
+@@ -48389,15 +48432,27 @@ static void videoDefineLazyProps(SWFAppContext* app_context, ASObject* proto)
+ 		g_video_height_getter.advanced_func = (Function2Ptr) videoHeightGetter;
+ 		g_video_size_setter.function_type = 2;
+ 		g_video_size_setter.advanced_func = (Function2Ptr) geomNoopSetter;
++		g_video_smoothing_getter.function_type = 2;
++		g_video_smoothing_getter.advanced_func = (Function2Ptr) videoSmoothingGetter;
++		g_video_smoothing_setter.function_type = 2;
++		g_video_smoothing_setter.advanced_func = (Function2Ptr) videoSmoothingSetter;
++		g_video_deblocking_getter.function_type = 2;
++		g_video_deblocking_getter.advanced_func = (Function2Ptr) videoDeblockingGetter;
++		g_video_deblocking_setter.function_type = 2;
++		g_video_deblocking_setter.advanced_func = (Function2Ptr) videoDeblockingSetter;
+ 	}
+ 	setAddPropertyWithFlags(app_context, proto, "width", 5, &g_video_width_getter,
+ 	                        &g_video_size_setter, PROPERTY_FLAGS_DEFAULT);
+ 	setAddPropertyWithFlags(app_context, proto, "height", 6, &g_video_height_getter,
+ 	                        &g_video_size_setter, PROPERTY_FLAGS_DEFAULT);
+-	// Ruffle declares both VERSION_6: hidden from SWF5 code (hasOwnProperty
++	setAddPropertyWithFlags(app_context, proto, "smoothing", 9, &g_video_smoothing_getter,
++	                        &g_video_smoothing_setter, PROPERTY_FLAGS_DEFAULT);
++	setAddPropertyWithFlags(app_context, proto, "deblocking", 10, &g_video_deblocking_getter,
++	                        &g_video_deblocking_setter, PROPERTY_FLAGS_DEFAULT);
++	// Ruffle declares width and height VERSION_6: hidden from SWF5 code (hasOwnProperty
+ 	// still sees them), the same flash_flags mask AsBroadcaster.initialize uses.
+-	static const char* const names[2] = { "width", "height" };
+-	for (int i = 0; i < 2; i++)
++	static const char* const names[4] = { "width", "height", "smoothing", "deblocking" };
++	for (int i = 0; i < 4; i++)
+ 	{
+ 		ASProperty* p = findPropertyRaw(proto, names[i], (u32) strlen(names[i]));
+ 		if (p != NULL) p->flash_flags = 0x0080;
+@@ -92711,7 +92766,8 @@ void actionGcMarkRoots(void)
+ 	// rooting keeps pointer-identity lookups valid; entries are never
+ 	// reclaimed today, so this preserves the existing lifetime).
+ 	for (int i = 0; i < MAX_ACTIVE_NETSTREAMS; i++)
+-		if (g_active_netstreams[i].active)
++		if (g_active_netstreams[i].active
++		    && (!g_active_netstreams[i].completed || g_active_netstreams[i].empty_pending))
+ 			swfGcMarkObject(g_active_netstreams[i].ns_obj);
+ 	for (int i = 0; i < g_ns_native_state_count; i++)
+ 		swfGcMarkObject(g_ns_native_states[i].obj);
+diff --git a/SWFModernRuntime/src/actionmodern/date.c b/SWFModernRuntime/src/actionmodern/date.c
+index 5e91bede..6d340818 100644
+--- a/SWFModernRuntime/src/actionmodern/date.c
++++ b/SWFModernRuntime/src/actionmodern/date.c
+@@ -51,6 +51,23 @@ static int g_date_tza_init = 0;
+ 
+ static double date_day(double t) { return floor(t / DATE_MS_PER_DAY); }
+ 
++// The player's double -> int32 cast: truncates, and gives INT32_MIN for NaN, the infinities and
++// every value outside the int32 range (x86 cvttsd2si). Written out so that it is not C UB.
++static int32_t date_cast_i32(double x) {
++	if (!(x > -2147483649.0 && x < 2147483648.0)) return INT32_MIN;
++	return (int32_t)x;
++}
++
++// Wrapping int32 addition (the cast result above can sit at the edge of the range).
++static int32_t date_add_i32(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }
++
++// Remainder as the getters compute it: cast first, then add `m` once if it is negative. A
++// non-finite `x` therefore gives INT32_MIN + m, which is what Flash prints for `new Date(Infinity)`.
++static int32_t date_rem_i32(double x, int32_t m) {
++	int32_t r = date_cast_i32(fmod(x, (double)m));
++	return r < 0 ? date_add_i32(r, m) : r;
++}
++
+ static double date_time_within_day(double t) {
+ 	double r = fmod(t, DATE_MS_PER_DAY);
+ 	if (r < 0) r += DATE_MS_PER_DAY;
+@@ -72,15 +89,23 @@ static double date_time_from_year(double y) {
+ 	return DATE_MS_PER_DAY * date_day_from_year(y);
+ }
+ 
++// The search runs on int32 years, starting from two estimates that go through the cast above.
++// Below the int32 range both estimates collapse to INT32_MIN + 1970: that is the year Flash
++// reports (-2147481678) for a non-finite time and for a year that overflowed.
+ static double date_year_from_time(double t) {
+-	// Binary search for the year
+ 	double day = date_day(t);
+-	// Approximate year
+-	double y = floor(day / 365.2425) + 1970.0;
+-	// Adjust: find the year such that day_from_year(y) <= day < day_from_year(y+1)
+-	while (date_day_from_year(y + 1) <= day) y++;
+-	while (date_day_from_year(y) > day) y--;
+-	return y;
++	int32_t low = date_add_i32(date_cast_i32(floor(day / (t < 0.0 ? 365.0 : 366.0))), 1970);
++	int32_t high = date_add_i32(date_cast_i32(ceil(day / (t < 0.0 ? 366.0 : 365.0))), 1970);
++	while (low < high) {
++		int32_t pivot = date_cast_i32(((double)low + (double)high) / 2.0);
++		if (date_time_from_year((double)pivot) <= t) {
++			if (date_time_from_year((double)pivot + 1.0) > t) return (double)pivot;
++			low = pivot + 1;
++		} else {
++			high = pivot - 1;
++		}
++	}
++	return (double)low;
+ }
+ 
+ static int date_in_leap_year(double t) {
+@@ -89,7 +114,7 @@ static int date_in_leap_year(double t) {
+ }
+ 
+ static int date_day_within_year(double t) {
+-	return (int)(date_day(t) - date_day_from_year(date_year_from_time(t)));
++	return date_cast_i32(date_day(t) - date_day_from_year(date_year_from_time(t)));
+ }
+ 
+ static const int date_month_start[2][13] = {
+@@ -110,41 +135,17 @@ static int date_date_from_time(double t) {
+ 	int dwy = date_day_within_year(t);
+ 	int leap = date_in_leap_year(t);
+ 	int m = date_month_from_time(t);
+-	return dwy - date_month_start[leap][m] + 1;
++	return date_add_i32(dwy, 1 - date_month_start[leap][m]);
+ }
+ 
+-static int date_week_day(double t) {
+-	double d = fmod(date_day(t) + 4.0, 7.0); // Jan 1 1970 = Thursday (4)
+-	if (d < 0) d += 7.0;
+-	return (int)d;
+-}
++static int date_week_day(double t) { return date_rem_i32(date_day(t) + 4.0, 7); } // 1 Jan 1970 = Thursday (4)
+ 
+-static double date_hour_from_time(double t) { return fmod(floor(t / DATE_MS_PER_HOUR), 24.0); }
+-static double date_min_from_time(double t) { return fmod(floor(t / DATE_MS_PER_MINUTE), 60.0); }
+-static double date_sec_from_time(double t) { return fmod(floor(t / DATE_MS_PER_SECOND), 60.0); }
+-static double date_ms_from_time(double t) { return floor(fmod(t, DATE_MS_PER_SECOND)); }
+-
+-// Fix negative modular results and -0 for time components
+-static double date_hour_from_time_safe(double t) {
+-	double r = date_hour_from_time(t);
+-	if (r < 0) r += 24.0;
+-	return r + 0.0;
+-}
+-static double date_min_from_time_safe(double t) {
+-	double r = date_min_from_time(t);
+-	if (r < 0) r += 60.0;
+-	return r + 0.0;
+-}
+-static double date_sec_from_time_safe(double t) {
+-	double r = date_sec_from_time(t);
+-	if (r < 0) r += 60.0;
+-	return r + 0.0;
+-}
+-static double date_ms_from_time_safe(double t) {
+-	double r = date_ms_from_time(t);
+-	if (r < 0) r += 1000.0;
+-	return r + 0.0;
+-}
++// The hour is taken half a millisecond late: Flash prints UTC hour 0, minute 59, second 59.999
++// for a time that ends 1 ms before the hour and is too large for the double to hold the half.
++static double date_hour_from_time_safe(double t) { return date_rem_i32(floor((t + 0.5) / DATE_MS_PER_HOUR), 24); }
++static double date_min_from_time_safe(double t) { return date_rem_i32(floor(t / DATE_MS_PER_MINUTE), 60); }
++static double date_sec_from_time_safe(double t) { return date_rem_i32(floor(t / DATE_MS_PER_SECOND), 60); }
++static double date_ms_from_time_safe(double t) { return date_rem_i32(t, 1000); }
+ 
+ static double date_make_time(double hour, double min, double sec, double ms) {
+ 	if (!isfinite(hour) || !isfinite(min) || !isfinite(sec) || !isfinite(ms)) {
+@@ -155,11 +156,12 @@ static double date_make_time(double hour, double min, double sec, double ms) {
+ }
+ 
+ static double date_make_day(double year, double month, double date_d) {
+-	if (!isfinite(year) || !isfinite(month)) return NAN;
+-	year = trunc(year);
++	// Only the year goes through the int32 cast: a NaN or infinite year is a (very early) year,
++	// a NaN or infinite month makes the day NaN.
++	if (!isfinite(month)) return NAN;
+ 	month = trunc(month);
+ 	if (isfinite(date_d)) date_d = trunc(date_d);
+-	double y = year + floor(month / 12.0);
++	double y = (double)date_cast_i32(trunc(year) + floor(month / 12.0));
+ 	double m = fmod(month, 12.0);
+ 	if (m < 0) m += 12.0;
+ 	int mi = (int)m;
+@@ -198,8 +200,9 @@ static void date_ensure_tza(void) {
+ #else
+ 	double base = (double) time(NULL) * 1000.0;
+ #endif
+-	double jan = date_c_offset_ms_at(base - 33.0 * DATE_MS_PER_DAY);
+-	double jul = date_c_offset_ms_at(base + 148.0 * DATE_MS_PER_DAY);
++	double year_start = date_time_from_year(date_year_from_time(base));
++	double jan = date_c_offset_ms_at(year_start + DATE_MS_PER_DAY);
++	double jul = date_c_offset_ms_at(year_start + 182.0 * DATE_MS_PER_DAY);
+ 	if (isnan(jan)) jan = 0.0;
+ 	if (isnan(jul)) jul = jan;
+ 	g_date_local_tza_ms = jan < jul ? jan : jul;
+@@ -214,17 +217,17 @@ static double date_dst_ta(double t) {
+ 	return off - g_date_local_tza_ms;
+ }
+ 
+-// Full offset (standard + DST) at UTC instant t, in ms.
+-static double date_offset_ms_at_utc(double t) {
+-	date_ensure_tza();
+-	return g_date_local_tza_ms + date_dst_ta(t);
+-}
+-
+ static double date_utc_to_local(double t) {
+ 	date_ensure_tza();
+ 	return t + g_date_local_tza_ms + date_dst_ta(t);
+ }
+ 
++// Offset from UTC in minutes, as the player computes it: from the difference of the two times. For
++// a time too large to hold single milliseconds the result has a fraction (345.0027 for 345).
++static double date_offset_minutes(double t) {
++	return (date_utc_to_local(t) - t) / DATE_MS_PER_MINUTE;
++}
++
+ static double date_local_to_utc(double t) {
+ 	date_ensure_tza();
+ 	return t - g_date_local_tza_ms - date_dst_ta(t - g_date_local_tza_ms);
+@@ -294,22 +297,13 @@ static ActionVar builtin_date_toString(SWFAppContext* app_context, ActionVar* ar
+ 	int min = (int)date_min_from_time_safe(lt);
+ 	int sec = (int)date_sec_from_time_safe(lt);
+ 
+-	int offset_min = (int)(date_offset_ms_at_utc(t) / DATE_MS_PER_MINUTE);
+-	int offset_h = offset_min / 60;
+-	int offset_m = offset_min % 60;
+-	if (offset_m < 0) offset_m = -offset_m;
++	int offset_min = date_cast_i32(date_offset_minutes(t));
++	int offset_abs = offset_min < 0 ? -offset_min : offset_min;
+ 
+ 	char buf[80];
+-	int year_i = (int)y;
+-	if (year_i < 0) {
+-		snprintf(buf, sizeof(buf), "%s %s %d %02d:%02d:%02d GMT%+03d%02d %d",
+-			date_day_names[wday], date_month_names[month], day,
+-			hour, min, sec, offset_h, offset_m, year_i);
+-	} else {
+-		snprintf(buf, sizeof(buf), "%s %s %d %02d:%02d:%02d GMT%+03d%02d %d",
+-			date_day_names[wday], date_month_names[month], day,
+-			hour, min, sec, offset_h, offset_m, year_i);
+-	}
++	snprintf(buf, sizeof(buf), "%s %s %d %02d:%02d:%02d GMT%c%02d%02d %d",
++		date_day_names[wday], date_month_names[month], day,
++		hour, min, sec, offset_min < 0 ? '-' : '+', offset_abs / 60, offset_abs % 60, (int)y);
+ 
+ 	return date_return_string(app_context, buf, (u32)strlen(buf));
+ }
+@@ -372,7 +366,7 @@ static ActionVar builtin_date_##name(SWFAppContext* app_context, ActionVar* args
+ 	(void)app_context; (void)args; (void)arg_count; (void)registers; \
+ 	if (!date_has_backing(this_obj)) { ActionVar _u = {0}; _u.type = ACTION_STACK_VALUE_UNDEFINED; return _u; } \
+ 	double t = date_get_time((ASObject*)this_obj); \
+-	if (isnan(t) || !isfinite(t)) return mathReturnDouble(NAN); \
++	if (isnan(t)) return mathReturnDouble(NAN); /* an infinite time has fields (date_rem_i32) */ \
+ 	if (is_utc) { return mathReturnDouble(expr_utc); } \
+ 	else { double lt = date_utc_to_local(t); (void)lt; return mathReturnDouble(expr_local); } \
+ }
+@@ -409,7 +403,7 @@ static ActionVar builtin_date_getTimezoneOffset(SWFAppContext* app_context, Acti
+ 	if (!date_has_backing(this_obj)) { ActionVar _u = {0}; _u.type = ACTION_STACK_VALUE_UNDEFINED; return _u; }
+ 	double t = date_get_time((ASObject*)this_obj);
+ 	if (isnan(t) || !isfinite(t)) return mathReturnDouble(NAN);
+-	return mathReturnDouble(-(date_offset_ms_at_utc(t) / DATE_MS_PER_MINUTE));
++	return mathReturnDouble(-date_offset_minutes(t));
+ }
+ 
+ // --- 17 setter methods ---
+@@ -680,10 +674,8 @@ static ActionVar builtin_date_UTC(SWFAppContext* app_context, ActionVar* args, u
+ 	}
+ 
+ 	double year_d = date_arg_to_double(app_context, &args[0]);
+-	// Year: C-style int32 cast for NaN/Infinity handling (matches Flash)
+-	int32_t yi = (int32_t)year_d;
+-	double year = (double)yi;
+-	if (yi < 100) year = 1900.0 + year;
++	// Year below 100 (negative included) counts from 1900; NaN / Infinity: see date_make_day
++	double year = year_d < 100.0 ? year_d + 1900.0 : year_d;
+ 
+ 	double month = date_arg_to_double(app_context, &args[1]);
+ 	double day   = (arg_count >= 3) ? date_arg_to_double(app_context, &args[2]) : 1.0;
+@@ -739,10 +731,8 @@ ASObject* actionDateConstruct(SWFAppContext* app_context, ActionVar* args, u32 a
+ 	} else {
+ 		// 2-7 args: year, month [, day [, hour [, min [, sec [, ms]]]]]
+ 		double year_d = date_arg_to_double(app_context, &args[0]);
+-		// Year: C-style int32 cast for NaN/Infinity handling (matches Flash)
+-		int32_t yi = (int32_t)year_d;
+-		double year = (double)yi;
+-		if (yi < 100) year = 1900.0 + year;
++		// Year below 100 (negative included) counts from 1900; NaN / Infinity: see date_make_day
++		double year = year_d < 100.0 ? year_d + 1900.0 : year_d;
+ 
+ 		double month = date_arg_to_double(app_context, &args[1]);
+ 		double day   = (arg_count >= 3) ? date_arg_to_double(app_context, &args[2]) : 1.0;
+@@ -811,9 +801,7 @@ static ActionVar builtin_date_constructor(SWFAppContext* app_context, ActionVar*
+ 		t = date_arg_to_double(app_context, &args[0]);
+ 	} else {
+ 		double year_d = date_arg_to_double(app_context, &args[0]);
+-		int32_t yi = (int32_t)year_d;
+-		double year = (double)yi;
+-		if (yi < 100) year = 1900.0 + year;
++		double year = year_d < 100.0 ? year_d + 1900.0 : year_d;
+ 		double month = date_arg_to_double(app_context, &args[1]);
+ 		double day   = (arg_count >= 3) ? date_arg_to_double(app_context, &args[2]) : 1.0;
+ 		double hour  = (arg_count >= 4) ? date_arg_to_double(app_context, &args[3]) : 0.0;
+diff --git a/SWFModernRuntime/src/libswf/input_events.c b/SWFModernRuntime/src/libswf/input_events.c
+index af300b94..698c01e7 100644
+--- a/SWFModernRuntime/src/libswf/input_events.c
++++ b/SWFModernRuntime/src/libswf/input_events.c
+@@ -55,10 +55,20 @@ typedef struct {
+     InputEventType type;
+     float x, y;    // for mouse events (stage pixels)
+     int code;      // for key events, text codepoint
++    int ascii;     // for key events: the character typed, 0 for none
+     char ctrl[32]; // for TEXT_CONTROL
+     char text[1024]; // for SET_CLIPBOARD_TEXT
+ } InputEvent;
+ 
++// "<keyCode> <charCode> <location>". Key.getAscii() is the character, so "p"
++// gives 112 where the key code is 80. A line with the key code alone (older
++// scripts) falls back to the code when it is printable.
++static void parse_key_line(const char* args, InputEvent* ev)
++{
++    if (sscanf(args, "%d %d", &ev->code, &ev->ascii) < 2)
++        ev->ascii = (ev->code >= 32 && ev->code <= 126) ? ev->code : 0;
++}
++
+ InputEvent* g_events = NULL;
+ size_t g_event_count = 0;
+ size_t g_event_pos = 0;
+@@ -96,9 +106,9 @@ void input_events_load(const char* path)
+         else if (strncmp(line, "MOUSE_WHEEL ", 12) == 0)
+             { sscanf(line + 12, "%d", &ev.code); ev.type = EV_MOUSE_WHEEL; }
+         else if (strncmp(line, "KEY_DOWN ", 9) == 0)
+-            { sscanf(line + 9, "%d", &ev.code); ev.type = EV_KEY_DOWN; }
++            { parse_key_line(line + 9, &ev); ev.type = EV_KEY_DOWN; }
+         else if (strncmp(line, "KEY_UP ", 7) == 0)
+-            { sscanf(line + 7, "%d", &ev.code); ev.type = EV_KEY_UP; }
++            { parse_key_line(line + 7, &ev); ev.type = EV_KEY_UP; }
+         else if (strncmp(line, "TEXT_INPUT ", 11) == 0)
+             { sscanf(line + 11, "%d", &ev.code); ev.type = EV_TEXT_INPUT; }
+         else if (strncmp(line, "TEXT_CONTROL ", 13) == 0)
+@@ -287,7 +297,7 @@ static void input_events_deliver(SWFAppContext* app_context, InputEvent* ev)
+             app_context->keys.toggled[ev->code] ^= 1;
+         }
+         app_context->keys.last_key_down = ev->code;
+-        app_context->keys.last_key_ascii = (ev->code >= 32 && ev->code <= 126) ? ev->code : 0;
++        app_context->keys.last_key_ascii = ev->ascii;
+         dispatch_clip_event_flag(app_context, CLIP_EVENT_KEY_DOWN);
+         actionDispatchKeyDownToFocused(app_context, ev->code);
+         actionDispatchKeyDown(app_context);
+@@ -357,7 +367,7 @@ static void input_events_deliver(SWFAppContext* app_context, InputEvent* ev)
+         if (ev->code >= 0 && ev->code < 256)
+             app_context->keys.down[ev->code] = 0;
+         app_context->keys.last_key_down = ev->code;
+-        app_context->keys.last_key_ascii = (ev->code >= 32 && ev->code <= 126) ? ev->code : 0;
++        app_context->keys.last_key_ascii = ev->ascii;
+         dispatch_clip_event_flag(app_context, CLIP_EVENT_KEY_UP);
+         actionDispatchKeyUpToFocused(app_context, ev->code);
+         actionDispatchKeyUp(app_context);
+diff --git a/SWFModernRuntime/src/libswf/swf_core.c b/SWFModernRuntime/src/libswf/swf_core.c
+index f936fef0..59a2c652 100644
+--- a/SWFModernRuntime/src/libswf/swf_core.c
++++ b/SWFModernRuntime/src/libswf/swf_core.c
+@@ -510,10 +510,20 @@ typedef struct {
+     InputEventType type;
+     float x, y;    // for mouse events (stage pixels)
+     int code;      // for key events, text codepoint
++    int ascii;     // for key events: the character typed, 0 for none
+     char ctrl[32]; // for TEXT_CONTROL
+     char text[1024]; // for SET_CLIPBOARD_TEXT
+ } InputEvent;
+ 
++// "<keyCode> <charCode> <location>". Key.getAscii() is the character, so "p"
++// gives 112 where the key code is 80. A line with the key code alone (older
++// scripts) falls back to the code when it is printable.
++static void parse_key_line(const char* args, InputEvent* ev)
++{
++    if (sscanf(args, "%d %d", &ev->code, &ev->ascii) < 2)
++        ev->ascii = (ev->code >= 32 && ev->code <= 126) ? ev->code : 0;
++}
++
+ static InputEvent* g_events = NULL;
+ static size_t g_event_count = 0;
+ static size_t g_event_pos = 0;
+@@ -551,9 +561,9 @@ void input_events_load(const char* path)
+         else if (strncmp(line, "MOUSE_WHEEL ", 12) == 0)
+             { sscanf(line + 12, "%d", &ev.code); ev.type = EV_MOUSE_WHEEL; }
+         else if (strncmp(line, "KEY_DOWN ", 9) == 0)
+-            { sscanf(line + 9, "%d", &ev.code); ev.type = EV_KEY_DOWN; }
++            { parse_key_line(line + 9, &ev); ev.type = EV_KEY_DOWN; }
+         else if (strncmp(line, "KEY_UP ", 7) == 0)
+-            { sscanf(line + 7, "%d", &ev.code); ev.type = EV_KEY_UP; }
++            { parse_key_line(line + 7, &ev); ev.type = EV_KEY_UP; }
+         else if (strncmp(line, "TEXT_INPUT ", 11) == 0)
+             { sscanf(line + 11, "%d", &ev.code); ev.type = EV_TEXT_INPUT; }
+         else if (strncmp(line, "TEXT_CONTROL ", 13) == 0)
+@@ -756,8 +766,7 @@ static void input_events_deliver(SWFAppContext* app_context, InputEvent* ev)
+             app_context->keys.toggled[ev->code] ^= 1;
+         }
+         app_context->keys.last_key_down = ev->code;
+-        // ASCII value: printable ASCII range (32-126)
+-        app_context->keys.last_key_ascii = (ev->code >= 32 && ev->code <= 126) ? ev->code : 0;
++        app_context->keys.last_key_ascii = ev->ascii;
+         // Dispatch onClipEvent(keyDown) to all clips
+         dispatch_clip_event_flag(app_context, CLIP_EVENT_KEY_DOWN);
+         // Dispatch onKeyDown to focused MC (fires before Key broadcast)
+@@ -841,7 +850,7 @@ static void input_events_deliver(SWFAppContext* app_context, InputEvent* ev)
+             app_context->keys.down[ev->code] = 0;
+         // Update Key.getCode()/getAscii() for the keyUp event
+         app_context->keys.last_key_down = ev->code;
+-        app_context->keys.last_key_ascii = (ev->code >= 32 && ev->code <= 126) ? ev->code : 0;
++        app_context->keys.last_key_ascii = ev->ascii;
+         // Dispatch onClipEvent(keyUp) to all clips
+         dispatch_clip_event_flag(app_context, CLIP_EVENT_KEY_UP);
+         // Dispatch onKeyUp to focused MC
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_date_casts_us_pacific/Dejagnu.swf b/ruffle-tests/tests/swfs/regression/avm1_date_casts_us_pacific/Dejagnu.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..575fffe03b2d4b38f08d3becc30de984f22fac69
+GIT binary patch
+literal 10574
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_date_casts_us_pacific/output.txt b/ruffle-tests/tests/swfs/regression/avm1_date_casts_us_pacific/output.txt
+new file mode 100644
+index 00000000..40caf464
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_date_casts_us_pacific/output.txt
+@@ -0,0 +1,357 @@
++SWF8
++
++[Date.as debug-22403-05c7ba106]
++PASSED: typeof(Date) == 'function' [./Date.as:29]
++PASSED: typeof(Date.prototype) == 'object' [./Date.as:30]
++PASSED: typeof(Date.prototype.__proto__) == 'object' [./Date.as:31]
++PASSED: Date.prototype.__proto__ == Object.prototype [./Date.as:32]
++PASSED: typeof(Date.__proto__) == 'object' [./Date.as:34]
++PASSED: Date.__proto__ == Function.prototype [./Date.as:35]
++PASSED: Date.prototype.hasOwnProperty('getDate') [./Date.as:37]
++PASSED: Date.prototype.hasOwnProperty('getDay') [./Date.as:38]
++PASSED: Date.prototype.hasOwnProperty('getFullYear') [./Date.as:39]
++PASSED: Date.prototype.hasOwnProperty('getHours') [./Date.as:40]
++PASSED: Date.prototype.hasOwnProperty('getMilliseconds') [./Date.as:41]
++PASSED: Date.prototype.hasOwnProperty('getMinutes') [./Date.as:42]
++PASSED: Date.prototype.hasOwnProperty('getMonth') [./Date.as:43]
++PASSED: Date.prototype.hasOwnProperty('getSeconds') [./Date.as:44]
++PASSED: Date.prototype.hasOwnProperty('getTime') [./Date.as:45]
++PASSED: Date.prototype.hasOwnProperty('getTimezoneOffset') [./Date.as:46]
++PASSED: Date.prototype.hasOwnProperty('getUTCDate') [./Date.as:47]
++PASSED: Date.prototype.hasOwnProperty('getUTCDay') [./Date.as:48]
++PASSED: Date.prototype.hasOwnProperty('getUTCFullYear') [./Date.as:49]
++PASSED: Date.prototype.hasOwnProperty('getUTCHours') [./Date.as:50]
++PASSED: Date.prototype.hasOwnProperty('getUTCMilliseconds') [./Date.as:51]
++PASSED: Date.prototype.hasOwnProperty('getUTCMinutes') [./Date.as:52]
++PASSED: Date.prototype.hasOwnProperty('getUTCMonth') [./Date.as:53]
++PASSED: Date.prototype.hasOwnProperty('getUTCSeconds') [./Date.as:54]
++PASSED: Date.prototype.hasOwnProperty('getYear') [./Date.as:55]
++PASSED: Date.prototype.hasOwnProperty('setDate') [./Date.as:56]
++PASSED: Date.prototype.hasOwnProperty('setFullYear') [./Date.as:57]
++PASSED: Date.prototype.hasOwnProperty('setHours') [./Date.as:58]
++PASSED: Date.prototype.hasOwnProperty('setMilliseconds') [./Date.as:59]
++PASSED: Date.prototype.hasOwnProperty('setMinutes') [./Date.as:60]
++PASSED: Date.prototype.hasOwnProperty('setMonth') [./Date.as:61]
++PASSED: Date.prototype.hasOwnProperty('setSeconds') [./Date.as:62]
++PASSED: Date.prototype.hasOwnProperty('setTime') [./Date.as:63]
++PASSED: Date.prototype.hasOwnProperty('setUTCDate') [./Date.as:64]
++PASSED: Date.prototype.hasOwnProperty('setUTCFullYear') [./Date.as:65]
++PASSED: Date.prototype.hasOwnProperty('setUTCHours') [./Date.as:66]
++PASSED: Date.prototype.hasOwnProperty('setUTCMilliseconds') [./Date.as:67]
++PASSED: Date.prototype.hasOwnProperty('setUTCMinutes') [./Date.as:68]
++PASSED: Date.prototype.hasOwnProperty('setUTCMonth') [./Date.as:69]
++PASSED: Date.prototype.hasOwnProperty('setUTCSeconds') [./Date.as:70]
++PASSED: Date.prototype.hasOwnProperty('setYear') [./Date.as:71]
++PASSED: Date.prototype.hasOwnProperty('toString') [./Date.as:72]
++PASSED: !Date.prototype.hasOwnProperty('toLocaleString') [./Date.as:73]
++PASSED: d.UTC == undefined [./Date.as:76]
++PASSED: Date.UTC [./Date.as:77]
++PASSED: Date.UTC(2000,0,1).valueOf() == 946684800000.0 [./Date.as:86]
++PASSED: d [./Date.as:91]
++PASSED: d.getDate [./Date.as:94]
++PASSED: d.getDay [./Date.as:95]
++PASSED: d.getFullYear [./Date.as:96]
++PASSED: d.getHours [./Date.as:97]
++PASSED: d.getMilliseconds [./Date.as:98]
++PASSED: d.getMinutes [./Date.as:99]
++PASSED: d.getMonth [./Date.as:100]
++PASSED: d.getSeconds [./Date.as:101]
++PASSED: d.getTime [./Date.as:102]
++PASSED: d.getTimezoneOffset [./Date.as:103]
++PASSED: d.getUTCDate [./Date.as:104]
++PASSED: d.getUTCDay [./Date.as:105]
++PASSED: d.getUTCFullYear [./Date.as:106]
++PASSED: d.getUTCYear [./Date.as:107]
++PASSED: d.getUTCHours [./Date.as:108]
++PASSED: d.getUTCMilliseconds [./Date.as:109]
++PASSED: d.getUTCMinutes [./Date.as:110]
++PASSED: d.getUTCMonth [./Date.as:111]
++PASSED: d.getUTCSeconds [./Date.as:112]
++PASSED: d.getYear [./Date.as:113]
++PASSED: d.setDate [./Date.as:114]
++PASSED: d.setFullYear [./Date.as:115]
++PASSED: d.setHours [./Date.as:116]
++PASSED: d.setMilliseconds [./Date.as:117]
++PASSED: d.setMinutes [./Date.as:118]
++PASSED: d.setMonth [./Date.as:119]
++PASSED: d.setSeconds [./Date.as:120]
++PASSED: d.setTime [./Date.as:121]
++PASSED: d.setUTCDate [./Date.as:122]
++PASSED: d.setUTCFullYear [./Date.as:123]
++PASSED: d.setUTCHours [./Date.as:124]
++PASSED: d.setUTCMilliseconds [./Date.as:125]
++PASSED: d.setUTCMinutes [./Date.as:126]
++PASSED: d.setUTCMonth [./Date.as:127]
++PASSED: d.setUTCSeconds [./Date.as:128]
++PASSED: d.setYear [./Date.as:129]
++PASSED: d.toString [./Date.as:130]
++PASSED: d.toLocaleString [./Date.as:131]
++PASSED: d.UTC == undefined [./Date.as:133]
++PASSED: Date.UTC [./Date.as:134]
++PASSED: d.getdate == undefined [./Date.as:138]
++PASSED: d.getday == undefined [./Date.as:139]
++PASSED: d.getfullYear == undefined [./Date.as:140]
++PASSED: d.gethours == undefined [./Date.as:141]
++PASSED: d.getmilliseconds == undefined [./Date.as:142]
++PASSED: d.getminutes == undefined [./Date.as:143]
++PASSED: d.getmonth == undefined [./Date.as:144]
++PASSED: d.getseconds == undefined [./Date.as:145]
++PASSED: d.gettime == undefined [./Date.as:146]
++PASSED: d.gettimezoneOffset == undefined [./Date.as:147]
++PASSED: d.getUTCdate == undefined [./Date.as:148]
++PASSED: d.getUTCday == undefined [./Date.as:149]
++PASSED: d.getUTCfullYear == undefined [./Date.as:150]
++PASSED: d.getUTCyear == undefined [./Date.as:151]
++PASSED: d.getUTChours == undefined [./Date.as:152]
++PASSED: d.getUTCmilliseconds == undefined [./Date.as:153]
++PASSED: d.getUTCminutes == undefined [./Date.as:154]
++PASSED: d.getUTCmonth == undefined [./Date.as:155]
++PASSED: d.getUTCseconds == undefined [./Date.as:156]
++PASSED: d.getyear == undefined [./Date.as:157]
++PASSED: d.setdate == undefined [./Date.as:158]
++PASSED: d.setfullYear == undefined [./Date.as:159]
++PASSED: d.sethours == undefined [./Date.as:160]
++PASSED: d.setmilliseconds == undefined [./Date.as:161]
++PASSED: d.setminutes == undefined [./Date.as:162]
++PASSED: d.setmonth == undefined [./Date.as:163]
++PASSED: d.setseconds == undefined [./Date.as:164]
++PASSED: d.settime == undefined [./Date.as:165]
++PASSED: d.setUTCdate == undefined [./Date.as:166]
++PASSED: d.setUTCfullYear == undefined [./Date.as:167]
++PASSED: d.setUTChours == undefined [./Date.as:168]
++PASSED: d.setUTCmilliseconds == undefined [./Date.as:169]
++PASSED: d.setUTCminutes == undefined [./Date.as:170]
++PASSED: d.setUTCmonth == undefined [./Date.as:171]
++PASSED: d.setUTCseconds == undefined [./Date.as:172]
++PASSED: d.setyear == undefined [./Date.as:173]
++PASSED: d.tostring == undefined [./Date.as:174]
++PASSED: Date.utc == undefined [./Date.as:175]
++PASSED: d != undefined [./Date.as:228]
++PASSED: d.valueOf() > 1175385600000.0 [./Date.as:230]
++PASSED: d.valueOf() < 2114380800000.0 [./Date.as:232]
++PASSED: d2 != undefined [./Date.as:236]
++PASSED: d2.valueOf() >= d.valueOf() [./Date.as:237]
++PASSED: typeof(d.valueOf()) == 'number' [./Date.as:243]
++PASSED: d.valueOf() == 0 [./Date.as:244]
++PASSED: typeof(d.getTime()) == 'number' [./Date.as:245]
++PASSED: d.getTime() == 0 [./Date.as:246]
++PASSED: d.getUTCFullYear() == 1970 [./Date.as:247]
++PASSED: d.getUTCMonth() == 0 [./Date.as:248]
++PASSED: d.getUTCDate() == 1 [./Date.as:249]
++PASSED: d.getUTCDay() == 4 [./Date.as:250]
++PASSED: d.getUTCHours() == 0 [./Date.as:251]
++PASSED: d.getUTCMinutes() == 0 [./Date.as:252]
++PASSED: d.getUTCSeconds() == 0 [./Date.as:253]
++PASSED: d.getUTCMilliseconds() == 0 [./Date.as:254]
++PASSED: d.getSeconds() == 0 [./Date.as:265]
++PASSED: d.getMilliseconds() == 0 [./Date.as:266]
++PASSED: Date.toLocaleString() == Date.toString() [./Date.as:269]
++PASSED: d.valueOf() == 1 [./Date.as:274]
++PASSED: d.valueOf() == 0 [./Date.as:276]
++PASSED: d.valueOf() == 12345.0 [./Date.as:279]
++PASSED: d.valueOf() == 12345.0 [./Date.as:281]
++PASSED: d.valueOf() == 12345.5 [./Date.as:283]
++PASSED: d.valueOf() == -12345.0 [./Date.as:285]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:289]
++PASSED: d.toString() == "Invalid Date" [./Date.as:290]
++PASSED: d.valueOf().toString() == "Infinity" [./Date.as:293]
++PASSED: d.toString() == "Invalid Date" [./Date.as:294]
++PASSED: d.valueOf().toString() == "-Infinity" [./Date.as:297]
++PASSED: d.toString() == "Invalid Date" [./Date.as:298]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:301]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:303]
++PASSED: d.getYear() == 70 [./Date.as:310]
++PASSED: d.getFullYear() == 1970 [./Date.as:311]
++PASSED: d.getMonth() == 0 [./Date.as:312]
++PASSED: d.getDate() == 1 [./Date.as:313]
++PASSED: d.getDay() == 4 [./Date.as:314]
++PASSED: d.getHours() == 0 [./Date.as:315]
++PASSED: d.getMinutes() == 0 [./Date.as:316]
++PASSED: d.getSeconds() == 0 [./Date.as:317]
++PASSED: d.getMilliseconds() == 0 [./Date.as:318]
++PASSED: d.valueOf() == d2.valueOf() [./Date.as:320]
++PASSED: d.getYear() == 100 [./Date.as:323]
++PASSED: d.getFullYear() == 2000 [./Date.as:324]
++PASSED: d.getMonth() == 3 [./Date.as:325]
++PASSED: d.getDate() == 1 [./Date.as:326]
++PASSED: d.getDay() == 6 [./Date.as:327]
++PASSED: d.getHours() == 0 [./Date.as:328]
++PASSED: d.getMinutes() == 0 [./Date.as:329]
++PASSED: d.getSeconds() == 0 [./Date.as:330]
++PASSED: d.getMilliseconds() == 0 [./Date.as:331]
++PASSED: d.getFullYear() == 2001 [./Date.as:334]
++PASSED: d.getMonth() == 0 [./Date.as:335]
++PASSED: d.getFullYear() == 1998 [./Date.as:337]
++PASSED: d.getMonth() == 6 [./Date.as:338]
++The pp is known to fail the next three tests
++FAILED: expected: "NaN" obtained: -6.77681005679424e+19 [./Date.as:345]
++FAILED: expected: "Infinity" obtained: -6.77681005679424e+19 [./Date.as:347]
++FAILED: expected: "-Infinity" obtained: -6.77681005679424e+19 [./Date.as:349]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:352]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:354]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:356]
++PASSED: d.getFullYear() == 2000 [./Date.as:360]
++PASSED: d.getMonth() == 0 [./Date.as:361]
++PASSED: d.getDate() == 1 [./Date.as:362]
++PASSED: d.getFullYear() == 2000 [./Date.as:365]
++PASSED: d.getMonth() == 1 [./Date.as:366]
++PASSED: d.getDate() == 1 [./Date.as:367]
++PASSED: d.getFullYear() == 2000 [./Date.as:369]
++PASSED: d.getMonth() == 0 [./Date.as:370]
++PASSED: d.getDate() == 31 [./Date.as:371]
++PASSED: d.getFullYear() == 1999 [./Date.as:373]
++PASSED: d.getMonth() == 11 [./Date.as:374]
++PASSED: d.getDate() == 25 [./Date.as:375]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:379]
++PASSED: d.valueOf().toString() == "Infinity" [./Date.as:381]
++PASSED: d.valueOf().toString() == "-Infinity" [./Date.as:383]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:386]
++PASSED: d.getHours() == 12 [./Date.as:390]
++PASSED: d.getMinutes() == 0 [./Date.as:391]
++PASSED: d.getSeconds() == 0 [./Date.as:392]
++PASSED: d.getMilliseconds() == 0 [./Date.as:393]
++PASSED: d.getHours() == 12 [./Date.as:396]
++PASSED: d.getMinutes() == 0 [./Date.as:397]
++PASSED: d.getDate() == 2 [./Date.as:400]
++PASSED: d.getHours() == 1 [./Date.as:401]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:404]
++PASSED: d.valueOf().toString() == "Infinity" [./Date.as:406]
++PASSED: d.valueOf().toString() == "-Infinity" [./Date.as:408]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:411]
++PASSED: d.getHours() == 12 [./Date.as:415]
++PASSED: d.getMinutes() == 30 [./Date.as:416]
++PASSED: d.getSeconds() == 0 [./Date.as:417]
++PASSED: d.getMilliseconds() == 0 [./Date.as:418]
++PASSED: d.getHours() == 13 [./Date.as:421]
++PASSED: d.getMinutes() == 10 [./Date.as:422]
++PASSED: d.getSeconds() == 0 [./Date.as:423]
++PASSED: d.getHours() == 10 [./Date.as:425]
++PASSED: d.getMinutes() == 0 [./Date.as:426]
++PASSED: d.getSeconds() == 0 [./Date.as:427]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:430]
++PASSED: d.valueOf().toString() == "Infinity" [./Date.as:432]
++PASSED: d.valueOf().toString() == "-Infinity" [./Date.as:434]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:437]
++PASSED: d.getHours() == 0 [./Date.as:442]
++PASSED: d.getMinutes() == 0 [./Date.as:443]
++PASSED: d.getSeconds() == 45 [./Date.as:444]
++PASSED: d.getUTCSeconds() == 45 [./Date.as:445]
++PASSED: d.getMilliseconds() == 0 [./Date.as:446]
++PASSED: d.getHours() == 12 [./Date.as:449]
++PASSED: d.getMinutes() == 1 [./Date.as:450]
++PASSED: d.getSeconds() == 10 [./Date.as:451]
++PASSED: d.getHours() == 11 [./Date.as:453]
++PASSED: d.getMinutes() == 58 [./Date.as:454]
++PASSED: d.getSeconds() == 0 [./Date.as:455]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:458]
++PASSED: d.valueOf().toString() == "Infinity" [./Date.as:460]
++PASSED: d.valueOf().toString() == "-Infinity" [./Date.as:462]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:465]
++PASSED: d.getHours() == 0 [./Date.as:470]
++PASSED: d.getMinutes() == 0 [./Date.as:471]
++PASSED: d.getSeconds() == 0 [./Date.as:472]
++PASSED: d.getMilliseconds() == 500 [./Date.as:473]
++PASSED: d.getUTCMilliseconds() == 500 [./Date.as:474]
++PASSED: d.getMilliseconds() == 500.0 [./Date.as:477]
++PASSED: d.getMinutes() == 0 [./Date.as:480]
++PASSED: d.getSeconds() == 1 [./Date.as:481]
++PASSED: d.getMilliseconds() == 0 [./Date.as:482]
++PASSED: d.getHours() == 11 [./Date.as:484]
++PASSED: d.getMinutes() == 58 [./Date.as:485]
++PASSED: d.getSeconds() == 0 [./Date.as:486]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:489]
++PASSED: d.valueOf().toString() == "Infinity" [./Date.as:491]
++PASSED: d.valueOf().toString() == "-Infinity" [./Date.as:493]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:496]
++PASSED: d.getFullYear() == 2000 [./Date.as:499]
++PASSED: d.getMonth() == 0 [./Date.as:500]
++PASSED: d.getDate() == 1 [./Date.as:501]
++PASSED: d.getMinutes() == 0 [./Date.as:502]
++PASSED: d.getSeconds() == 0 [./Date.as:503]
++PASSED: d.getMilliseconds() == 1 [./Date.as:504]
++PASSED: d.getFullYear() == 1999 [./Date.as:507]
++PASSED: d.getMonth() == 11 [./Date.as:508]
++PASSED: d.getDate() == 31 [./Date.as:509]
++PASSED: d.getMinutes() == 59 [./Date.as:510]
++PASSED: d.getSeconds() == 59 [./Date.as:511]
++PASSED: d.getMilliseconds() == 999 [./Date.as:512]
++PASSED: d.valueOf().toString() == "NaN" [./Date.as:515]
++PASSED: wierddate.getFullYear() == -100 [./Date.as:518]
++PASSED: wierddate.getMonth() == 5 [./Date.as:519]
++PASSED: wierddate.getDate() == 6 [./Date.as:520]
++PASSED: wierddate.getHours() == 12 [./Date.as:521]
++PASSED: wierddate.getMinutes() == 30 [./Date.as:522]
++PASSED: wierddate.getSeconds() == 12 [./Date.as:523]
++PASSED: wierddate.getMilliseconds() == 7 [./Date.as:524]
++PASSED: wierddate.getMilliseconds() == 300 [./Date.as:530]
++PASSED: wierddate.getSeconds() == 12 [./Date.as:531]
++PASSED: wierddate.getMilliseconds() == 700 [./Date.as:536]
++PASSED: wierddate.getSeconds() == 11 [./Date.as:537]
++PASSED: wierddate.getMilliseconds() == 700 [./Date.as:542]
++PASSED: wierddate.getFullYear() == 100000 [./Date.as:543]
++PASSED: wierddate.getMilliseconds() == 700 [./Date.as:547]
++PASSED: wierddate.getFullYear() == -100000 [./Date.as:548]
++PASSED: h.valueOf().toString() == "3.0935415006117e+23" [./Date.as:554]
++PASSED: h.getMilliseconds() == 1 [./Date.as:557]
++PASSED: h.getSeconds() == 40 [./Date.as:558]
++PASSED: h.getUTCMilliseconds() == 1 [./Date.as:559]
++PASSED: h.getUTCSeconds() == 40 [./Date.as:560]
++PASSED: h.getUTCMinutes() == 46 [./Date.as:561]
++PASSED: h.getUTCDay() == 4 [./Date.as:562]
++PASSED: d.getUTCHours() == 0 [./Date.as:579]
++PASSED: d.getUTCHours() == 0 [./Date.as:584]
++Testing hour when setting date into/out of DST
++PASSED: d.getUTCHours() == 0 [./Date.as:598]
++PASSED: d.getUTCHours() == 0 [./Date.as:603]
++PASSED: d.getHours() == 0 [./Date.as:608]
++PASSED: d.getHours() == 0 [./Date.as:613]
++PASSED: Date.UTC(1970,0) == 0 [./Date.as:618]
++PASSED: Date.UTC(70,0) == 0 [./Date.as:619]
++PASSED: Date.UTC(2000,0,1,0,0,0,0) == d.valueOf() [./Date.as:625]
++PASSED: Date.UTC(2000,6,1,0,0,0,0) == d.valueOf() [./Date.as:628]
++PASSED: d1.toString() == d2.toString() [./Date.as:632]
++PASSED: d1.toString() == d2.toString() [./Date.as:636]
++PASSED: Date.UTC(-1000, 20).valueOf() == -33713366400000 [./Date.as:638]
++PASSED: Date.UTC(-70, 0).toString() == "-4417977600000" [./Date.as:639]
++PASSED: Date.UTC(-70, 0).valueOf() == -4417977600000 [./Date.as:640]
++PASSED: Date.UTC(1969, 11).toString() == "-2678400000" [./Date.as:641]
++PASSED: Date.UTC(1969, 11).valueOf() == -2678400000 [./Date.as:642]
++PASSED: Date.UTC(1969, 12).toString() == "0" [./Date.as:643]
++PASSED: Date.UTC(1969, 12).valueOf() == 0 [./Date.as:644]
++PASSED: Date.UTC(0, 0, 0, 0, 0, 0, 0).toString() == "-2209075200000" [./Date.as:646]
++PASSED: Date.UTC(1969, 12, 31).toString() == "2592000000" [./Date.as:647]
++PASSED: Date.UTC(1969, 12, 31).toString() == "2592000000" [./Date.as:648]
++PASSED: Date.UTC(1970, 1).toString() == "2678400000" [./Date.as:650]
++PASSED: Date.UTC(1970, 1).valueOf() == 2678400000 [./Date.as:651]
++PASSED: Date.UTC(-1, -12).toString() == "-2272060800000" [./Date.as:653]
++PASSED: (Date.UTC(-1, 12).valueOf() < -2208988799999.5 && Date.UTC(-1, 12).valueOf() > -2208988800000.5) == true [./Date.as:655]
++PASSED: typeof(ret) == "boolean" [./Date.as:659]
++PASSED: typeof(ret) == "boolean" [./Date.as:662]
++PASSED: ret == true [./Date.as:663]
++PASSED: typeof(ret) == "undefined" [./Date.as:666]
++PASSED: ret == undefined [./Date.as:667]
++PASSED: typeof(ret) == "undefined" [./Date.as:670]
++PASSED: ret == undefined [./Date.as:671]
++PASSED: typeof(foo) == 'string' [./Date.as:678]
++PASSED: typeof(bar) == 'string' [./Date.as:682]
++PASSED: bar.substring(0, 1) == '0' [./Date.as:683]
++PASSED: bar.indexOf("Feb") == 5 [./Date.as:684]
++PASSED: foo.indexOf("Feb") == 8 [./Date.as:687]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++PASSED: o.valueOf().toString() == "NaN" [./Date.as:703]
++#passed: 346
++#failed: 3
++#total tests run: 349
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_date_casts_us_pacific/test.swf b/ruffle-tests/tests/swfs/regression/avm1_date_casts_us_pacific/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ec23498b51091e7353f78d73ad2956261a8fafe
+GIT binary patch
+literal 68443
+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
+O2OEN#IkoT^1pf=)VjA=S
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_date_casts_us_pacific/test.toml b/ruffle-tests/tests/swfs/regression/avm1_date_casts_us_pacific/test.toml
+new file mode 100644
+index 00000000..62375260
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_date_casts_us_pacific/test.toml
+@@ -0,0 +1,8 @@
++# gnash's Date.as (SWF 8 build, copied from from_gnash/actionscript.all/Date-v8), run in US Pacific time.
++# output.txt is Flash Player 32's own output on a US Pacific host (Linux debug projector, November 2026):
++# SWFRecomp-CC-history:SWFRecompDocs/plans/session28-fanout-reports/trace-provenance/from_gnash__actionscript.all__Date-v8.r1.txt
++# Pins the int32 casts of the Date arithmetic (lines 345 to 349 of Date.as) and the zone's standard/summer
++# offsets when "now" is not in February.
++num_ticks = 30
++mock_date_time = 1795593600000
++mock_timezone = "PST8PDT,M3.2.0,M11.1.0"
+diff --git a/ruffle-tests/verify_output.py b/ruffle-tests/verify_output.py
+index b8f8f0fe..e2e25b19 100644
+--- a/ruffle-tests/verify_output.py
++++ b/ruffle-tests/verify_output.py
+@@ -162,7 +162,7 @@ KEY_LOCATION = {
+ # handful of control keys produce a character; the rest are 0.
+ NAMED_KEY_CHARCODE = {
+     "Backspace": 8, "Tab": 9, "Enter": 13, "Return": 13,
+-    "Escape": 27, "Delete": 127, "NumpadDelete": 127,
++    "Escape": 27, "Space": 32, "Delete": 127, "NumpadDelete": 127,
+ }
+ 
+ 
+@@ -1137,7 +1137,7 @@ def preprocess_input_json(src, dst, scale_factor=1.0):
+             lines.append(f"MOUSE_WHEEL {delta}")
+         elif t == "KeyDown":
+             code, char, loc = ruffle_key_full(evt.get("key", 0))
+-            # AVM1 (swf_core.c) reads only the first int; AVM2 reads all three.
++            # AVM1 reads the first two (getCode, getAscii); AVM2 reads all three.
+             lines.append(f"KEY_DOWN {code} {char} {loc}")
+         elif t == "KeyUp":
+             code, char, loc = ruffle_key_full(evt.get("key", 0))
