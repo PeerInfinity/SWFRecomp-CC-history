@@ -16,3 +16,5 @@
   | **acid-filter** | **60 to 100: away from Flash** | 0 (its golden is the FP32 capture) |
 
   Accepted losses, both on rows that already fail: `acid-filter` 60 to 100 px and `filters/color_matrix` 17 to 27 px, on curves (the fitted rule 5).
+- **w3-bitmap-objects** `19bf231ed` (`render_stub.c` too: both modes): 2 new rows, pass, each with a passing image: regression/avm2_bitmap_objects_high, avm2_bitmap_objects_low. Image `from_gnash/misc-ming.all/BeginBitmapFill` fail to pass.
+  `acid-image` stays failing (461 to 277). No other status move.
