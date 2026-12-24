@@ -1,0 +1,576 @@
+diff --git a/SWFModernRuntime/include/avm2/avm2_gc.h b/SWFModernRuntime/include/avm2/avm2_gc.h
+index 43a88ef7..698b482d 100644
+--- a/SWFModernRuntime/include/avm2/avm2_gc.h
++++ b/SWFModernRuntime/include/avm2/avm2_gc.h
+@@ -92,6 +92,9 @@ void avm2_gc_pin(Avm2Object* obj);
+ // disabled (AVM2_GC=0).
+ void avm2_gc_maybe_collect(Avm2Context* ctx);
+ 
++// Mark a Dictionary as weak-keyed (`new Dictionary(true)`).
++void avm2_gc_set_weak_keys(Avm2Object* dict);
++
+ // Force a collection now (soak harness / shutdown accounting). Same quiescence
+ // requirement as avm2_gc_maybe_collect.
+ void avm2_gc_collect_now(Avm2Context* ctx);
+diff --git a/SWFModernRuntime/include/avm2/avm2_object.h b/SWFModernRuntime/include/avm2/avm2_object.h
+index a2701995..b817972e 100644
+--- a/SWFModernRuntime/include/avm2/avm2_object.h
++++ b/SWFModernRuntime/include/avm2/avm2_object.h
+@@ -86,6 +86,9 @@ struct Avm2Object
+ 	// from a scope stack / Avm2ScopeChain, so unboxing cannot be observed
+ 	// anywhere else. Lives in the padding after `kind`: no sizeof change.
+ 	uint8_t is_prim_box;
++	// `new Dictionary(true)`: object keys do not keep their object alive; the
++	// collector drops the entry (avm2_gc.c weak_dict_sweep). In the padding too.
++	uint8_t weak_keys;
+ 	Avm2Class* cls;           // class this object is an instance of
+ 	Avm2Object* proto;        // prototype link (ES3 chain, dynamic reads)
+ 	const Avm2VTable* vtable; // instance vtable (usually &cls->ivtable) or own
+diff --git a/SWFModernRuntime/include/avm2/avm2_value.h b/SWFModernRuntime/include/avm2/avm2_value.h
+index bc6054cf..f8f1f939 100644
+--- a/SWFModernRuntime/include/avm2/avm2_value.h
++++ b/SWFModernRuntime/include/avm2/avm2_value.h
+@@ -86,7 +86,7 @@ typedef enum Avm2ValueKind
+ typedef struct Avm2Value
+ {
+ 	uint32_t kind;   // Avm2ValueKind
+-	uint32_t _pad;
++	uint32_t null_is_object;  // NULL only: 1 = known to be an object-typed null
+ 	union
+ 	{
+ 		bool b;
+@@ -100,6 +100,11 @@ typedef struct Avm2Value
+ // Constructors
+ Avm2Value avm2_undefined(void);
+ Avm2Value avm2_null(void);
++// The `null` literal. Flash types nulls: an object null is not a primitive (a
++// toString/valueOf that returns one goes on to the next method, then #1050),
++// a String null is. Only the literal carries the mark; a String coercion and
++// every native null produce the plain one, which counts as a primitive.
++Avm2Value avm2_null_object(void);
+ Avm2Value avm2_bool(bool b);
+ Avm2Value avm2_integer(int32_t i);
+ Avm2Value avm2_number(double d);
+diff --git a/SWFModernRuntime/src/avm2/avm2_array.c b/SWFModernRuntime/src/avm2/avm2_array.c
+index cc058d27..c30ec9a9 100644
+--- a/SWFModernRuntime/src/avm2/avm2_array.c
++++ b/SWFModernRuntime/src/avm2/avm2_array.c
+@@ -847,42 +847,38 @@ static int cmp_string_values(Avm2Context* ctx, Avm2Value a, Avm2Value b, int cas
+ 	return x->len < y->len ? -1 : (x->len > y->len ? 1 : 0);
+ }
+ 
+-// Ruffle Value::normalize: canonicalize to Integer only when the value
+-// fits avmplus's 29-bit atom integer range (fits_in_value_integer_i32).
+-static int normalize_to_i32(Avm2Value v, int32_t* out)
+-{
+-	if (v.kind == AVM2_VALUE_INTEGER)
+-	{
+-		if (v.u.i < (1 << 28) && v.u.i >= -(1 << 28))
+-		{
+-			*out = v.u.i;
+-			return 1;
+-		}
++// Width of the emulated player's atoms. A 32-bit player keeps integers in the
++// atom up to 29 bits, a 64-bit one up to 53. The Linux FP32 is a 64-bit binary
++// and the Windows one a 32-bit binary, and they sort differently below SWF 11
++// (avm2/array_sort_swf10_{32,64}bit are one SWF with the two outputs).
++// verify_output.py sets 32 for a test whose toml has mock_avm2_atom_bits = 32.
++#ifndef AVM2_ATOM_BITS
++#define AVM2_ATOM_BITS 64
++#endif
++
++// The value as an integer atom's payload; 0 when avmplus boxes a double.
++static int normalize_to_int_atom(Avm2Value v, int64_t* out)
++{
++	const double limit = AVM2_ATOM_BITS == 32 ? 268435456.0 : 9007199254740992.0;
++	double d;
++	if (v.kind == AVM2_VALUE_INTEGER) d = v.u.i;
++	else if (v.kind == AVM2_VALUE_NUMBER) d = v.u.d;
++	else return 0;
++	if (!(d >= -limit && d < limit) || d != floor(d) || (d == 0.0 && signbit(d)))
+ 		return 0;
+-	}
+-	if (v.kind == AVM2_VALUE_NUMBER)
+-	{
+-		int32_t i = (int32_t) v.u.d;
+-		if (v.u.d == (double) i && !(v.u.d == 0.0 && signbit(v.u.d))
+-		    && i < (1 << 28) && i >= -(1 << 28))
+-		{
+-			*out = i;
+-			return 1;
+-		}
+-	}
+-	return 0;
++	*out = (int64_t) d;
++	return 1;
+ }
+ 
+-// compare_numeric with the SWF<11 avmplus atom-overflow quirk.
++// compare_numeric with the SWF<11 avmplus quirk: two integer atoms compare by
++// their difference (payload << 3), cut to int32 at either atom width.
+ static int cmp_numeric_values(Avm2Context* ctx, Avm2Value a, Avm2Value b, int compat)
+ {
+-	int32_t ia;
+-	int32_t ib;
+-	if (compat && normalize_to_i32(a, &ia) && normalize_to_i32(b, &ib))
++	int64_t ia;
++	int64_t ib;
++	if (compat && normalize_to_int_atom(a, &ia) && normalize_to_int_atom(b, &ib))
+ 	{
+-		int32_t x = (int32_t) (((uint32_t) ia << 3) | 6u);
+-		int32_t y = (int32_t) (((uint32_t) ib << 3) | 6u);
+-		int32_t diff = (int32_t) ((uint32_t) x - (uint32_t) y);
++		int32_t diff = (int32_t) (uint32_t) (((uint64_t) ia - (uint64_t) ib) << 3);
+ 		return diff < 0 ? -1 : (diff > 0 ? 1 : 0);
+ 	}
+ 	double x = avm2_coerce_to_number(ctx, a);
+@@ -1108,7 +1104,7 @@ static Avm2Value sort_apply(Avm2Activation* act, SortCtx* sc)
+ 		else
+ 		{
+ 			new_elems[i].kind = AVM2_VALUE_HOLE;
+-			new_elems[i]._pad = 0;
++			new_elems[i].null_is_object = 0;
+ 			new_elems[i].u.obj = NULL;
+ 		}
+ 	}
+diff --git a/SWFModernRuntime/src/avm2/avm2_bitmap.c b/SWFModernRuntime/src/avm2/avm2_bitmap.c
+index 3a0b194c..f75ffd31 100644
+--- a/SWFModernRuntime/src/avm2/avm2_bitmap.c
++++ b/SWFModernRuntime/src/avm2/avm2_bitmap.c
+@@ -208,7 +208,7 @@ static uint32_t blend_screen(uint32_t dst, uint32_t src)
+ // premultiplied; blend_func operates on UN-premultiplied channels; the result
+ // is premultiplied:
+ //   out.rgb = src*(1-da) + dst*(1-sa) + sa*da*B(src/sa, dst/da)
+-//   out.a   = sa + da*(1-sa)
++//   out.a   = sa + da*(1-sa), truncated (blend_over_alpha)
+ // src.a==0 -> discard (leave dst). dst.a==0 -> src (EVERY mode reduces to it —
+ // the formula's limit at da=0 is exactly src — and it avoids the shader's 0/0
+ // in dst/da).
+@@ -259,13 +259,15 @@ static uint32_t blend_complex(int mode, uint32_t dst, uint32_t src)
+ 	double outr = sr * (1.0 - da) + dr * (1.0 - sa) + sa * da * br;
+ 	double outg = sg * (1.0 - da) + dg * (1.0 - sa) + sa * da * bg;
+ 	double outb = sb * (1.0 - da) + db * (1.0 - sa) + sa * da * bb;
+-	double outa = sa + da * (1.0 - sa);
+ 	int ri = (int) (outr * 255.0 + 0.5), gi = (int) (outg * 255.0 + 0.5);
+-	int bi = (int) (outb * 255.0 + 0.5), ai = (int) (outa * 255.0 + 0.5);
++	int bi = (int) (outb * 255.0 + 0.5);
++	// The alpha truncates like SUBTRACT's and SCREEN's; it does not round. FP32,
++	// avm2/blend_transform (0xaa over 0xdd): getPixel 0x6da6a6 and the stage pixel
++	// (116, 171, 171) both need alpha 243; the exact value is 243.67.
++	int ai = (int) blend_over_alpha(dst, src);
+ 	if (ri < 0) ri = 0; if (ri > 255) ri = 255;
+ 	if (gi < 0) gi = 0; if (gi > 255) gi = 255;
+ 	if (bi < 0) bi = 0; if (bi > 255) bi = 255;
+-	if (ai < 0) ai = 0; if (ai > 255) ai = 255;
+ 	return CMK(ri, gi, bi, ai);
+ }
+ 
+diff --git a/SWFModernRuntime/src/avm2/avm2_class.c b/SWFModernRuntime/src/avm2/avm2_class.c
+index 4d9a841e..481d9570 100644
+--- a/SWFModernRuntime/src/avm2/avm2_class.c
++++ b/SWFModernRuntime/src/avm2/avm2_class.c
+@@ -1933,7 +1933,8 @@ Avm2Value avm2_coerce_to_class(Avm2Context* ctx, Avm2Class* cls, Avm2Value v)
+ 	if (cls == b->boolean_class) return avm2_bool(avm2_coerce_to_boolean(v));
+ 	if (v.kind == AVM2_VALUE_UNDEFINED || v.kind == AVM2_VALUE_NULL)
+ 	{
+-		return avm2_null();
++		// A null literal stays an object null, except as a String.
++		return (v.kind == AVM2_VALUE_NULL && cls != b->string_class) ? v : avm2_null();
+ 	}
+ 	if (cls == b->string_class) return avm2_string(avm2_coerce_to_string(ctx, v));
+ 	if (cls == b->object_class) return v;
+diff --git a/SWFModernRuntime/src/avm2/avm2_dictionary.c b/SWFModernRuntime/src/avm2/avm2_dictionary.c
+index 106733af..4ca3d023 100644
+--- a/SWFModernRuntime/src/avm2/avm2_dictionary.c
++++ b/SWFModernRuntime/src/avm2/avm2_dictionary.c
+@@ -8,13 +8,13 @@
+ // so for-in interleaves them in insertion order. Stringified properties
+ // are always enumerable (setPropertyIsEnumerable is a no-op).
+ //
+-// Weak keys are accepted but behave like strong keys: AVM2 allocations
+-// are census-invisible/immortal (avm2_object.c GC note), so collection is
+-// unobservable anyway (dictionary_weak_keys is upstream-ignored).
++// `new Dictionary(true)` holds its object keys weakly: the collector drops an
++// entry once nothing else reaches the key (avm2_gc.c weak_dict_sweep).
+ 
+ #include <string.h>
+ 
+ #include <avm2/avm2_class.h>
++#include <avm2/avm2_gc.h>
+ #include <avm2/avm2_globals.h>
+ #include <avm2/avm2_main.h>
+ #include <avm2/avm2_object.h>
+@@ -31,6 +31,15 @@ int avm2_is_dictionary(Avm2Object* obj)
+ 	return 0;
+ }
+ 
++// Dictionary(weakKeys:Boolean = false)
++static Avm2Value dictionary_init(Avm2Activation* act)
++{
++	if (act->argc > 0 && avm2_coerce_to_boolean(act->args[0])
++	    && act->this_val.kind == AVM2_VALUE_OBJECT)
++		avm2_gc_set_weak_keys(act->this_val.u.obj);
++	return avm2_undefined();
++}
++
+ static Avm2Value dictionary_proto_to_json(Avm2Activation* act)
+ {
+ 	return avm2_string(avm2_string_from_literal(act->ctx, "Dictionary"));
+@@ -42,7 +51,8 @@ void avm2_register_dictionary(Avm2Context* ctx)
+ 	Avm2Class* cls = avm2_builtin_class(ctx, "flash.utils", "Dictionary",
+ 	                                    b->object_class);
+ 	b->dictionary_class = cls;
+-	// dynamic class; the constructor ignores weakKeys (see header note).
++	cls->instance_init.fn = dictionary_init;
++	cls->instance_init.debug_name = "Dictionary";
+ 	avm2_proto_add_function(ctx, cls->prototype_obj, "toJSON",
+ 	                        dictionary_proto_to_json);
+ }
+diff --git a/SWFModernRuntime/src/avm2/avm2_gc.c b/SWFModernRuntime/src/avm2/avm2_gc.c
+index 47d8369d..7f8c6a42 100644
+--- a/SWFModernRuntime/src/avm2/avm2_gc.c
++++ b/SWFModernRuntime/src/avm2/avm2_gc.c
+@@ -528,8 +528,63 @@ static void trace_vector(Avm2Object* o)
+ 	for (uint32_t i = 0; i < ext->length; i++) { WHY_SET("velem", i); avm2_gc_mark_value(ext->elems[i]); }
+ }
+ 
++// --- weak-keyed Dictionaries -------------------------------------------------
++//
++// A weak dictionary holds its VALUES strongly and its object keys weakly
++// (avmplus WeakKeyHashtable). The mark skips the keys and queues the
++// dictionary; once the mark is complete, every entry whose key stayed white is
++// deleted, before the sweep frees the key. Collections run between ticks, so an
++// entry never disappears inside a method.
++//
++// When: FP32 loses the entries of avm2/dictionary_weak_keys after 6,020 small
++// objects (about 1 MB here). Our 4 MB floor would not collect at all in a
++// short movie, so while a weak dictionary is alive a small heap (below 8 MB,
++// where a mark is cheap) collects every 512 KB. Larger heaps keep their
++// live-size watermark, i.e. their cadence.
++#define WEAK_DICT_WATERMARK (512u * 1024)
++#define WEAK_DICT_SMALL_HEAP (8u * 1024 * 1024)
++static Avm2Object** g_weak_dicts = NULL;  // reached by this cycle's mark
++static uint32_t g_weak_dict_count = 0, g_weak_dict_cap = 0;
++static int g_weak_dict_live = 0;          // the last completed mark reached one
++
++void avm2_gc_set_weak_keys(Avm2Object* dict)
++{
++	if (!g_gc_configured) gc_configure();
++	dict->weak_keys = 1;
++	if (!g_gc_adaptive) return;  // an explicit cadence wins
++	if (g_gc_watermark <= WEAK_DICT_SMALL_HEAP && g_gc_watermark > WEAK_DICT_WATERMARK)
++		g_gc_watermark = WEAK_DICT_WATERMARK;
++}
++
++// Queue a weak dictionary reached by the mark. 0 = out of memory: the caller
++// then marks the keys as strong ones (over-retain, never a dangling key).
++static int weak_dict_note(Avm2Object* o)
++{
++	if (g_weak_dict_count == g_weak_dict_cap)
++	{
++		uint32_t nc = g_weak_dict_cap == 0 ? 64 : g_weak_dict_cap * 2;
++		Avm2Object** grown = realloc(g_weak_dicts, nc * sizeof(Avm2Object*));
++		if (grown == NULL) return 0;
++		g_weak_dicts = grown;
++		g_weak_dict_cap = nc;
++	}
++	g_weak_dicts[g_weak_dict_count++] = o;
++	return 1;
++}
++
++static void weak_dict_sweep(void)
++{
++	g_weak_dict_live = g_weak_dict_count > 0;
++	for (uint32_t i = 0; i < g_weak_dict_count; i++)
++		for (Avm2DynProp* p = g_weak_dicts[i]->dyn_props; p != NULL; p = p->next)
++			if (!p->dead && p->key_obj != NULL && !avm2_gc_is_marked(p->key_obj))
++				p->dead = 1;  // tombstone; the object sweep purges it
++	g_weak_dict_count = 0;
++}
++
+ static void trace_object(Avm2Object* o)
+ {
++	int weak = o->weak_keys && weak_dict_note(o);
+ 	g_why_parent = o;
+ 	WHY_SET("proto", 0);
+ 	avm2_gc_mark_object(o->proto);
+@@ -539,7 +594,7 @@ static void trace_object(Avm2Object* o)
+ 	{
+ 		WHY_SET("dyn", why_dyn++);
+ 		avm2_gc_mark_value(p->value);
+-		avm2_gc_mark_object(p->key_obj);
++		if (!weak) avm2_gc_mark_object(p->key_obj);
+ 		// The prop name is a by-value COPY of a heap string (set_dynamic:
+ 		// p->name = *avm2_string_new(...)); its utf8 points into that census
+ 		// string's inline bytes, which must survive as long as the prop does.
+@@ -929,6 +984,7 @@ static void gc_collect(Avm2Context* ctx)
+ 	if (g_gc_epoch > 0x7FFFFFFFu) g_gc_epoch = 1;  // (2^31 collects; wrap only over-retains)
+ 	g_census_sorted_count = 0;
+ 	g_wl_count = 0;
++	g_weak_dict_count = 0;
+ 	g_gc_mark_failed = 0;
+ 	if (g_bm == NULL)
+ 	{
+@@ -1041,6 +1097,7 @@ static void gc_collect(Avm2Context* ctx)
+ 	// below will free (it intentionally holds weak references — see
+ 	// avm2_display_gc_prune_dead_orphans). Runs only on a completed mark.
+ 	avm2_display_gc_prune_dead_orphans();
++	weak_dict_sweep();
+ 
+ 	// E4X nodes no wrapper reached die now (their wrappers die in the object
+ 	// sweep below and never read them). Only on a completed mark.
+@@ -1114,6 +1171,8 @@ static void gc_collect(Avm2Context* ctx)
+ 			if (cap > live && w > (cap - live) / 4) w = (cap - live) / 4;
+ 			if (w > 256u * 1024 * 1024) w = 256u * 1024 * 1024;
+ 			if (w < g_gc_watermark_base) w = g_gc_watermark_base;
++			if (g_weak_dict_live && live < WEAK_DICT_SMALL_HEAP
++			    && w > WEAK_DICT_WATERMARK) w = WEAK_DICT_WATERMARK;
+ 			g_gc_watermark = w;
+ 		}
+ 	}
+diff --git a/SWFModernRuntime/src/avm2/avm2_text.c b/SWFModernRuntime/src/avm2/avm2_text.c
+index 0bdb47dc..482538b6 100644
+--- a/SWFModernRuntime/src/avm2/avm2_text.c
++++ b/SWFModernRuntime/src/avm2/avm2_text.c
+@@ -4180,8 +4180,11 @@ static void et_relayout(Avm2Context* ctx, Avm2EditTextExt* et)
+ 			{
+ 				case 1: break;  // left: x unchanged
+ 				case 2:         // center
++					// An odd leftover twip goes to the left side: FP32 puts
++					// the 4281-twip field of from_shumway/acid/acid-text-x,
++					// centred on 5460, at 3320 (3319.5).
+ 					new_x = (et->bounds_x + (et->bounds_x + et->bounds_w)
+-					         - width) / 2;
++					         - width + 1) >> 1;
+ 					break;
+ 				case 3:         // right
+ 					new_x = et->bounds_x + et->bounds_w - width;
+diff --git a/SWFModernRuntime/src/avm2/avm2_value.c b/SWFModernRuntime/src/avm2/avm2_value.c
+index 4270bfd6..424513b4 100644
+--- a/SWFModernRuntime/src/avm2/avm2_value.c
++++ b/SWFModernRuntime/src/avm2/avm2_value.c
+@@ -33,6 +33,12 @@ Avm2Value avm2_null(void)
+ 	return v;
+ }
+ 
++Avm2Value avm2_null_object(void)
++{
++	Avm2Value v = { AVM2_VALUE_NULL, 1, { 0 } };
++	return v;
++}
++
+ Avm2Value avm2_bool(bool b)
+ {
+ 	Avm2Value v = { AVM2_VALUE_BOOL, 0, { 0 } };
+@@ -753,6 +759,12 @@ bool avm2_coerce_to_boolean(Avm2Value v)
+ 	return false;
+ }
+ 
++static bool is_primitive_result(Avm2Value v)
++{
++	return v.kind != AVM2_VALUE_OBJECT
++	    && !(v.kind == AVM2_VALUE_NULL && v.null_is_object);
++}
++
+ Avm2Value avm2_coerce_to_primitive(Avm2Context* ctx, Avm2Value v, int hint)
+ {
+ 	if (v.kind != AVM2_VALUE_OBJECT)
+@@ -781,9 +793,9 @@ Avm2Value avm2_coerce_to_primitive(Avm2Context* ctx, Avm2Value v, int hint)
+ 	const char* second = (hint == 2) ? "valueOf" : "toString";
+ 
+ 	Avm2Value prim = avm2_call_public_property(ctx, v, first, (uint32_t) strlen(first), NULL, 0);
+-	if (prim.kind != AVM2_VALUE_OBJECT) return prim;
++	if (is_primitive_result(prim)) return prim;
+ 	prim = avm2_call_public_property(ctx, v, second, (uint32_t) strlen(second), NULL, 0);
+-	if (prim.kind != AVM2_VALUE_OBJECT) return prim;
++	if (is_primitive_result(prim)) return prim;
+ 
+ 	Avm2Class* cls = avm2_value_class(ctx, v);
+ 	avm2_throw_error(ctx, ctx->builtins.type_error_class,
+diff --git a/SWFRecomp/include/abc/abc_typemodel.hpp b/SWFRecomp/include/abc/abc_typemodel.hpp
+index 0a8b01b1..910a93a8 100644
+--- a/SWFRecomp/include/abc/abc_typemodel.hpp
++++ b/SWFRecomp/include/abc/abc_typemodel.hpp
+@@ -36,8 +36,9 @@ namespace abc
+ 	// static type is either a primitive builtin, a user ABC class instance, or
+ 	// UNKNOWN (any / Object / a native class with no ABC layout we model).
+ 	// TK_NULL = a null LITERAL (PushNull provenance): coercing null to any
+-	// class/interface or String target yields null unchanged (a value no-op),
+-	// but null → Number/int/uint/Boolean changes representation (0/false).
++	// class/interface target yields null unchanged (a value no-op), null →
++	// String drops the object-null mark, and null → Number/int/uint/Boolean
++	// changes representation (0/false).
+ 	enum TK { TK_UNK = 0, TK_INT, TK_UINT, TK_NUM, TK_BOOL, TK_STR, TK_INST,
+ 	          TK_NULL };
+ 	struct TV { TK k = TK_UNK; int inst = -1; };
+@@ -511,7 +512,9 @@ namespace abc
+ 				return S.k == TK_NULL
+ 				    || (S.k == TK_INST && isSubtypeOrEqual(S.inst, T.inst));
+ 			if (T.k == TK_UNK) return false;
+-			if (T.k == TK_STR) return S.k == TK_STR || S.k == TK_NULL;
++			// A null literal is an object null; as a String it is another
++			// value (avm2_null_object), so that coercion must run.
++			if (T.k == TK_STR) return S.k == TK_STR;
+ 			return S.k == T.k;
+ 		}
+ 		// Static type of the value produced by reading property `name` off a
+diff --git a/SWFRecomp/src/abc/abc_emit.cpp b/SWFRecomp/src/abc/abc_emit.cpp
+index d72fe83b..8337ba2d 100644
+--- a/SWFRecomp/src/abc/abc_emit.cpp
++++ b/SWFRecomp/src/abc/abc_emit.cpp
+@@ -1228,7 +1228,7 @@ namespace abc
+ 				out << "\tstk[sp++] = avm2_bool(false);" << endl;
+ 				return true;
+ 			case IrOpcode::PushNull:
+-				out << "\tstk[sp++] = avm2_null();" << endl;
++				out << "\tstk[sp++] = avm2_null_object();" << endl;
+ 				return true;
+ 			case IrOpcode::PushUndefined:
+ 				out << "\tstk[sp++] = avm2_undefined();" << endl;
+@@ -3054,6 +3054,62 @@ namespace abc
+ 			}
+ 		}
+ 
++		// `"ab" + "c"` written twice in straight-line code is ONE string object in
++		// Flash. Only a method bound to the string shows it: FP32 prints true for
++		// ("ab" + "c").AS3::toString === ("ab" + "c").AS3::toString, and false
++		// against the literal "abc" (avm2/primitive_bound_methods). The likely
++		// cause is the JIT's common-subexpression pass, so interpreted bodies are
++		// left out and every label starts over. concat_slot: op index of an Add ->
++		// slot; concat_first: the Add that fills the slot.
++		std::map<size_t, size_t> concat_slot;
++		std::set<size_t> concat_first;
++		if (!bc.has_exc && !bc.interp_mode)
++		{
++			struct Seen { size_t op; size_t slot; bool used; };
++			std::map<std::pair<u32, u32>, Seen> seen;
++			size_t slots = 0;
++			size_t p1 = SIZE_MAX, p2 = SIZE_MAX;  // the last two real ops
++			for (size_t i = 0; i < body.ir.ops.size(); i++)
++			{
++				const IrOp& o = body.ir.ops[i];
++				if (targets.count((u32) i))
++				{
++					seen.clear();
++					p1 = p2 = SIZE_MAX;
++				}
++				if (o.op == IrOpcode::DebugLine || o.op == IrOpcode::Nop) continue;
++				if (o.op == IrOpcode::Add && p2 != SIZE_MAX
++				    && body.ir.ops[p1].op == IrOpcode::PushString
++				    && body.ir.ops[p2].op == IrOpcode::PushString)
++				{
++					std::pair<u32, u32> key(body.ir.ops[p2].arg1, body.ir.ops[p1].arg1);
++					std::map<std::pair<u32, u32>, Seen>::iterator f = seen.find(key);
++					if (f == seen.end())
++					{
++						Seen s = { i, 0, false };
++						seen[key] = s;
++					}
++					else
++					{
++						if (!f->second.used)
++						{
++							f->second.used = true;
++							f->second.slot = slots++;
++							concat_slot[f->second.op] = f->second.slot;
++							concat_first.insert(f->second.op);
++						}
++						concat_slot[i] = f->second.slot;
++					}
++				}
++				p2 = p1;
++				p1 = i;
++			}
++			if (slots > 0)
++			{
++				out << "\tAvm2Value __concat[" << slots << "];" << endl;
++			}
++		}
++
+ 		for (size_t i = 0; i < body.ir.ops.size(); i++)
+ 		{
+ 			if (lit_skip[i]) continue;
+@@ -3102,6 +3158,18 @@ namespace abc
+ 				out << "\t_tf.op_index = " << i << ";" << endl;
+ 			}
+ 
++			{
++				std::map<size_t, size_t>::const_iterator cs = concat_slot.find(i);
++				if (cs != concat_slot.end())
++				{
++					out << "\tsp--; stk[sp - 1] = __concat[" << cs->second << "]";
++					if (concat_first.count(i))
++						out << " = avm2_op_add(act, stk[sp - 1], stk[sp])";
++					out << ";" << endl;
++					continue;
++				}
++			}
++
+ 			if (op.op == IrOpcode::ReturnValue)
+ 			{
+ 				out << "\t{ Avm2Value _rv = stk[--sp];";
+diff --git a/SWFRecomp/src/swf.cpp b/SWFRecomp/src/swf.cpp
+index 4d3835d3..da8ae9f1 100644
+--- a/SWFRecomp/src/swf.cpp
++++ b/SWFRecomp/src/swf.cpp
+@@ -11600,7 +11600,9 @@ namespace SWFRecomp
+ 				{
+ 					emit_layer_fills(paths[i].line_style_list);
+ 
+-					u8 line_style_i = paths[i].line_style;
++					// 32 bits: with an extended LINESTYLEARRAY the index can pass
++					// 255 (swf/define_shape_style_count uses style 300).
++					u32 line_style_i = paths[i].line_style;
+ 
+ 					// A LineStyle index past its LINESTYLEARRAY (malformed or
+ 					// mis-parsed record) would read off the heap array — skip
+diff --git a/ruffle-tests/render_canary_tests.txt b/ruffle-tests/render_canary_tests.txt
+index a84cdf6b..9c2b4784 100644
+--- a/ruffle-tests/render_canary_tests.txt
++++ b/ruffle-tests/render_canary_tests.txt
+@@ -940,3 +940,8 @@ regression/avm2_turned_bitmap_high                  # turned Bitmaps, 16-point e
+ regression/avm2_turned_bitmap_low                   # the same at LOW                  1 cmp
+ regression/avm1_bitmap_keep                         # writes to shrunk bitmaps, AVM1   1 cmp
+ regression/avm2_bitmap_keep                         # the same, AVM2                   1 cmp
++# s32 w1-avm2-small: a line style index above 255 (recompiler swf.cpp), and the
++#   truncated result alpha of BitmapData.draw with a blend mode (avm2_bitmap.c).
++# tier=1
++swf/define_shape_style_count/swf1                   # line style 300                2 cmp
++avm2/blend_transform                                # DIFFERENCE, SUBTRACT          1 cmp
+diff --git a/ruffle-tests/verify_output.py b/ruffle-tests/verify_output.py
+index 7a063f21..ce51e704 100644
+--- a/ruffle-tests/verify_output.py
++++ b/ruffle-tests/verify_output.py
+@@ -2925,6 +2925,24 @@ def get_mock_timezone(test_dir):
+     return tz
+ 
+ 
++def avm2_atom_bits_defines(test_dir):
++    """-DAVM2_ATOM_BITS=32 for a test whose toml has mock_avm2_atom_bits = 32.
++
++    A project-only key, like mock_timezone. avm2/array_sort_swf10_32bit and
++    _64bit are one SWF; the goldens are the Windows (32-bit) and the Linux
++    (64-bit) FP32 projector. We emulate the 64-bit one unless the key is there.
++    Every other test keeps its compile command (and its ccache entries).
++    """
++    toml_path = test_dir / "test.toml"
++    text = toml_path.read_text() if toml_path.exists() else ""
++    m = re.search(r'^\s*mock_avm2_atom_bits\s*=\s*(\S+)', text, re.MULTILINE)
++    if not m or m.group(1) == "64":
++        return []
++    if m.group(1) != "32":
++        raise ValueError("mock_avm2_atom_bits must be 32 or 64")
++    return ["-DAVM2_ATOM_BITS=32"]
++
++
+ # POSIX TZ (IEEE 1003.1 §8.3), the forms glibc parses without a zone file.
+ _TZ_NAME = r'(?:[A-Za-z]{3,}|<[A-Za-z0-9+-]{3,}>)'
+ _TZ_OFF = r'[+-]?\d{1,2}(?::\d{2}(?::\d{2})?)?'
+@@ -3425,6 +3443,7 @@ def compile_native(test_dir, num_frames, build_dir, mode="no-graphics", has_imag
+         mock_platform = 1  # Linux -- Ruffle's universal default, see the helper
+     extra_defines.append(f"-DMOCK_PLATFORM={mock_platform}")
+     extra_defines.extend(variant_defines(test_dir))
++    extra_defines.extend(avm2_atom_bits_defines(test_dir))
+     if get_log_fetch(test_dir):
+         extra_defines.append("-DLOG_FETCH=1")
+     if get_runtime_is_air(test_dir):

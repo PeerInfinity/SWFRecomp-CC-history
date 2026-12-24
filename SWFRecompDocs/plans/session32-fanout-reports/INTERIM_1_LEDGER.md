@@ -25,6 +25,8 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 | w1-lowq-curves | landed `78f2c0adc` | +3 new rows | +12: `heavy_tesselation`, `overlaps`, `masks`, `masks_equal_clipdepth`, `acid-shapes-testing`, `acid-gradient-2`, `MaskTest`, `doubleAndRegister`, `displayobject_opaque_background`, `loader_loadbytes_events`, `mouse_pick_dobj_mask`, `mouse_pick_non_interactive_dobj_mask`; +3 new rows; no loss | `lowq_{cap,curve,join,stroke}_probe` budgets are 0 now |
 | w1-avm1-captured-rules | landed `b66ec1fbf` | +15 new rows, no existing row moves | none | `swf_core.c`: also run no-graphics. If that leg moves a looping movie, suspect the loop change |
 | w1-3d-objects | landed `b1cb496b7` | +3 new rows | +2 new rows, and `avm2/graphics_draw_path` passes locally together with w1-lowq-curves | `categories=full`. CI budgets may need a few channels more |
+| golden fix | landed `65b1b15ef` | +1: `from_shumway/flash_net_SharedObject` | none | checked locally |
+| w1-gnash-input | landed `a52a823fe` | +4: gnash `key_event_test`, `PrototypeEventListeners`, `DragDropTest`, `avm1/edittext_onscroller`; **one priced loss**, `PrototypeEventListeners__fp10` (records Flash 10) | none | `categories=full`. `ButtonEventsTest` lacks three trailing blanks in its golden and would pass with them; no Flash capture can reach those lines, so no golden fix |
 
 ## Flash captures
 

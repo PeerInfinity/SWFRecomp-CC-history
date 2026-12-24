@@ -112,9 +112,24 @@ be the same. Without the fill (rest of the patch on) 17 lines differ (SWF8 child
 
 ## 5. Gate
 
-**Still running at the time of this push; the final numbers follow in a later commit.** Done so far (origin/master against the patch, no-graphics, 195 tests: the
-version-gating fixtures not yet, `avm1/native_objects*`, `avm1/globals*`, the ordinary movies, part of `actionscript.all`): two status changes, both improvements
-(`global_proto_decls` -> `pass`, `global_proto_decls_delete` -> `ruffle_matched`), no regression. No graphics run yet.
+391 tests: the version-gating and cross-version fixtures of `regression/`, `avm1/native_objects*`, `avm1/globals*`, all 243 of gnash `actionscript.all`, and the ordinary
+movies. origin/master `da00181c` against the patch on the same commit; statuses and saved output both compared.
+
+| Mode | Paired | Regressions | Status changes | Outputs changed |
+|---|---|---|---|---|
+| graphics | 391 of 391 | 0 | `global_proto_decls` -> `pass`; `global_proto_decls_delete` -> `ruffle_matched` | those two, `global_instance_decls`, `argstest-v6/v7/v8` |
+| no-graphics | **still running on the final source** | | | |
+
+**The gate caught nine regressions in earlier versions of this patch**, all pass -> fail, all from the attribute fixes and not from the builder. All nine pass on the final source:
+
+- gnash `Key-v6/v7/v8` and `Mouse-v6/v7/v8`: `X._listeners instanceof Array` was false, because an array with own members lost its implicit `Array.prototype` chain.
+- gnash `Function-v6/v7/v8`: `a = 4; a.__constructor__` was undefined. The patch removes `__constructor__` from the three prototypes (FP32 has none there); the box of a primitive owns it instead.
+
+**Base.** The delivered patch is rebased onto master `b1cb496b7` and applies there with `git apply`. The version measured above did not (`action.c` had moved); `git apply --3way` merged it
+without a conflict.
+
+**`trace` called through a variable**: check still running.
+
 
 ## 6. Not done, and risks for wave 2
 

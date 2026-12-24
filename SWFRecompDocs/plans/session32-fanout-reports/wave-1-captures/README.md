@@ -22,3 +22,26 @@ Numbers are those of the capture list in `../INTERIM_1_LEDGER.md`.
 | 16 | `tf_v{6,7,8}.lnx.txt` | not analysed (the `--screen` picture of v8 was not taken) |
 | 21, 22 | `path_probe_swf6.lnx.txt`, `scale_probe_swf4.lnx.txt` | not analysed |
 | - | `avm1movie.lnx.txt`, `loads_events.lnx.txt` | equal their goldens |
+
+## Taken by s32-coordinator-2 (2026-12-24)
+
+`w1-avm2-small/`: the oracle SWFs of that slot (`w1-avm2-small-oracles/`), Linux unless the name says `win`.
+
+| file | what it shows |
+|---|---|
+| `blend_transform.win.png` | equals the Linux picture of s27 in every channel, so the golden swap has both platforms |
+| `button_{a,b,c,d}*.lnx.txt` | frame scripts of one tick: `a`, `b` (records reversed) and `c` (depths) run Down, Over, Main, Up; `d` (characters exchanged) Over, Up, Main, Down. Record order and depth do not matter. `a` was meant to repeat the corpus golden (Down, Main, Up, Over) and does not: one capture each, so the order may differ between runs |
+| `text_l*_r*.lnx.txt` | the printed position of a centred `autoSize` field for seven widths |
+| `ConcatIdentity`, `TypedNulls`, `BlendAlpha` | one run each; not compared with ours yet |
+| `AtomSort.{lnx,win}.txt` | the platforms differ from 268435456 (2^28) on |
+| `WeakKeys{,.r2,.r3}.lnx.txt` | three runs, byte-identical |
+
+`wave-2-prep/`: for the wave 2 briefs. Sources (`Test.as`, `test.swf`) are in the folder of the same name; pictures are FP32 Linux at the quality in the name.
+
+| file | what it is |
+|---|---|
+| `avm1_bitmap_keep.*`, `avm2_bitmap_keep.*` | picture and trace equal the computed goldens of the two `regression/` rows exactly |
+| `turned_layers.{high,low}.lnx.png`, `turned_layers.lnx.txt` | the 18 cells of `w1-3d-objects-oracle/turned_layers`. Trace lines 16, 17 and 20 differ from ours; at HIGH 20,152 px differ by more than 16 levels. `--screen` equals `draw()` |
+| `tf_v8.lnx.png` | last frame of the `w1-gnash-textfield` probe at SWF 8 (`--screen` equals `draw()`) |
+| `joins2.low`, `square_miter.low`, `thick_curves.low`, `cubics.low`, `thin_bends.low` | LOW strokes and cubic fills; the grid is described in each `Test.as` |
+| `turned_smooth_{high,low}` | the cells of `avm2_turned_bitmap` at 5, 15, 60, 120, 240 and 300 degrees |
