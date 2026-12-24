@@ -8,6 +8,8 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 | w1-device-text | HELD for its four Flash captures | +3 (`device_font_no_ink`, `edittext_device_transform_metrics`, `_negative`) | +1 (`avm2/bitmapdata_draw`) | `visual/fonts/device-font` already fails, 711 to 3720 against Ruffle's own picture. Rounding is up on Linux; which way Windows rounds is open. Needs `categories=full` |
 | w1-global-builders | HELD: the worker's regression check was still running when its report arrived | +1 pass (`global_proto_decls`), `global_proto_decls_delete` mismatch to `ruffle_matched` | none | gnash `argstest-v6/v7/v8` still fail, with far fewer lines. Ordinary movies start 2% slower in instructions (6.147 M to 6.270 M). `trace` called through a variable now prints nothing: check rows for lost lines. No graphics run yet |
 | w1-gnash-core | HELD: its checks were still running at delivery | +2 by code (`avm1/date`, gnash `XML-v8`); +5 with test settings and golden fixes (`Date-v5` to `-v8`, `NetStream-SquareTest`); +1 new regression row | none expected | touches `swf_core.c`: also run no-graphics. `loadMovieTest` (+1) stays OUT: its golden fix has no Flash capture, and our rule asks for one |
+| w1-platform-rows | landed `7cc335fb4`, `categories=full` | +3: gnash `MovieClipLoader-v7`, `-v8`, `avm2/uncaught_errors_stringified` | none expected | 58 single tests run by the worker, none worse. With the maintainer (through the decisions liaison, 2026-12-24): grade 15 rows against Linux FP32; settings for `error_1034_debug_string` and `soundchannel_soundcomplete` |
+| w1-avm2-loaders step 1 | HELD: its checks were still running at delivery | +3: `LoaderTest`, `avm2/loader_events_2`, shumway `loader-events` | not measured | `categories=full`. Extends test runs by a tick while a load is on its way (harness choice to review at landing). Step 2 (+2, and 3 passes lost) waits for captures |
 
 ## Flash captures waiting for the machine (quiet window until about 13:00 on 2026-12-24)
 
@@ -20,6 +22,10 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 7. w1-gnash-core 1: `two_loads_swf{6,7,8}.swf`, Linux, 3 s each: which of two overlapping loads survives, and whether `LoadVars` follows.
 8. w1-gnash-core 2: `ns_seek.swf`, Linux, 15 s, `square.flv` beside it.
 9. w1-gnash-core 3: `loadMovieTest` needs mouse clicks, which the oracle cannot send: stays open.
+10. `flash_net_SharedObject`, Windows: Linux FP32 prints 50 where the golden says 24. If Windows agrees, golden fix (+1).
+11. w1-avm2-loaders: `mixed_avm/avm2_loads_avm1`, `_v9`, `_v10`, 10 frames, Linux. These decide step 2.
+12. w1-avm2-loaders: the eight `fps/` probes, 10 frames, and `order` (compile first), 30 frames.
+13. w1-platform-rows 2: an uncaught error in a `Timer` listener and in a `setInterval` callback.
 
 ## Leads for wave 2
 
@@ -32,3 +38,5 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 - `avm2_date.c:249` samples summer time only correctly in February: AVM2 dates are an hour off for part of the year in the browser. Three-line fix, `categories=full`.
 - `NetStream.close()` is a stub, and `seek()` during playback does not move `time`.
 - gnash `Stage-v6/-v7/-v8`: the bare golden records window-manager resizes and cannot pass by a rule. Swapping it for the FP32 Linux capture plus a screen-size setting would give 3 rows. Decide together with the Windows-recorded rows (w1-platform-rows).
+- An unloaded AVM1 child under an AVM2 parent keeps running for ever (`loader_drop_content`).
+- `asnative_instrument`: about 30 player-global wrappers would have to look `ASnative` up when called (M).
