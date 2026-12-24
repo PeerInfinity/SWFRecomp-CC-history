@@ -39,4 +39,17 @@ The probe's `advances` font holds only `a` and `b`: `getCharBoundaries` is null 
 |---|---|---|---|
 | `avm1_lines_in_open_fill`, HIGH, frame 1 | pixel-identical to the AVM2 twin's image | golden borrowed from the twin | confirmed |
 | does a bitmap fill's paint follow the ¼-px translation snap? (`bitmap_paint_snap`, x offsets 0 to 0.45 in steps of 0.05, scales 1 and 2, smoothed or not) | yes, in all four rows: offsets 0 to 0.10 give 0, 0.15 to 0.35 give 0.25, 0.40 and 0.45 give 0.50, and smoothed paint is resampled at the snapped position | paint stays unsnapped at scale 1 | the scale-1 exception is REFUTED. It was fitted to `acid-bitmap-fill` (6051 outliers without it, budget 6000), so something else in that test is off. Kept at landing; open lead, with this SWF as its fixture |
-| tight quadratics under a non-uniform matrix (`acid-scale`) | not built | | open |
+| tight quadratics under a non-uniform matrix (`acid-scale`) | captured: `tight_quadratics.*` (the last cell of the scale (4, 1) row runs off the stage) | not compared yet | w3-high-residues |
+
+## w2-avm2-display (FP32 Linux, 2026-12-23; `w2-avm2-display/`; compared with our build of `28748fbfa`)
+| question | Flash | ours | action |
+|---|---|---|---|
+| is the hole of a thick closed outline painted? | it shows as background: square, circle and triangle at width 120 (the triangle's is a few pixels); the square at width 60 has none | painted solid (per the report, not re-rendered) | fix |
+| fractional pen coordinates (`moveTo`, `drawRect` bounds) | nearest twip: 9.31 gives 9.3; 9.33, 9.34 and 9.36 give 9.35; -9.33 gives -9.35 | truncated: 9.33 and 9.34 give 9.3, -9.33 gives -9.3 | fix; it refutes the slot's "pen coordinates do not round" |
+| `pixelBounds` | all six shape lines fit: origin truncated toward zero, size = the unrounded size rounded up | -10.5 with width 20.25 gives w 20 (Flash 21); y 4.7 with height 5.5 gives h 7 (Flash 6) | fix |
+| `pixelBounds` of a TextField | empty box at its origin, also once laid out | same | proven |
+| `pixelDissolve` | returns 1 in every line, invalid points included, and none of the four dumped pixels changed, valid points included | 0 for an invalid point; copies at 1.6 and -0.6 | read the probe's arguments, then fix |
+| `applyFilter`, `alphaPoint`, `hitTest` with an invalid or fractional point | as implemented | same | proven |
+| `rotationZ` on a skewed object | the skew is dropped: third and fourth values -0.5, 0.866 | -0.067, 1.116 | fix |
+| `rotationZ = NaN`, `= 400` | reads 0; reads 400 (`rotation` too) | NaN; 40 | fix |
+| `Sprite.hitArea` clicks | not run: the oracle has no mouse input | documented rule | unverified |
