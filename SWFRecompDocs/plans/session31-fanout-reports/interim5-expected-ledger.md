@@ -1,0 +1,5 @@
+# Interim 5 expected ledger (grows with each landing; grade against interim 4, code 662097b28)
+
+- **browser-replace-setname** `878a06fc1`: new rows, pass: regression/avm1_remove_place_rename_pending_unload, regression/avm1_remove_place_clip_actions. No existing row moves. Its runtime half was priced on 30 rows only, so this run is
+  its real price. (`avm1_replace_sprite_keeps_clip` is already in interim 2.)
+- Losses: none expected.
