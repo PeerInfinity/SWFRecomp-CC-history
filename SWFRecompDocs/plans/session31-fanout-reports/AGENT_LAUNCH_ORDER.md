@@ -81,4 +81,34 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | `51522882586` INTERIM 6 (G full images) | `4335a51eb` | results `b4112ff3d`: 5,262 rows, 5,031 pass + 147 rm + 84 failing. Exactly the ledger: 27 new rows, all pass, no existing row moves | 587 pass / 144 fail: 2 new images pass, 0 lost. Three excess counts moved over 5%: `graphics_simple_shapes` 116 to 106, `mouse_pick_dobj_mask` 102 to 96, `loader_events` 124 to 132 (golden not Flash), as priced |
 | `51544458697` INTERIM 7 (G full images) | `da3470847` | results `282d3c438`: 5,287 rows, 5,057 pass + 147 rm + 83 failing. Exactly the ledger: 25 new rows, all pass; `bitmap_data_thorough/pixelDissolve` mismatch to pass; 0 losses | 601 pass / 143 fail: 13 new images pass, `acid-large` to pass, 0 lost. `acid-blend` and `acid-color-0` excess grow, as priced (closer to FP32 LOW) |
 | `51555239207` / `51555266484` INTERIM 8 (G full images / NG full) | `d1d5ee7ae` | G results `ce8f1c4ff`: 5,289 rows, 5,059 pass + 147 rm + 83 failing. Exactly the ledger: 2 new rows, both pass; 0 losses. NG results `48735e7f6`: 5,057 + 147 + 85; differs from G only by `audio/aac` and `avm2/audio_computespectrum`, 0 losses since interim 4 | 616 pass / 130 fail: 13 to pass (12 LOW paths, `BeginBitmapFill`), 2 new pass, 0 lost |
-| `51580925053` / `51580929727` **INTERIM 9 = FINAL** (G full images / NG full) | `4ac92a155` | dispatched 2026-12-24; ledger `interim9-expected-ledger.md` | |
+| `51580925053` / `51580929727` **INTERIM 9 = FINAL** (G full images / NG full) | `4ac92a155` | G results `a8e8fc22b`: 5,294 rows, 5,064 pass + 147 rm + 83 failing. Exactly the ledger: 5 new rows, all pass; 0 losses. NG results `5dbd369de`: 5,062 + 147 + 85, same moves; differs from G only by `audio/aac` and `avm2/audio_computespectrum` | 621 pass / 129 fail: `displayobject_mask` to pass, 4 new pass, 0 lost; failing comparisons 29 closer, 3 farther (priced) |
+
+## Pruned worker branches
+
+Every `fanout/*` branch was compared with this directory (0 NEW, 0 CHANGED) before it was deleted from the main repo on 2026-12-24. Tips:
+
+- `fanout/w1-avm1-amf0` `0ecf862627e2024014eea79b5b524d9342ad7191`
+- `fanout/w1-avm1-lazy-proto` `e048e3a435ff0a93f77ea72d83d1c4cbd35e8031`
+- `fanout/w1-avm2-classes` `e098cf48ef385113d4cb0cd9afe5f9460916a544`
+- `fanout/w1-avm2-lifecycle` `9a505418eb9ce349b9626df4b46a422a4564953b`
+- `fanout/w1-avm2-transform` `c734b108b47a7c6b7b9a078b4eddfeb82b5ce481`
+- `fanout/w1-bitmap-filters` `6208b2c4019fcf34cb4e1bea3542446824794dfd`
+- `fanout/w1-exec-order` `ccf3ede1172ced505e59e9fefb1d291f52d453b5`
+- `fanout/w1-fonts-embed` `8e34c03c02fee78d67d719fe56efe752b88a58d0`
+- `fanout/w1-lowq-pixels` `bb9844b5339f95afb10a1a8e8094c09a629ace80`
+- `fanout/w1-net-fileref` `0bf5a924a9b6d4fcb06d3d148d4e227df2c80fda`
+- `fanout/w1-rm-avm1-gnash` `99deb8b155c55e8d9c51780600f3e8ad1f14c0bf`
+- `fanout/w1-shared-objects` `7ec3b25a7cd30f0914b91659d103c67b2517e763`
+- `fanout/w1-version-gating` `cd7cd8daddab769db75595fd023b1bd9e13e8c09`
+- `fanout/w2-avm1-rows` `8ef577dd8de867c736deb3ad3fe851f36f30830c`
+- `fanout/w2-avm1-text` `aa162a91c5b015f0a6d8c7ebf3979355dbd371ca`
+- `fanout/w2-avm2-core` `b6a85c7955ff41ae7b0133282fb933728496f989`
+- `fanout/w2-avm2-display` `702f50684b52ee1611fe1ec808b5a4c26f9ef22e`
+- `fanout/w2-avm2-text` `d47b7ba8432bce54029c57cd07640096ae6edcaa`
+- `fanout/w2-high-sample-bias` `fcce0d8a36b3152f4ddd14dac844b35f93c5e4ec`
+- `fanout/w2-init-action-order` `40281ea777fb13be461fd7c2e731394fb0f5d03f`
+- `fanout/w2-version-gating-land` `d996a1c65cd7ade79628ec9384b25af69c1f48e6`
+- `fanout/w3-avm2-display-followups` `e4c0c54bb8a42116afdfc59c6f8ad5b35e2ccf72`
+- `fanout/w3-high-residues` `e9f52c18f469e929b033216ef51132f11116fd7b`
+- `fanout/w3-low-residues` `7805c80b0c3dc480cc0479bbea726584ea093687`
+- `fanout/w3-oracle-followups` `7a500aa1ea03d22c96e8fcb07b6b8f2b8e13e3a3`
