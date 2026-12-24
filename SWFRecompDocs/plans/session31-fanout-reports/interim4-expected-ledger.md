@@ -9,4 +9,6 @@
   avm1_embed_mixed_style_v15, avm1_embed_smalltext_textwidth_v6.
 - **w2-avm2-text** `98b040a6f`, to pass (ruffle_matched, 4): avm2/edittext_tab_stops, avm2/textblock_line_changes, avm2/textblock_recreateline, from_shumway/acid/acid-textfield. New, pass:
   regression/avm2_textfield_script_edits. Pixels: avm2/stage3d_fractal moves and stays failing.
+- **w2-init-action-order** `d9e2d5856`, to pass (ruffle_matched, 5): from_gnash misc-ming.all/init_action/InitActionTest, misc-swfc.all/action_execution_order_test10, misc-swfc.all/registerclass_test3,
+  misc-swfc.all/movieclip_destruction_test1, misc-ming.all/loop/loop_test10. Landed with one change: the first `__proto__` read quirk is SWF 7 only.
 - Losses: none expected.

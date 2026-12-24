@@ -18,3 +18,5 @@ wave-2 reports (`w2-avm1-text-report.md`, `w2-avm2-text-report.md`, `w2-init-act
    Add an `[image_comparisons]` block to `avm1_embed_mixed_style_v8` from `mixed_style_v8.lnx.png`.
 
 A row marked "fix" that would lose a Flash-golden pass is not to be forced: report the conflict. Grade with `categories=full`. Gate: every row that uses the touched calls (scan the SWFs), the whole `regression` suite, and the render canary.
+
+Code baseline: SWFRecomp-CC master `d9e2d5856` or later; it holds all three wave-2 patches these rules come from.

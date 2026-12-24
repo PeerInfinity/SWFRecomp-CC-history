@@ -36,7 +36,7 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 
 | # | slug | session id / outcome |
 |---|---|---|
-| 14 | w2-init-action-order | session_018CoDi3wh9LTCr4sP6UGqDV |
+| 14 | w2-init-action-order | session_018CoDi3wh9LTCr4sP6UGqDV; landed `d9e2d5856` |
 | 15 | w2-high-sample-bias | session_018CoDi7H2pH1vW4VzB6D2Ar |
 | 16 | w2-avm1-rows | session_018CoDi72f8jdJpQE6gF9Rzz; landed `c912f2536` |
 | 17 | w2-avm1-text | session_018CoDi7fj5T19PiAyWzNxAN; landed `37c72eed3` |
