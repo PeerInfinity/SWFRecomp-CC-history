@@ -53,3 +53,5 @@ Numbers are those of the capture list in `../INTERIM_1_LEDGER.md`.
 `w2-avm1-media/` (2026-12-24, Linux, answers the requests of `w2-avm1-media-report.md`): `ns_live_seek` (valid live seeks: `Seek.Notify`, then `Seek.Complete` a frame later, then `Buffer.Full`; `close()` sends nothing), `ns_natural_end`, `ns_no_duration`, `netstream_seek_flv` (`onMetaData` comes
 before `Buffer.Full`, so the corpus golden's order is not Flash's; no Windows run yet), `stage_fullscreen` (`onResize` in `noScale` only; `fullScreenWidth` is undefined), `blur_zero` (`BlurFilter` 0 or 1 copies the source, returns 0), `load_bitmap` (JPEG is opaque; the two lossless cells failed to load: the probe is wrong),
 and the two `date_clock_changes` tables (the skipped spring hour: AVM1 follows ECMA-262, AVM2 uses the standard offset).
+
+`w2-avm1-paths/` (2026-12-24): the five probes of `w2-avm1-paths-report.md` on Linux, and Windows runs of gnash `getvariable-v6` to `-v8`, `path_format_test` (each identical to its s28 Linux capture, the extra debug line included) and `avm1/netstream_seek_flv` (`Seek.Complete` and `Buffer.Full` swap places against Linux: order not fixed, so no golden swap).
