@@ -45,6 +45,12 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | 20 | w2-avm2-text | session_018CoDi7D8up6hRniGns4eyj; landed `98b040a6f` |
 | 21 | w2-version-gating-land | session_018CoDi5jRWg3sBjtFbfLsab (base `a6c2271e3`) |
 
+## Wave 3 (cloud, implementation)
+
+| # | slug | session id / outcome |
+|---|---|---|
+| 22 | w3-oracle-followups | session_018CoDi7bcmQZL1ZZbwjEUNA (base `d9e2d5856`) |
+
 ## Local one-task sessions
 
 - Browser ladder #1 `browser-replace-setname`: launched 2026-12-23 (brief `browser-replace-setname-prompt.md`), cwd verified.
