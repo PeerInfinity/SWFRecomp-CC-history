@@ -58,7 +58,7 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | 28 | w3-bitmap-objects | session_018CoDi7SpSWy37mB2ENMM8E, by message (base: master after w3-minified-bitmaps lands); delivers on `fanout/w3-high-residues`; landed `19bf231ed` |
 | 29 | w3-3d-queries | session_018CoDi5CVfNsDJZCauZvnC9, by message (base: master after row 27); delivers on `fanout/w3-avm2-display-followups`; landed `da3470847` |
 | 30 | w3-low-curves | session_018CoDi6gUh99DWvkvpRvp6b, by message; delivers on `fanout/w3-low-residues` |
-| 31 | w3-attach-bitmap | session_018CoDi7SpSWy37mB2ENMM8E, by message; delivers on `fanout/w3-high-residues` |
+| 31 | w3-attach-bitmap | session_018CoDi7SpSWy37mB2ENMM8E, by message; delivers on `fanout/w3-high-residues`; landed `95cf7c04b` |
 
 ## Local one-task sessions
 
