@@ -18,7 +18,7 @@ Linux projector, direct and window-pinned unless a file name says otherwise. "Ou
 ## w2-avm2-text
 | question | Flash | ours | action |
 |---|---|---|---|
-| when `replaceSelectedText` replaces a selection | SWF 11 and up: always. SWF 9 and 10: only when the field has the focus; otherwise the text is inserted at the selection's start and nothing is removed. On or off the stage makes no difference, nor does the start index (`sel_caret/`, header versions 9 to 14) | exception only off the stage, start 0 | fix |
+| when `replaceSelectedText` replaces a selection | SWF 11 and up: always. SWF 9 and 10: only when the field has the focus; otherwise the text is inserted at the caret the field had before `setSelection` (corrected; first read as the selection's start) and nothing is removed. On or off the stage makes no difference, nor does the start index (`sel_caret/`, header versions 9 to 14) | exception only off the stage, start 0 | fix |
 | caret after an edit on an unfocused field below SWF 11 | `replaceText(1,3,"Z")` leaves the selection where it was (2,2 after the earlier insert) | caret after the text | fix |
 | `defaultTextFormat` after an edit | takes every listed property, alignment, margins, indents, leading, bullet, letter spacing and tab stops included (`paragraph` line) | alignment and the paragraph properties stay behind | re-check against `edittext_set_html_same` |
 | advances per anti-alias and grid-fit mode | no difference in any mode at sizes 13, 37, 100 | same | the pixel-grid-fit reading of `acid-text-x` is refuted; its field stays open |
