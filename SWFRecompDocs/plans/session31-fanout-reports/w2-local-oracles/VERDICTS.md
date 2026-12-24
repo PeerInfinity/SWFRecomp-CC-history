@@ -53,3 +53,13 @@ The probe's `advances` font holds only `a` and `b`: `getCharBoundaries` is null 
 | `rotationZ` on a skewed object | the skew is dropped: third and fourth values -0.5, 0.866 | -0.067, 1.116 | fix |
 | `rotationZ = NaN`, `= 400` | reads 0; reads 400 (`rotation` too) | NaN; 40 | fix |
 | `Sprite.hitArea` clicks | not run: the oracle has no mouse input | documented rule | unverified |
+
+## w2-version-gating-land (FP32 Linux, 2026-12-23; `w2-version-gating-land/`, SWF 6 to 9)
+| question | Flash | ours at `28748fbfa` | action |
+|---|---|---|---|
+| text field `filters`, `sharpness`, `thickness`, `antiAliasType`, `gridFitType` below SWF 8 | undefined, then the written value | same | proven |
+| the same at SWF 8 and 9, invalid value written | `antiAliasType` and `gridFitType` keep the old value | stored on a script-created field | fixed `301c80c61` |
+| inherited write to the four Stage members (SWF 6 to 9; at 9 only `wmodeGPU` is still hidden) | the first write lands in Stage, no own property; later writes make own properties | landed in Stage and also made an own property | fixed `301c80c61` |
+| a plain clip's own `sharpness = "W"` | keeps `W` | NaN on the second write | fixed `301c80c61` |
+| `"" + obj` with a null `__proto__` | empty at SWF 6, `undefined` at 7 to 9 | same | proven |
+| button `blendMode`, `cacheAsBitmap`, `filters`, `scale9Grid` below SWF 8 | not run (needs a placed button) | | open |
