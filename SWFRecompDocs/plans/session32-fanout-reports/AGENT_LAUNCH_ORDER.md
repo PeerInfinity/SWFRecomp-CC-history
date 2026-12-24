@@ -34,3 +34,20 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 ## Handoff
 
 - 2026-12-24 13:15 PT: `s32-coordinator` to `s32-coordinator-2` (second compaction). Brief: `s32-coordinator-2-prompt.md`.
+
+## Wave 2, launched 2026-12-24 by `s32-coordinator-2` (base `f774a5165`)
+
+| slot | cloud session |
+|---|---|
+| w2-filters | session_018CoDi5pPAvehrkjUnhgHfn |
+| w2-gradients | session_018CoDi7ifw94u3CLwDF1MFe |
+| w2-lowq-strokes | session_018CoDi7HEUjGEceRXxaCZK5 |
+| w2-3d-layers | session_018CoDi881skcPNxtHFF8S3e |
+| w2-embedded-text | session_018CoDi5EqJY9jwRKu89VN2F |
+| w2-avm1-paths | session_018CoDi7G811NFebAafdC5Xe |
+| w2-avm1-media | session_018CoDi5wFuxjeUWfVmaZDB1 |
+| w2-avm2-loaders | session_018CoDi3qJfnd6W6xL8EtftQ |
+| w2-avm2-rules | session_018CoDi46NHPPiYKx6gykoDH |
+| w2-input-picks | session_018CoDi3wpqYR3JPQXYzFmTD |
+| w2-global-instances | held until w1-global-builders lands |
+| browser-path-resolvers (local, browser ladder 1) | launched on the maintainer's laptop |
