@@ -49,3 +49,7 @@ Numbers are those of the capture list in `../INTERIM_1_LEDGER.md`.
 `lowq_static_text.low.lnx.png` (`draw()`) and `.screen.png`: the probe of `w1-lowq-scenes` (static text and placed AVM1 fields at LOW). The two differ in 10 px.
 
 `wave-2-prep/filters-gradients/`: every `visual/filters/` row and nine other filter and gradient rows at the test's own quality, on Linux and Windows. `RESULTS.txt` compares platforms and goldens. A row marked `size` has a viewport scale in its test, which the capture ignores.
+
+`w2-avm1-media/` (2026-12-24, Linux, answers the requests of `w2-avm1-media-report.md`): `ns_live_seek` (valid live seeks: `Seek.Notify`, then `Seek.Complete` a frame later, then `Buffer.Full`; `close()` sends nothing), `ns_natural_end`, `ns_no_duration`, `netstream_seek_flv` (`onMetaData` comes
+before `Buffer.Full`, so the corpus golden's order is not Flash's; no Windows run yet), `stage_fullscreen` (`onResize` in `noScale` only; `fullScreenWidth` is undefined), `blur_zero` (`BlurFilter` 0 or 1 copies the source, returns 0), `load_bitmap` (JPEG is opaque; the two lossless cells failed to load: the probe is wrong),
+and the two `date_clock_changes` tables (the skipped spring hour: AVM1 follows ECMA-262, AVM2 uses the standard offset).

@@ -1,0 +1,1343 @@
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index 5fe2de29..b98d5a83 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -4090,21 +4090,40 @@ static NCState* nc_get_state(ASObject* nc)
+ static ASFunction g_ns_play_func;
+ static ASFunction g_ns_seek_func;
+ static ASFunction g_ns_pause_func;
++static ASFunction g_ns_close_func;
+ 
+ #define MAX_ACTIVE_NETSTREAMS 8
++
++// How far a stream's buffer reaches (see nsBufferedMs).
++enum { NS_FILL_OPENING, NS_FILL_AFTER_SEEK, NS_FILL_ALL };
++
+ typedef struct {
+ 	int active;
+ 	ASObject* ns_obj;
+ 	int pending_start;   // play() called, fire Play.Start on next tick
+ 	int full_pending;    // Buffer.Full owed; waits while the stream is paused
+-	int seek_pending;    // a seek restarted an ended stream: Seek.Complete owed
++	int full_delay;      // ... for this many ticks of playing (a file with sound)
++	int complete_pending; // a seek restarted an ended stream: Seek.Complete owed
+ 	int empty_pending;   // playback ended, Buffer.Empty owed on the next tick
++	int flush_pending;   // a drained stream was resumed: Buffer.Flush owed
++	int seek_pending;    // seek() called, carried out on the next tick
++	double seek_ms;      // its target; once carried out, the keyframe it found
+ 	int playing;
+ 	int paused;
+ 	int completed;       // playback reached end
++	int drained;         // stopped by a seek that found no keyframe
++	int flushed;         // Buffer.Flush already sent for this playback
++	int closed;          // close() called: silent, all numbers 0
++	int fill;            // NS_FILL_*
+ 	double duration_s;   // video duration from FLV metadata
+ 	double elapsed_ms;   // playback time elapsed
+ 	double last_ts_ms;   // timestamp of the FLV's last audio/video tag
++	double last_video_ms; // ... of its last video tag
++	int has_audio;
++	const unsigned char* data;  // the whole FLV
++	int data_len;
++	int next_offset;     // read position of ns_advance_clock (0: the start)
++	double next_ts_ms;   // timestamp of the tag before it
+ 	const unsigned char* meta;  // AMF0 argument of onMetaData (NULL: none)
+ 	size_t meta_len;
+ 	double bytes_total;  // loaded FLV byte length (bytesLoaded/bytesTotal getters)
+@@ -4679,8 +4698,68 @@ typedef struct {
+ 	size_t meta_len;
+ 	double duration_s;          // its `duration` number, 0 when absent
+ 	double last_ts_ms;          // timestamp of the last audio or video tag
++	double last_video_ms;       // timestamp of the last video tag
++	int has_audio;
+ } FlvInfo;
+ 
++typedef struct { int type; int size; double ts_ms; const unsigned char* body; } FlvTag;
++
++// Read the tag at *offset and step over it. Returns 0 at the end of the file.
++static int flv_next_tag(const unsigned char* data, int len, int* offset, FlvTag* out)
++{
++	if (len < 13 || data[0] != 'F' || data[1] != 'L' || data[2] != 'V') return 0;
++	if (*offset == 0) *offset = 9 + 4;  // FLV header, first PreviousTagSize
++	if (*offset + 11 >= len) return 0;
++	const unsigned char* tag = data + *offset;
++	out->type = tag[0];
++	out->size = (tag[1] << 16) | (tag[2] << 8) | tag[3];
++	if (out->size > len - *offset - 11) return 0;
++	out->ts_ms = (double) (((u32) tag[7] << 24) | ((u32) tag[4] << 16)
++	                       | ((u32) tag[5] << 8) | (u32) tag[6]);
++	out->body = tag + 11;
++	*offset += 11 + out->size + 4;
++	return 1;
++}
++
++#define FLV_AUDIO 8
++#define FLV_VIDEO 9
++#define FLV_SCRIPT 18
++
++// Where a seek to `target_ms` lands: the first keyframe at or after it, -1 when
++// there is none. A file without video lands on its first audio tag instead
++// (not measured in Flash).
++static double flv_seek_point(const unsigned char* data, int len, double target_ms)
++{
++	double audio_ms = -1.0;
++	int offset = 0, has_video = 0;
++	FlvTag tag;
++	while (flv_next_tag(data, len, &offset, &tag))
++	{
++		if (tag.type == FLV_VIDEO)
++		{
++			has_video = 1;
++			if (tag.ts_ms >= target_ms && tag.size > 0 && (tag.body[0] >> 4) == 1) return tag.ts_ms;
++		}
++		else if (tag.type == FLV_AUDIO && audio_ms < 0.0 && tag.ts_ms >= target_ms) audio_ms = tag.ts_ms;
++	}
++	return has_video ? -1.0 : audio_ms;
++}
++
++// Timestamp of the first tag at or after `from_ms`, or of the last one.
++static double flv_filled_to(const unsigned char* data, int len, double from_ms, int video_only)
++{
++	double last = 0.0;
++	int offset = 0;
++	FlvTag tag;
++	while (flv_next_tag(data, len, &offset, &tag))
++	{
++		if (tag.type != FLV_VIDEO && (video_only || tag.type != FLV_AUDIO)) continue;
++		last = tag.ts_ms;
++		if (last >= from_ms) break;
++	}
++	return last;
++}
++
+ // The `duration` number of an onMetaData value: key length, key, number marker,
+ // big-endian double.
+ static double flv_meta_duration(const unsigned char* meta, size_t len)
+@@ -4704,24 +4783,20 @@ static void flv_scan(const unsigned char* data, int len, FlvInfo* out)
+ 	static const unsigned char meta_name[] = "\x02\0\x0A" "onMetaData";
+ 	const int name_len = (int) sizeof(meta_name) - 1;
+ 	memset(out, 0, sizeof(*out));
+-	if (len < 13 || data[0] != 'F' || data[1] != 'L' || data[2] != 'V') return;
+-	int offset = 9 + 4;  // FLV header, first PreviousTagSize
+-	while (offset + 11 < len)
+-	{
+-		const unsigned char* tag = data + offset;
+-		int size = (tag[1] << 16) | (tag[2] << 8) | tag[3];
+-		if (offset + 11 + size > len) break;
+-		if (tag[0] == 8 || tag[0] == 9)
+-			out->last_ts_ms = (double) (((u32) tag[7] << 24) | ((u32) tag[4] << 16)
+-			                            | ((u32) tag[5] << 8) | (u32) tag[6]);
+-		else if (tag[0] == 18 && out->meta == NULL && size > name_len
+-		         && memcmp(tag + 11, meta_name, (size_t) name_len) == 0)
+-		{
+-			out->meta = tag + 11 + name_len;
+-			out->meta_len = (size_t) (size - name_len);
++	int offset = 0;
++	FlvTag tag;
++	while (flv_next_tag(data, len, &offset, &tag))
++	{
++		if (tag.type == FLV_AUDIO || tag.type == FLV_VIDEO) out->last_ts_ms = tag.ts_ms;
++		if (tag.type == FLV_AUDIO) out->has_audio = 1;
++		else if (tag.type == FLV_VIDEO) out->last_video_ms = tag.ts_ms;
++		else if (tag.type == FLV_SCRIPT && out->meta == NULL && tag.size > name_len
++		         && memcmp(tag.body, meta_name, (size_t) name_len) == 0)
++		{
++			out->meta = tag.body + name_len;
++			out->meta_len = (size_t) (tag.size - name_len);
+ 			out->duration_s = flv_meta_duration(out->meta, out->meta_len);
+ 		}
+-		offset += 11 + size + 4;
+ 	}
+ }
+ 
+@@ -5135,6 +5210,13 @@ static void ns_dispatch_onMetaData(SWFAppContext* app_context, ActiveNetStream*
+ extern DataFileEntry* findDataFile(const char* name);
+ #endif
+ 
++// 1 while the stream still has an event to send or time to play.
++static int ns_is_busy(const ActiveNetStream* st)
++{
++	return st->active && (st->pending_start || st->seek_pending || st->empty_pending
++	                      || st->flush_pending || st->playing);
++}
++
+ // The slot play() uses: the stream's own, else a free one, else one whose
+ // stream has ended (an ended stream keeps its slot so `time`, `bytesTotal` and
+ // a later seek() still work).
+@@ -5147,7 +5229,7 @@ static ActiveNetStream* ns_claim_slot(ASObject* ns)
+ 		ActiveNetStream* st = &g_active_netstreams[i];
+ 		if (st->active && st->ns_obj == ns) return st;
+ 		if (!st->active) { if (free_slot == NULL) free_slot = st; }
+-		else if (st->completed && !st->empty_pending && ended == NULL) ended = st;
++		else if (!ns_is_busy(st) && ended == NULL) ended = st;
+ 	}
+ 	return free_slot != NULL ? free_slot : ended;
+ }
+@@ -5196,7 +5278,8 @@ static ActionVar builtin_ns_play(SWFAppContext* app_context, ActionVar* args, u3
+ 
+ 	FlvInfo flv;
+ 	flv_scan((const unsigned char*)entry->content, entry->content_length, &flv);
+-	if (flv.duration_s <= 0) flv.duration_s = 1.0; // fallback
++	// No duration in the file: it plays up to its last tag.
++	if (!(flv.duration_s > 0)) flv.duration_s = flv.last_ts_ms / 1000.0;
+ 
+ 	ActiveNetStream* st = ns_claim_slot(ns);
+ 	if (st == NULL) return ret;
+@@ -5207,6 +5290,11 @@ static ActionVar builtin_ns_play(SWFAppContext* app_context, ActionVar* args, u3
+ 	st->full_pending = 1;
+ 	st->duration_s = flv.duration_s;
+ 	st->last_ts_ms = flv.last_ts_ms;
++	st->last_video_ms = flv.last_video_ms;
++	st->has_audio = flv.has_audio;
++	st->full_delay = flv.has_audio;
++	st->data = (const unsigned char*)entry->content;
++	st->data_len = entry->content_length;
+ 	st->meta = flv.meta;
+ 	st->meta_len = flv.meta_len;
+ 	st->bytes_total = (double)entry->content_length;
+@@ -5234,29 +5322,33 @@ static ActionVar builtin_ns_seek(SWFAppContext* app_context, ActionVar* args, u3
+ 	ActionVar ret = {0}; ret.type = ACTION_STACK_VALUE_UNDEFINED;
+ 	if (ns == NULL) return ret;
+ 
++	// Carried out by the stream's next tick (ns_tick_seek); until then `time`
++	// stays, and bufferLength is 0.
+ 	ActiveNetStream* st = nsFindActive(ns);
+-	if (st == NULL) return ret;
+-	if (!st->completed)
+-	{
+-		// Fire Seek.Notify synchronously
+-		ns_dispatch_onStatus(app_context, ns, "NetStream.Seek.Notify", "status");
+-		return ret;
+-	}
+-	// A seek on a stream that has ended plays it again: no Seek.Notify, no second
+-	// Play.Start or onMetaData, but Buffer.Full and then Seek.Complete, and the
+-	// Buffer.Empty of the first ending never comes (NetStream-SquareTest).
++	if (st == NULL || st->closed) return ret;
+ 	double to_ms = (arg_count > 0) ? coerceVarToNumber(app_context, &args[0]) * 1000.0 : 0.0;
+-	if (!(to_ms > 0.0)) to_ms = 0.0;
+-	st->elapsed_ms = to_ms;
+-	st->completed = 0;
+-	st->empty_pending = 0;
+-	st->playing = 1;
+-	st->full_pending = 1;
++	st->seek_ms = (to_ms > 0.0) ? to_ms : 0.0;
+ 	st->seek_pending = 1;
+ 	g_has_active_netstreams = 1;
+ 	return ret;
+ }
+ 
++// NetStream.close(): the stream sends nothing more and its numbers read 0. The
++// slot stays the stream's own until play() or another stream takes it.
++static ActionVar builtin_ns_close(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
++{
++	(void)app_context; (void)args; (void)arg_count; (void)registers;
++	ActionVar ret = {0}; ret.type = ACTION_STACK_VALUE_UNDEFINED;
++	ActiveNetStream* st = (this_obj != NULL) ? nsFindActive((ASObject*)this_obj) : NULL;
++	if (st == NULL) return ret;
++	ASObject* ns = st->ns_obj;
++	memset(st, 0, sizeof(*st));
++	st->active = 1;
++	st->ns_obj = ns;
++	st->closed = 1;
++	return ret;
++}
++
+ static ActionVar builtin_ns_pause(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
+ {
+ 	(void)app_context; (void)registers;
+@@ -5282,71 +5374,189 @@ static ActionVar builtin_ns_pause(SWFAppContext* app_context, ActionVar* args, u
+ 				want_paused = (args[0].data.numeric_value != 0);
+ 			else
+ 				want_paused = 1;
+-			g_active_netstreams[i].paused = want_paused ? 1 : 0;
++			ActiveNetStream* st = &g_active_netstreams[i];
++			if (st->drained && st->paused && !want_paused)
++			{
++				st->flush_pending = 1;
++				g_has_active_netstreams = 1;
++			}
++			st->paused = want_paused ? 1 : 0;
+ 			break;
+ 		}
+ 	}
+ 	return ret;
+ }
+ 
+-// Advance one stream by a tick. Returns 1 while it still has something to do.
+-// A handler can restart the stream with play() or seek(), so the state is read
+-// again after every event.
+-static int ns_tick(SWFAppContext* app_context, ActiveNetStream* st, double frame_duration_ms)
++// A file up to this size is read whole at once, so Buffer.Flush ("no more data
++// will come") follows Buffer.Full directly; a longer one sends it at its end.
++// Measured: 21,482 bytes are read at once (FP32), 79,242 are not (the Flash
++// recording behind avm1/netstream_seek_flv). The limit between is a guess.
++#define NS_READ_AT_ONCE 65536
++
++static void ns_dispatch_flush(SWFAppContext* app_context, ActiveNetStream* st)
++{
++	st->flushed = 1;
++	ns_dispatch_onStatus(app_context, st->ns_obj, "NetStream.Buffer.Flush", "status");
++}
++
++// Buffer.Full and what comes with it. A handler may close or restart the stream,
++// which clears `complete_pending` and `playing`.
++static void ns_dispatch_full(SWFAppContext* app_context, ActiveNetStream* st)
++{
++	st->full_pending = 0;
++	ns_dispatch_onStatus(app_context, st->ns_obj, "NetStream.Buffer.Full", "status");
++	if (st->complete_pending)
++	{
++		st->complete_pending = 0;
++		ns_dispatch_onStatus(app_context, st->ns_obj, "NetStream.Seek.Complete", "status");
++	}
++	if (st->playing && !st->pending_start && !st->flushed && st->data_len <= NS_READ_AT_ONCE)
++		ns_dispatch_flush(app_context, st);
++}
++
++// Carry out seek(). Flash reads on to the first keyframe at or after the target.
++// If there is none, it has read the file to the end: Seek.InvalidTime, and a
++// stream that was playing or paused stops where it is. Returns 1 when the
++// tick is over. (FP32: regression/avm1_netstream_seek.)
++static int ns_tick_seek(SWFAppContext* app_context, ActiveNetStream* st)
+ {
+ 	ASObject* ns = st->ns_obj;
+-	int opening = st->pending_start;
+-	if (opening)
++	double to_ms = flv_seek_point(st->data, st->data_len, st->seek_ms);
++	st->seek_pending = 0;
++	st->seek_ms = to_ms;
++	st->next_offset = 0;
++	st->next_ts_ms = 0.0;
++	if (to_ms < 0.0)
++	{
++		int was_live = st->playing;
++		if (was_live)
++		{
++			st->playing = 0;
++			st->full_pending = 0;
++			st->drained = 1;
++		}
++		ns_dispatch_onStatus(app_context, ns, "NetStream.Seek.InvalidTime", "error");
++		if (was_live && st->drained) ns_dispatch_flush(app_context, st);
++		if (was_live && st->drained) ns_dispatch_onStatus(app_context, ns, "NetStream.Play.Stop", "status");
++		return 1;
++	}
++	if (st->completed)
++	{
++		// A stream that reached its end plays again: no Seek.Notify, no second
++		// Play.Start or onMetaData, but Buffer.Full and then Seek.Complete, and
++		// the Buffer.Empty of the first ending never comes (NetStream-SquareTest).
++		st->completed = 0;
++		st->empty_pending = 0;
++		st->playing = 1;
++		st->elapsed_ms = to_ms;
++		st->fill = NS_FILL_AFTER_SEEK;
++		st->full_pending = 1;
++		st->complete_pending = 1;
++		st->flushed = 0;
++		return 0;
++	}
++	int was_drained = st->drained;
++	st->drained = 0;
++	st->flush_pending = 0;
++	st->playing = 1;
++	st->fill = NS_FILL_AFTER_SEEK;
++	ns_dispatch_onStatus(app_context, ns, "NetStream.Seek.Notify", "status");
++	if (!st->playing || st->pending_start) return 1;  // closed or restarted
++	st->elapsed_ms = to_ms;
++	if (!was_drained) return 1;  // a playing stream just goes on from there
++
++	// The seek that stopped it had read the file to the end, so it is read anew.
++	st->full_delay = st->has_audio;
++	st->full_pending = 1;
++	st->flushed = 0;
++	ns_dispatch_onStatus(app_context, ns, "NetStream.Seek.Complete", "status");
++	if (st->playing && !st->pending_start && to_ms == 0.0) ns_dispatch_onMetaData(app_context, st);
++	return 1;
++}
++
++// Move the clock on. Flash plays the sound tag after tag, so a hole in the time
++// stamps is not waited for (gnash's audio_timewarp.flv: 0, then 4150.9 s; its
++// test reads `time` > 4150 within seconds). One second as the limit is a guess;
++// a file without sound may hold a picture as long as it likes.
++static void ns_advance_clock(ActiveNetStream* st, double frame_duration_ms)
++{
++	FlvTag tag;
++	st->elapsed_ms += frame_duration_ms;
++	if (!st->has_audio) return;
++	while (st->next_ts_ms < st->elapsed_ms
++	       && flv_next_tag(st->data, st->data_len, &st->next_offset, &tag))
++		if (tag.type == FLV_AUDIO || tag.type == FLV_VIDEO) st->next_ts_ms = tag.ts_ms;
++	if (st->next_ts_ms > st->elapsed_ms + 1000.0) st->elapsed_ms = st->next_ts_ms;
++}
++
++// Advance one stream by a tick. A handler can close the stream or restart it with
++// play() or seek(), so the state is read again after every event.
++static void ns_tick(SWFAppContext* app_context, ActiveNetStream* st, double frame_duration_ms)
++{
++	ASObject* ns = st->ns_obj;
++	if (st->pending_start)
+ 	{
+ 		st->pending_start = 0;
+ 		st->playing = 1;
+ 		ns_dispatch_onStatus(app_context, ns, "NetStream.Play.Start", "status");
++		if (!st->playing || st->pending_start) return;
++		// Flash calls onMetaData first and fills the buffer later (measured with
++		// sound). Without sound we keep the order that avm1/netstream_seek_flv
++		// expects; that golden was edited to Ruffle's timing.
++		if (!st->has_audio && !st->paused) ns_dispatch_full(app_context, st);
++		if (st->playing && !st->pending_start) ns_dispatch_onMetaData(app_context, st);
++		return;
+ 	}
++	if (st->seek_pending && ns_tick_seek(app_context, st)) return;
+ 	if (st->empty_pending)
+ 	{
+ 		st->empty_pending = 0;
+ 		ns_dispatch_onStatus(app_context, ns, "NetStream.Buffer.Empty", "status");
++		return;
++	}
++	if (st->flush_pending)
++	{
++		st->flush_pending = 0;
++		ns_dispatch_flush(app_context, st);
++		return;
+ 	}
+-	else if (st->full_pending && st->playing && !st->paused)
++	if (!st->playing || st->paused) return;
++	if (st->full_pending)
+ 	{
+ 		// A paused stream reports its full buffer only once it is resumed.
+-		int sought = st->seek_pending;
+-		st->full_pending = 0;
+-		st->seek_pending = 0;
+-		ns_dispatch_onStatus(app_context, ns, "NetStream.Buffer.Full", "status");
+-		if (sought) ns_dispatch_onStatus(app_context, ns, "NetStream.Seek.Complete", "status");
++		if (st->has_audio && !st->complete_pending) ns_advance_clock(st, frame_duration_ms);
++		if (st->full_delay > 0) st->full_delay--;
++		else ns_dispatch_full(app_context, st);
++		return;
+ 	}
+-	else if (!opening && st->playing && !st->paused)
++	ns_advance_clock(st, frame_duration_ms);
++	if (st->elapsed_ms >= st->duration_s * 1000.0)
+ 	{
+-		st->elapsed_ms += frame_duration_ms;
+-		if (st->elapsed_ms >= st->duration_s * 1000.0)
+-		{
+-			st->completed = 1;
+-			st->playing = 0;
+-			st->empty_pending = 1;
+-			ns_dispatch_onStatus(app_context, ns, "NetStream.Buffer.Flush", "status");
+-			if (st->completed) ns_dispatch_onStatus(app_context, ns, "NetStream.Play.Stop", "status");
+-		}
++		st->completed = 1;
++		st->playing = 0;
++		st->empty_pending = 1;
++		if (!st->flushed) ns_dispatch_flush(app_context, st);
++		if (st->completed) ns_dispatch_onStatus(app_context, ns, "NetStream.Play.Stop", "status");
+ 	}
+-	if (opening) ns_dispatch_onMetaData(app_context, st);
+-	return !st->completed || st->empty_pending;
+ }
+ 
+ void processNetStreams(SWFAppContext* app_context, double frame_duration_ms)
+ {
+ 	if (!g_has_active_netstreams) return;
+ 
+-	int any_active = 0;
+ 	for (int i = 0; i < MAX_ACTIVE_NETSTREAMS; i++)
+-		if (g_active_netstreams[i].active)
+-			any_active |= ns_tick(app_context, &g_active_netstreams[i], frame_duration_ms);
+-
+-	// A handler may have started a stream in a slot the loop had already passed.
+-	for (int i = 0; i < MAX_ACTIVE_NETSTREAMS && !any_active; i++)
+ 	{
+ 		ActiveNetStream* st = &g_active_netstreams[i];
+-		any_active = st->active && (!st->completed || st->empty_pending);
++		if (!st->active) continue;
++		ns_tick(app_context, st, frame_duration_ms);
++		// The rest of the file is read by the next frame.
++		if (!st->pending_start) st->fill = NS_FILL_ALL;
+ 	}
++
++	// Counted afterwards: a handler may have started a stream in an earlier slot.
++	int any_active = 0;
++	for (int i = 0; i < MAX_ACTIVE_NETSTREAMS; i++)
++		any_active |= ns_is_busy(&g_active_netstreams[i]);
+ 	g_has_active_netstreams = any_active;
+ }
+ 
+@@ -48567,6 +48777,24 @@ static double nsPositionMs(const ActiveNetStream* st)
+ 	return st->completed ? st->last_ts_ms : st->elapsed_ms;
+ }
+ 
++// Milliseconds the stream has buffered; `buffer_time` in seconds. Fitted to
++// FP32's square.flv (sound every 26 ms to 2.273 s, video every 200 ms to 2 s):
++// 0.104 s when it opens, 0.2 s after a seek, 2 s less the position while it
++// plays, and 2.273 s while it is paused before the first frame.
++static double nsBufferedMs(const ActiveNetStream* st, double buffer_time)
++{
++	double want_ms = buffer_time * 1000.0;
++	if (st->seek_pending || st->drained || st->completed) return 0.0;
++	if (st->fill == NS_FILL_OPENING)
++		return flv_filled_to(st->data, st->data_len, want_ms, 0) - st->elapsed_ms;
++	if (st->fill == NS_FILL_AFTER_SEEK)
++		return flv_filled_to(st->data, st->data_len, st->seek_ms + want_ms, st->last_video_ms > 0.0)
++		       - st->seek_ms;
++	// Once it plays, the sound has left the buffer and the video is counted.
++	int started = st->elapsed_ms > 0.0 && st->last_video_ms > 0.0;
++	return (started ? st->last_video_ms : st->last_ts_ms) - st->elapsed_ms;
++}
++
+ enum { NS_PROP_BUFFER_LENGTH, NS_PROP_BUFFER_TIME, NS_PROP_BYTES_LOADED,
+        NS_PROP_BYTES_TOTAL, NS_PROP_TIME, NS_PROP_CURRENT_FPS, NS_PROP_LIVE_DELAY,
+        NS_PROP_UNKNOWN };
+@@ -48579,11 +48807,12 @@ static ActionVar nsNativeGet(void* this_obj, int which)
+ 	double v = 0.0;
+ 	switch (which) {
+ 	case NS_PROP_BUFFER_LENGTH: {
+-		// A local file is buffered whole: what is left up to its last tag.
+ 		ActiveNetStream* a = nsFindActive(ns);
++		if (a != NULL && a->closed) break;
+ 		if (a != NULL && !a->pending_start)
+ 		{
+-			v = (a->last_ts_ms - nsPositionMs(a)) / 1000.0;
++			NsNativeState* st = nsFindNativeState(ns);
++			v = nsBufferedMs(a, st ? st->buffer_time : NS_DEFAULT_BUFFER_TIME) / 1000.0;
+ 			if (v < 0.0) v = 0.0;
+ 			break;
+ 		}
+@@ -48749,7 +48978,17 @@ static void initNetStreamPrototype(SWFAppContext* app_context, ASFunction* ctor)
+ 		setPropertyWithFlags(app_context, ctor->prototype_obj, "seek", 4, &fv, mflags);
+ 	}
+ 	addStubMethodToProto(app_context, ctor->prototype_obj, "onPeerConnect", 13, mflags);
+-	addStubMethodToProto(app_context, ctor->prototype_obj, "close", 5, mflags);
++	// close — real implementation (ends the stream's events)
++	{
++		memset(&g_ns_close_func, 0, sizeof(ASFunction));
++		strncpy(g_ns_close_func.name, "close", 255);
++		g_ns_close_func.function_type = 2;
++		g_ns_close_func.advanced_func = (Function2Ptr) builtin_ns_close;
++		setupNativeFuncOwnProps(app_context, &g_ns_close_func);
++		ActionVar fv = {0}; fv.type = ACTION_STACK_VALUE_FUNCTION;
++		fv.data.numeric_value = (u64)&g_ns_close_func;
++		setPropertyWithFlags(app_context, ctor->prototype_obj, "close", 5, &fv, mflags);
++	}
+ 	addStubMethodToProto(app_context, ctor->prototype_obj, "attachAudio", 11, mflags);
+ 	addStubMethodToProto(app_context, ctor->prototype_obj, "attachVideo", 11, mflags);
+ 	addStubMethodToProto(app_context, ctor->prototype_obj, "send", 4, mflags);
+@@ -62991,6 +63230,75 @@ static void arrayExtendLengthForIndexKey(ASArray* arr, const char* name, u32 len
+ 	arr->length = need;
+ }
+ 
++// Stage.width / Stage.height: with scaleMode noScale the size of the window (of the
++// screen while displayState is fullScreen), else the movie's. Unknown sizes keep
++// what *w and *h hold.
++static void stageReportedSize(ASObject* stage, double* w, double* h)
++{
++	ActionVar* mode = getProperty(stage, "scaleMode", 9);
++	int no_scale = mode != NULL && mode->type == ACTION_STACK_VALUE_STRING && mode->str_size == 7
++	               && ((const uint16_t*)(uintptr_t) mode->data.numeric_value)[0] == 'n'
++	               && ((const uint16_t*)(uintptr_t) mode->data.numeric_value)[2] == 'S';  // "noScale"
++#ifdef FRAME_WIDTH
++	*w = (double) FRAME_WIDTH;
++#endif
++#ifdef FRAME_HEIGHT
++	*h = (double) FRAME_HEIGHT;
++#endif
++	if (!no_scale) return;
++#ifdef VIEWPORT_WIDTH
++	*w = (double) VIEWPORT_WIDTH;
++#endif
++#ifdef VIEWPORT_HEIGHT
++	*h = (double) VIEWPORT_HEIGHT;
++#endif
++#ifdef MOCK_SCREEN_WIDTH
++	ActionVar* state = getProperty(stage, "displayState", 12);
++	if (state != NULL && state->type == ACTION_STACK_VALUE_STRING && state->str_size == 10)  // "fullScreen"
++	{
++		*w = (double) MOCK_SCREEN_WIDTH;
++		*h = (double) MOCK_SCREEN_HEIGHT;
++	}
++#endif
++}
++
++// Bring Stage.width / Stage.height up to date and broadcast onResize if either
++// changed: Flash does not send it for a new scaleMode alone (gnash
++// actionscript.all/Stage.as).
++static void stageUpdateSize(SWFAppContext* app_context, ASObject* stage)
++{
++	ActionVar* cw = getProperty(stage, "width", 5);
++	ActionVar* ch = getProperty(stage, "height", 6);
++	double old_w = cw != NULL ? varToDoubleSimple(cw) : 0.0;
++	double old_h = ch != NULL ? varToDoubleSimple(ch) : 0.0;
++	double w = old_w, h = old_h;
++	stageReportedSize(stage, &w, &h);
++	if (w == old_w && h == old_h) return;
++	ActionVar v = makeF64(w);
++	setProperty(app_context, stage, "width", 5, &v);
++	v = makeF64(h);
++	setProperty(app_context, stage, "height", 6, &v);
++
++	static const uint16_t onResize_u16[] = { 'o','n','R','e','s','i','z','e' };
++	ActionVar name = {0};
++	name.type = ACTION_STACK_VALUE_STRING;
++	name.data.numeric_value = (u64)(uintptr_t) onResize_u16;
++	name.str_size = 8;
++	builtin_broadcaster_broadcastMessage(app_context, &name, 1, NULL, (void*) stage);
++}
++
++// Stage.displayState has changed and onFullScreen was sent: FP32 then sends onResize
++// with the new size (gnash Stage-v6 to -v8 on Linux). Only with a known screen
++// (`mock_screen_size` in test.toml); without one the size stays as it was.
++static void stageResizeForDisplayState(SWFAppContext* app_context, ASObject* stage)
++{
++#ifdef MOCK_SCREEN_WIDTH
++	stageUpdateSize(app_context, stage);
++#else
++	(void) app_context; (void) stage;
++#endif
++}
++
+ void actionSetMember(SWFAppContext* app_context)
+ {
+ 	// Stack layout (from top to bottom):
+@@ -63689,62 +63997,10 @@ void actionSetMember(SWFAppContext* app_context)
+ 					} else {
+ 						canonical = "showAll";
+ 					}
+-					// Snapshot old Stage.width / Stage.height — Flash fires onResize
+-					// only when the actual reported dimensions change, not just when
+-					// the scaleMode label changes (gnash actionscript.all/Stage.as).
+-					double old_w = 0.0, old_h = 0.0;
+-					{
+-						ActionVar* ow = getProperty(obj, "width", 5);
+-						ActionVar* oh = getProperty(obj, "height", 6);
+-						if (ow) old_w = varToDoubleSimple(ow);
+-						if (oh) old_h = varToDoubleSimple(oh);
+-					}
+ 					ActionVar sv = makeStringActionVar(app_context, canonical, (u32)strlen(canonical));
+ 					setProperty(app_context, obj, "scaleMode", 9, &sv);
+ 					// Update Stage.width/height based on new scaleMode
+-					if (strcmp(canonical, "noScale") == 0) {
+-#ifdef VIEWPORT_WIDTH
+-						sv = makeF64((double)VIEWPORT_WIDTH);
+-						setProperty(app_context, obj, "width", 5, &sv);
+-#elif defined(FRAME_WIDTH)
+-						sv = makeF64((double)FRAME_WIDTH);
+-						setProperty(app_context, obj, "width", 5, &sv);
+-#endif
+-#ifdef VIEWPORT_HEIGHT
+-						sv = makeF64((double)VIEWPORT_HEIGHT);
+-						setProperty(app_context, obj, "height", 6, &sv);
+-#elif defined(FRAME_HEIGHT)
+-						sv = makeF64((double)FRAME_HEIGHT);
+-						setProperty(app_context, obj, "height", 6, &sv);
+-#endif
+-					} else {
+-#ifdef FRAME_WIDTH
+-						sv = makeF64((double)FRAME_WIDTH);
+-						setProperty(app_context, obj, "width", 5, &sv);
+-#endif
+-#ifdef FRAME_HEIGHT
+-						sv = makeF64((double)FRAME_HEIGHT);
+-						setProperty(app_context, obj, "height", 6, &sv);
+-#endif
+-					}
+-					// Fire onResize only if width or height actually changed.
+-					double new_w = old_w, new_h = old_h;
+-					{
+-						ActionVar* nw = getProperty(obj, "width", 5);
+-						ActionVar* nh = getProperty(obj, "height", 6);
+-						if (nw) new_w = varToDoubleSimple(nw);
+-						if (nh) new_h = varToDoubleSimple(nh);
+-					}
+-					if (new_w != old_w || new_h != old_h) {
+-						static const uint16_t onResize_u16[] = {
+-							'o','n','R','e','s','i','z','e'
+-						};
+-						ActionVar bm_args[1];
+-						bm_args[0].type = ACTION_STACK_VALUE_STRING;
+-						bm_args[0].data.numeric_value = (u64)(uintptr_t)onResize_u16;
+-						bm_args[0].str_size = 8;
+-						builtin_broadcaster_broadcastMessage(app_context, bm_args, 1, NULL, (void*)obj);
+-					}
++					stageUpdateSize(app_context, obj);
+ 					return;
+ 				}
+ 				if (prop_name_len == 12 && memcmp(prop_name, "displayState", 12) == 0)
+@@ -63787,6 +64043,7 @@ void actionSetMember(SWFAppContext* app_context)
+ 							bm_args[1].data.numeric_value = is_full ? 1 : 0;
+ 							bm_args[1].str_size = 0;
+ 							builtin_broadcaster_broadcastMessage(app_context, bm_args, 2, NULL, (void*)obj);
++							stageResizeForDisplayState(app_context, obj);
+ 						}
+ 					}
+ 					// Invalid value → no change
+@@ -93745,8 +94002,7 @@ void actionGcMarkRoots(void)
+ 	// rooting keeps pointer-identity lookups valid; entries are never
+ 	// reclaimed today, so this preserves the existing lifetime).
+ 	for (int i = 0; i < MAX_ACTIVE_NETSTREAMS; i++)
+-		if (g_active_netstreams[i].active
+-		    && (!g_active_netstreams[i].completed || g_active_netstreams[i].empty_pending))
++		if (ns_is_busy(&g_active_netstreams[i]))
+ 			swfGcMarkObject(g_active_netstreams[i].ns_obj);
+ 	for (int i = 0; i < g_ns_native_state_count; i++)
+ 		swfGcMarkObject(g_ns_native_states[i].obj);
+diff --git a/SWFModernRuntime/src/avm2/avm2_date.c b/SWFModernRuntime/src/avm2/avm2_date.c
+index 369c2e8a..1e5a1547 100644
+--- a/SWFModernRuntime/src/avm2/avm2_date.c
++++ b/SWFModernRuntime/src/avm2/avm2_date.c
+@@ -244,10 +244,12 @@ static void ensure_tza(void)
+ 	if (g_tza_init) return;
+ 	g_tza_init = 1;
+ 	// LocalTZA (ECMA-262 §15.9.1.8) is the standard-time offset. Sample the
+-	// mock year's January and July: the smaller offset is standard time in
+-	// either hemisphere (equal in a zone without DST, e.g. the NPT pin).
+-	double jan = c_offset_ms_at(MOCK_DATE_TIME - 33.0 * MS_PER_DAY);
+-	double jul = c_offset_ms_at(MOCK_DATE_TIME + 148.0 * MS_PER_DAY);
++	// current year's January and July, whatever the date is now: the smaller
++	// offset is standard time in either hemisphere (equal in a zone without
++	// DST, e.g. the NPT pin). Same rule as AVM1's date_ensure_tza (date.c).
++	double year_start = day_from_year(year_from_time((double) (MOCK_DATE_TIME))) * MS_PER_DAY;
++	double jan = c_offset_ms_at(year_start + MS_PER_DAY);
++	double jul = c_offset_ms_at(year_start + 182.0 * MS_PER_DAY);
+ 	if (isnan(jan)) jan = 0.0;
+ 	if (isnan(jul)) jul = jan;
+ 	g_local_tza_ms = jan < jul ? jan : jul;
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_netstream_seek/output.txt b/ruffle-tests/tests/swfs/regression/avm1_netstream_seek/output.txt
+new file mode 100644
+index 00000000..36f68064
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_netstream_seek/output.txt
+@@ -0,0 +1,27 @@
++f0 NetStream.Play.Start time=0 buf=0.104
++f0 onMetaData time=0 buf=0.104
++f2 NetStream.Buffer.Full time=0.063 buf=1.937
++f2 NetStream.Buffer.Flush time=0.063 buf=1.937
++f24 seek(1) playing time=0.973 buf=1.027
++f24 after seek time=0.973 buf=0
++f24 NetStream.Seek.InvalidTime time=0.973 buf=0
++f24 NetStream.Buffer.Flush time=0.973 buf=0
++f24 NetStream.Play.Stop time=0.973 buf=0
++f24 seek(0) in Stop time=0.973 buf=0
++f24 after seek time=0.973 buf=0
++f25 NetStream.Seek.Notify time=0.973 buf=0.2
++f25 NetStream.Seek.Complete time=0 buf=0.2
++f25 onMetaData time=0.001 buf=0.199
++f27 NetStream.Buffer.Full time=0.063 buf=1.937
++f27 NetStream.Buffer.Flush time=0.063 buf=1.937
++f36 pause time=0.415 buf=1.585
++f36 after paused seek time=0.415 buf=0
++f36 NetStream.Seek.InvalidTime time=0.415 buf=0
++f36 NetStream.Buffer.Flush time=0.415 buf=0
++f36 NetStream.Play.Stop time=0.415 buf=0
++f48 resume time=0.415 buf=0
++f48 NetStream.Buffer.Flush time=0.415 buf=0
++f240 seek(1) after the end time=0.415 buf=0
++f240 after seek time=0.415 buf=0
++f240 NetStream.Seek.InvalidTime time=0.415 buf=0
++done
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_netstream_seek/square.flv b/ruffle-tests/tests/swfs/regression/avm1_netstream_seek/square.flv
+new file mode 100644
+index 0000000000000000000000000000000000000000..c557b755f9dd919bb6d2790fc36d895e68d7ced6
+GIT binary patch
+literal 21482
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_netstream_seek/test.swf b/ruffle-tests/tests/swfs/regression/avm1_netstream_seek/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..75bf569afb40fa0df0a7fc98fe50a8a60d60dcd4
+GIT binary patch
+literal 1988
+zcmd5+&2G~`5dNGdq^%I*SM9+OKA?(TqV|M1phhY*LMkmHNF0$#){WJ69qcs{Z@?4m
+zrQ*Q5@Blml;t6;H(r?#U$Ds=1U?DEvWM+0|_WQn>gExcKuWewA`#rS30h=E78`J4@
+zZ{-WkdIgA}Ti|b?qj_X1nPe4H6OcpbyG00&gxXJ}6hjp!61|T0&@lHs-q%H}uh)QK
+z5rkJ8*2;{|d9w&MnFcBq;kn6ToEdz*4kU7*LX~H@U^gCO{P1RN+GhQ}`4_+*F|S-R
+z#YO^0eZ5MDiqFLpdR<1kjmfx~FL;+nRqqXemPn+BLY}BGqqa<XKA7Ky?482y>wB2D
+z-hFu%e(Vki8J^$%+`uER0$~ZJ?*Qso5H5}O;x9+VZ*ROsLWDSdxU(I^GO&f}dghFD
+z*IN}ZQ_?VJn<>6?*slX&q(mCnsG7PtF3U50B3}p<J`Gh^YT$GUK8w+{HN&*o`#elV
+zH#+-ZhoRKBQ7JVwA@K$xlKeJJ5=ASul*nh2&>W;86?f4xL-n}10HcGOQYff4hE2x(
+zl?-;b15-GbCscSnYIn2i&dS{Udl^(PdEhV!mW)4<pM-fPYD1!dmgndx<yclB*J~j0
+z-}elwSK{dTBV2df)YzU!wGK}OwH=4rrzHbJ(WD~FDbKnDMA)vvQH5=;^PjG}<`Paf
+rX6ueRFLsO?i$KUxZOuBByYqih`)lqOy8+f=w#z7y0$ayz^oZCcM!UQV
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_netstream_seek/test.toml b/ruffle-tests/tests/swfs/regression/avm1_netstream_seek/test.toml
+new file mode 100644
+index 00000000..db30bb82
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_netstream_seek/test.toml
+@@ -0,0 +1,27 @@
++# NetStream.seek() on a playing, a paused and an ended stream (SWF 8, 24 fps). square.flv is gnash's
++# (from_gnash/misc-ming.all/NetStream-SquareTest): 2.3 s, one keyframe, at 0, so only seek(0) is a valid time.
++# output.txt is Flash Player 32's own output (Linux debug projector, December 2026):
++# SWFRecomp-CC-history:SWFRecompDocs/plans/session32-fanout-reports/wave-1-captures/ns_seek.lnx.txt
++# Flash runs on the wall clock, so `time` and `buf` are compared to 0.03 s. Every pattern holds one line's
++# text, so the events, their order and their frames are compared exactly.
++num_ticks = 345
++
++[approximations]
++epsilon = 0.03
++number_patterns = [
++    '^f([0-9]+) NetStream\.Play\.Start time=([0-9.]+) buf=([0-9.]+)$',
++    '^f([0-9]+) onMetaData time=([0-9.]+) buf=([0-9.]+)$',
++    '^f([0-9]+) NetStream\.Buffer\.Full time=([0-9.]+) buf=([0-9.]+)$',
++    '^f([0-9]+) NetStream\.Buffer\.Flush time=([0-9.]+) buf=([0-9.]+)$',
++    '^f([0-9]+) seek\(1\) playing time=([0-9.]+) buf=([0-9.]+)$',
++    '^f([0-9]+) after seek time=([0-9.]+) buf=([0-9.]+)$',
++    '^f([0-9]+) NetStream\.Seek\.InvalidTime time=([0-9.]+) buf=([0-9.]+)$',
++    '^f([0-9]+) NetStream\.Play\.Stop time=([0-9.]+) buf=([0-9.]+)$',
++    '^f([0-9]+) seek\(0\) in Stop time=([0-9.]+) buf=([0-9.]+)$',
++    '^f([0-9]+) NetStream\.Seek\.Notify time=([0-9.]+) buf=([0-9.]+)$',
++    '^f([0-9]+) NetStream\.Seek\.Complete time=([0-9.]+) buf=([0-9.]+)$',
++    '^f([0-9]+) pause time=([0-9.]+) buf=([0-9.]+)$',
++    '^f([0-9]+) after paused seek time=([0-9.]+) buf=([0-9.]+)$',
++    '^f([0-9]+) resume time=([0-9.]+) buf=([0-9.]+)$',
++    '^f([0-9]+) seek\(1\) after the end time=([0-9.]+) buf=([0-9.]+)$',
++]
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_date_october_clock/create_test_swf.py b/ruffle-tests/tests/swfs/regression/avm2_date_october_clock/create_test_swf.py
+new file mode 100644
+index 00000000..3a713236
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_date_october_clock/create_test_swf.py
+@@ -0,0 +1,25 @@
++#!/usr/bin/env python3
++"""avm2/date/test.swf (the downloaded Ruffle test) with one date changed: new Date(2021, 7, 29, 4, 22, 55, 11)
++becomes new Date(2025, 2, 9, 2, 30, 55, 11), a local time that US Pacific clocks skip."""
++import struct
++import zlib
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++raw = (HERE.parents[1] / 'avm2/date/test.swf').read_bytes()
++body = raw[8:] if raw[:3] == b'FWS' else zlib.decompress(raw[8:])
++
++
++def swap(data, old, new):
++    assert len(old) == len(new) and data.count(old) == 1, (old, data.count(old))
++    return data.replace(old, new)
++
++
++def pushes(year, *rest):  # pushshort year, then one pushbyte each
++    y = bytes([0x25, year & 0x7F | 0x80, year >> 7])
++    return y + b''.join(bytes([0x24, v]) for v in rest)
++
++
++body = swap(body, pushes(2021, 7, 29, 4, 22, 55, 11), pushes(2025, 2, 9, 2, 30, 55, 11))
++body = swap(body, b'Date(2021, 7, 29, 4, 22, 55, 11)', b'Date(2025, 2, 09, 2, 30, 55, 11)')
++(HERE / 'test.swf').write_bytes(b'FWS' + raw[3:4] + struct.pack('<I', 8 + len(body)) + body)
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_date_october_clock/output.txt b/ruffle-tests/tests/swfs/regression/avm2_date_october_clock/output.txt
+new file mode 100644
+index 00000000..6ed8f501
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_date_october_clock/output.txt
+@@ -0,0 +1,30 @@
++// Date with specific time stamp
++// Date(929156400000)
++1999 5 12 6 3 0 0
++// Date with fields chosen
++// Date(2025, 2, 09, 2, 30, 55, 11)
++2025 2 9 0 1 30 55
++// Date with invalid string argument
++// Date("12")
++NaN NaN NaN NaN NaN NaN NaN
++// Date with object argument
++// Date({valueOf: function(){return 929156400000})
++1999 5 12 6 3 0 0
++// Date with invalid object argument
++// Date({valueOf: function(){return "Tue Feb 1 05:12:30 2005"})
++NaN NaN NaN NaN NaN NaN NaN
++// Date with string argument
++// Date("Tue Feb 1 00:00:00 2005")
++2005 1 1 2 5 12 30
++// Setting the date after construction
++1999 2 31
++// Setting the date after construction using setter methods
++// Using getter methods
++1988 5 2 5 12 30 0
++1999 5 3 4 9 8 5 3
++// Using getter methods
++1999 5 3 9 8 5 3
++// Setting properties of a NaN date object
++NaN NaN NaN NaN NaN NaN NaN
++1999 0 1 5 0 0 0
++2004 0 1 4 0 0 0
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_date_october_clock/test.swf b/ruffle-tests/tests/swfs/regression/avm2_date_october_clock/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..bff846292db2a16f30a194c521b9edfc8f789dd6
+GIT binary patch
+literal 3076
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_date_october_clock/test.toml b/ruffle-tests/tests/swfs/regression/avm2_date_october_clock/test.toml
+new file mode 100644
+index 00000000..1c328ebf
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_date_october_clock/test.toml
+@@ -0,0 +1,7 @@
++# avm2/date with one date changed (create_test_swf.py) to 9 March 2025, 2:30, which US Pacific clocks skip.
++# The clock is in October: 33 days before and 148 days after it are both in summer time, so a player that looks
++# there for the standard offset is an hour off. The line "2025 2 9 0 1 30 55" is computed from ECMA-262
++# (UTC(t) = t - LocalTZA - DaylightSavingTA(t - LocalTZA)), not captured in Flash.
++num_ticks = 1
++mock_date_time = 1760797473000
++mock_timezone = "PST8PDT,M3.2.0,M11.1.0"
+diff --git a/ruffle-tests/verify_output.py b/ruffle-tests/verify_output.py
+index 4035ed85..df85b6c2 100644
+--- a/ruffle-tests/verify_output.py
++++ b/ruffle-tests/verify_output.py
+@@ -2943,6 +2943,26 @@ def avm2_atom_bits_defines(test_dir):
+     return ["-DAVM2_ATOM_BITS=32"]
+ 
+ 
++def screen_size_defines(test_dir):
++    """-DMOCK_SCREEN_WIDTH/_HEIGHT for a test whose toml has
++    mock_screen_size = "2048x2600".
++
++    A project-only key, like mock_timezone: the size of the recording host's
++    screen, which AVM1's Stage reports in full screen with scaleMode noScale
++    (gnash Stage-v6 to -v8, through flash_fixes entries). Without the key the
++    runtime knows no screen, and entering full screen resizes nothing.
++    """
++    toml_path = test_dir / "test.toml"
++    text = toml_path.read_text() if toml_path.exists() else ""
++    if not re.search(r'^\s*mock_screen_size\s*=', text, re.MULTILINE):
++        return []
++    m = re.search(r'^\s*mock_screen_size\s*=\s*"(\d+)x(\d+)"\s*(?:#.*)?$', text,
++                  re.MULTILINE)
++    if not m:
++        raise ValueError('mock_screen_size must be "<width>x<height>"')
++    return [f"-DMOCK_SCREEN_WIDTH={m.group(1)}", f"-DMOCK_SCREEN_HEIGHT={m.group(2)}"]
++
++
+ # POSIX TZ (IEEE 1003.1 §8.3), the forms glibc parses without a zone file.
+ _TZ_NAME = r'(?:[A-Za-z]{3,}|<[A-Za-z0-9+-]{3,}>)'
+ _TZ_OFF = r'[+-]?\d{1,2}(?::\d{2}(?::\d{2})?)?'
+@@ -3444,6 +3464,7 @@ def compile_native(test_dir, num_frames, build_dir, mode="no-graphics", has_imag
+     extra_defines.append(f"-DMOCK_PLATFORM={mock_platform}")
+     extra_defines.extend(variant_defines(test_dir))
+     extra_defines.extend(avm2_atom_bits_defines(test_dir))
++    extra_defines.extend(screen_size_defines(test_dir))
+     if get_log_fetch(test_dir):
+         extra_defines.append("-DLOG_FETCH=1")
+     if get_runtime_is_air(test_dir):
+@@ -3980,6 +4001,7 @@ def compile_wasm(test_dir, num_frames, build_dir):
+     # the wasm build never has, and V1 does not change that).
+     extra_defines.extend(d for d in variant_defines(test_dir)
+                          if d.startswith("-DPLAYER_VERSION="))
++    extra_defines.extend(screen_size_defines(test_dir))
+     if get_log_fetch(test_dir):
+         extra_defines.append("-DLOG_FETCH=1")
+     if get_runtime_is_air(test_dir):
