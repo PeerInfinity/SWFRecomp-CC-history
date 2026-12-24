@@ -20,6 +20,7 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 | slot | state | trace | images | notes |
 |---|---|---|---|---|
 | w1-gnash-textfield | landed `b91f8341e` | +6: gnash `TextField-v6`, `-v7`, `-v8` and their `__fp13` rows | none | the other 9 variant rows record older players. The caret width is fitted to two values: capture 16 tests it |
+| w1-bitmap-edges | landed `2e76e750f` | +6 new rows (`avm1_loaded_image_{high,low}`, `avm2_turned_bitmap_{high,low}`, `avm1_bitmap_keep`, `avm2_bitmap_keep`) | +1 (`acid-image`), +6 new rows, no loss | needs `images=true`, `full`, AND no-graphics (`verify_output.py` now passes the LOW quality to those builds). The two `bitmap_keep` pictures are computed, not captured: captures 17 and 18 |
 
 ## Flash captures waiting for the machine (quiet window until about 13:00 on 2026-12-24)
 
@@ -39,6 +40,11 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 14. w1-lowq-caps 1: round joins with turns of 50 to 80 degrees, and 90 between 45-degree legs, widths 6 to 24, LOW, Linux (probe still to be written).
 15. w1-lowq-caps 2: `low_caps/Test.as` with square caps and mitre joins, plus one turn per cell, LOW, Linux.
 16. w1-gnash-textfield 1 and 2: `create_probe.py` writes `probe_v{6,7,8}.swf`; traces of all three, 10 frames, and a `--screen` image of `probe_v8.swf`.
+17. w1-bitmap-edges 1: `regression/avm2_bitmap_keep`, frame 8, HIGH, image and trace, Linux.
+18. w1-bitmap-edges 2: `regression/avm1_bitmap_keep`, the same.
+19. w1-bitmap-edges 3: turned, shrunk, smoothed bitmaps at 5, 15, 60, 120, 240 and 300 degrees, HIGH and LOW (change the angle list, build with mxmlc).
+20. w1-bitmap-edges 4: `avm1_attach_bitmap_high` with a transparent `BitmapData` (build with mtasc).
+- Real-GPU timing of kept mip levels: the page of `mip-cost-probe`, once the machine is free (box lock).
 
 ## Leads for wave 2
 
@@ -57,3 +63,5 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 - Painted wrap of a word broken by characters (`tf_ww_wrap_line` in `tag.c`, `avm2_text.c` 3835) still puts the trailing space on its own line.
 - A field whose only word is broken by characters counts one line too many (AVM1, SWF 8).
 - Device-text rows filed as untestable can be checked by swapping the test's font for Liberation Serif and comparing with the FP32 capture.
+- Keep the texture of every AVM2 `Bitmap`, not only shrunk ones (about 0.9 ms per 512 x 512 draw). Measure a blitting game first.
+- AVM1 `applyFilter` with `BlurFilter(0, 0)`; `loadBitmap` of a lossless image without alpha probably should answer `transparent == false`. Both need captures.
