@@ -5,4 +5,8 @@
   Pixels: avm1/bitmapdata_applyfilter_colormatrix moves 1 level onto its golden; no status change.
 - **w2-avm2-core** `716d0d201`, to pass: from_avmplus/as3/Array/length_mods, avm2/number_convert_errors, from_avmplus/regress/bug_539328, avm2/bytearray_read_write_bytes (ruffle_matched, 4);
   avm2/all_classes/display/swf10, swf11, swf12, swf13, swf30 (output_mismatch, 5: repairs interim 3's loss). New, pass: regression/avm2_misc_rules.
+- **w2-avm1-text** `37c72eed3`, to pass (ruffle_matched, 3): from_gnash misc-ming.all/TextSnapshotTest, actionscript.all/String-v5, actionscript.all/XML-v5. New, pass: regression/avm1_embed_mixed_style_v8,
+  avm1_embed_mixed_style_v15, avm1_embed_smalltext_textwidth_v6.
+- **w2-avm2-text** `98b040a6f`, to pass (ruffle_matched, 4): avm2/edittext_tab_stops, avm2/textblock_line_changes, avm2/textblock_recreateline, from_shumway/acid/acid-textfield. New, pass:
+  regression/avm2_textfield_script_edits. Pixels: avm2/stage3d_fractal moves and stays failing.
 - Losses: none expected.

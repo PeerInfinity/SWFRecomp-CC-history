@@ -1,0 +1,2245 @@
+diff --git a/SWFModernRuntime/include/actionmodern/action.h b/SWFModernRuntime/include/actionmodern/action.h
+index 613d79f9..8fe0e620 100644
+--- a/SWFModernRuntime/include/actionmodern/action.h
++++ b/SWFModernRuntime/include/actionmodern/action.h
+@@ -1045,6 +1045,10 @@ void actionSetTextFieldAnchorWindow(void* unit);
+ void actionBeginTextFieldDepthPass(int swf_max_depth);
+ int actionHasTextFieldAtDepth(int swf_depth);
+ 
++// font_id of a run whose style the SWF does not embed (SWF 8 and below): it
++// draws nothing and advances nothing.
++#define TF_RUN_FONT_NONE 0xFFFF
++
+ // Per-run formatting info (color, font_height) keyed by UTF-8 byte offsets
+ // into TextFieldGlyphInfo.text_utf8. Runs cover the text consecutively. Used
+ // only when text was set via htmlText/text with a TFRunTable populated; for
+@@ -1056,7 +1060,7 @@ typedef struct TextFieldGlyphRun {
+     u16 font_height; // twips
+     u8 align;        // 0=left, 1=right, 2=center, 3=justify
+     u8 bullet;       // non-zero when the run is inside <li>
+-    u16 font_id;     // s24 w2-text-pitch: per-run EMBEDDED face (<b>/<i>/<font face>), 0 = info->font_id
++    u16 font_id;     // s24 w2-text-pitch: per-run EMBEDDED face (<b>/<i>/<font face>), 0 = info->font_id, TF_RUN_FONT_NONE = skip the run
+     u8 kerning;      // s25 w2-acid-text-kerning: TextFormat.kerning; applies the font's kern pairs
+ } TextFieldGlyphRun;
+ 
+diff --git a/SWFModernRuntime/include/libswf/swf.h b/SWFModernRuntime/include/libswf/swf.h
+index b4ecddf7..32052014 100644
+--- a/SWFModernRuntime/include/libswf/swf.h
++++ b/SWFModernRuntime/include/libswf/swf.h
+@@ -381,6 +381,9 @@ typedef struct DisplayObject
+ 	// Load clip event waiting for the goto's deferred frame-1 script
+ 	// (tag.c queue_clip_load_events).
+ 	u8 load_deferred;
++	// AVM1 TextSnapshot: selection slot of a static text (CHAR_TYPE_TEXT),
++	// assigned by the first snapshot that covers it; 0 = none.
++	u32 ts_sel_id;
+ } DisplayObject;
+ 
+ typedef struct KeyState {
+diff --git a/SWFModernRuntime/include/libswf/tag.h b/SWFModernRuntime/include/libswf/tag.h
+index fee4d03c..8ad8e4b4 100644
+--- a/SWFModernRuntime/include/libswf/tag.h
++++ b/SWFModernRuntime/include/libswf/tag.h
+@@ -659,6 +659,18 @@ void ng_record_font_small_text(u16 font_id);
+ void ng_setSmallTextCeilMode(int mode);
+ s32 ng_font_kerning_by_idx(int font_idx, u16 left, u16 right);
+ int ng_find_font_with_metrics(u16 font_id);
++// One TEXTRECORD of a DefineText: the style shared by `count` static-text
++// entries from `text_start` (combined numbering). Read by AVM1 TextSnapshot.
++typedef struct {
++	u32 text_start;
++	u32 count;
++	u16 font_id;
++	u16 height;      // twips
++	u32 color;       // 0xRRGGBB
++	double m[4];     // TextMatrix a b c d
++} NgTextRecord;
++const NgTextRecord* ng_findTextRecord(u32 text_index);
++void tagTextRecordStyle(size_t text_start, size_t count, u16 font_id, u16 height, u32 color, double a, double b, double c, double d);
+ int ng_font_find_glyph(int font_idx, u16 code_point);
+ size_t ng_font_get_glyph_base(int font_idx);
+ int ng_font_is_builtin(int font_idx);
+diff --git a/SWFModernRuntime/include/utils.h b/SWFModernRuntime/include/utils.h
+index fd498e2c..c62f69a8 100644
+--- a/SWFModernRuntime/include/utils.h
++++ b/SWFModernRuntime/include/utils.h
+@@ -116,3 +116,22 @@ LegacyCharset legacy_charset_detect(const unsigned char* body, int len);
+ // or re-encoded, so the default form-loader path stays byte-identical.
+ char* legacy_charset_to_utf8(const unsigned char* body, int len,
+                              LegacyCharset cs, int* out_len);
++
++// ---------------------------------------------------------------------------
++// SWF 5 and below: strings are byte strings
++// ---------------------------------------------------------------------------
++// The runtime keeps such a string as UTF-16, one unit per byte, each byte
++// decoded as cp1252 (the five unassigned bytes map to the C1 control of the
++// same value), so units and bytes correspond one to one.
++uint16_t cp1252_to_unit(unsigned char b);
++int cp1252_from_unit(uint16_t u);   // the byte, or -1 when there is none
++int utf8_is_valid(const unsigned char* p, int n);
++
++// Text a SWF 5 movie loads (loadVariables, XML.load) as UTF-8 of the byte
++// string it becomes. Flash converts the file from cp1252 to UTF-8 and those
++// bytes are the string: a file holding C3 84 traces as two characters
++// (avm1/form_loader_encoding_2), where the literal C3 84 traces as one. Only a
++// file that is itself UTF-8 can be mistaken for the literal, so only that one
++// takes the second step; a Latin-1 file keeps one unit per character, which is
++// what text fields need. malloc'd, NUL-terminated.
++char* swf5_loaded_text_to_utf8(const unsigned char* body, int len, int* out_len);
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index 996348a3..f38a3db6 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -1514,6 +1514,206 @@ static int tsArgTruthy(ActionVar* arg)
+ 	return 0;  // undefined, null
+ }
+ 
++// --- TextSnapshot fields and selection ---
++//
++// A snapshot covers the static texts (DefineText placements) of one clip, in
++// depth order. TsField describes one of them; the array is kept as raw bytes
++// in the hidden string property "__ts_fields__", so it is freed with the
++// snapshot object.
++//
++// The selection belongs to the static text on the stage, not to the snapshot:
++// every snapshot over it sees the same flags, and taking a new snapshot clears
++// them (gnash TextSnapshotTest.c:183-195, FP32). It lives in g_ts_sel, indexed
++// by the DisplayObject's ts_sel_id.
++typedef struct
++{
++	u32 sel_id;         // index into g_ts_sel
++	u32 first;          // snapshot index of the first character
++	u32 end;            // snapshot index one past the last character
++	u32 text_start;     // combined text table index of the first character
++	u32 xform_start;    // combined transform table row of the first glyph
++	double m[6];        // placement matrix a b c d tx ty (translation in twips)
++} TsField;
++
++typedef struct { u8* bits; u32 count; } TsSelection;
++static TsSelection* g_ts_sel = NULL;
++static u32 g_ts_sel_cap = 0;
++static u32 g_ts_sel_next = 1;   // 0 = "never captured"
++
++static void tsClearSelection(u32 id)
++{
++	if (id < g_ts_sel_cap && g_ts_sel[id].bits != NULL)
++		memset(g_ts_sel[id].bits, 0, g_ts_sel[id].count);
++}
++
++static int tsIsSelected(const TsField* f, u32 i)
++{
++	if (f->sel_id >= g_ts_sel_cap) return 0;
++	const TsSelection* s = &g_ts_sel[f->sel_id];
++	return s->bits != NULL && i - f->first < s->count && s->bits[i - f->first];
++}
++
++static void tsSelect(const TsField* f, u32 i, int on)
++{
++	if (f->sel_id >= g_ts_sel_cap)
++	{
++		if (!on) return;
++		u32 cap = f->sel_id + 32;
++		TsSelection* n = (TsSelection*) realloc(g_ts_sel, cap * sizeof(TsSelection));
++		if (n == NULL) return;
++		memset(n + g_ts_sel_cap, 0, (cap - g_ts_sel_cap) * sizeof(TsSelection));
++		g_ts_sel = n;
++		g_ts_sel_cap = cap;
++	}
++	TsSelection* s = &g_ts_sel[f->sel_id];
++	if (s->bits == NULL)
++	{
++		if (!on) return;
++		s->bits = (u8*) calloc(f->end - f->first, 1);
++		if (s->bits == NULL) return;
++		s->count = f->end - f->first;
++	}
++	if (i - f->first < s->count) s->bits[i - f->first] = (u8) (on != 0);
++}
++
++static void tsAddField(TsField** fields, u32* count, DisplayObject* obj, u32 end)
++{
++	extern Character* dictionary;
++	u32 first = *count > 0 ? (*fields)[*count - 1].end : 0;
++	if (end <= first) return;
++	TsField* n = (TsField*) realloc(*fields, (*count + 1) * sizeof(TsField));
++	if (n == NULL) return;
++	*fields = n;
++	if (obj->ts_sel_id == 0) obj->ts_sel_id = g_ts_sel_next++;
++	tsClearSelection(obj->ts_sel_id);
++
++	TsField* f = &n[(*count)++];
++	memset(f, 0, sizeof(*f));
++	f->sel_id = obj->ts_sel_id;
++	f->first = first;
++	f->end = end;
++	f->text_start = (u32) dictionary[obj->char_id].text_start;
++	f->xform_start = (u32) dictionary[obj->char_id].transform_start;
++	f->m[0] = f->m[3] = 1.0;
++	float (*td)[16] = ng_entryTransformData(obj);
++	if (td != NULL)
++	{
++		const float* p = td[obj->transform_id];
++		f->m[0] = p[0]; f->m[1] = p[1]; f->m[2] = p[4];
++		f->m[3] = p[5]; f->m[4] = p[12]; f->m[5] = p[13];
++	}
++}
++
++static void tsStoreFields(SWFAppContext* app_context, ASObject* ts_obj, const TsField* fields, u32 count)
++{
++	if (count == 0) return;
++	size_t bytes = count * sizeof(TsField);
++	ActionVar v = {0};
++	v.type = ACTION_STACK_VALUE_STRING;
++	v.str_size = (u32) (bytes / sizeof(uint16_t));
++	v.data.string_data.heap_ptr = (uint16_t*) malloc(bytes + sizeof(uint16_t));
++	if (v.data.string_data.heap_ptr == NULL) return;
++	memcpy(v.data.string_data.heap_ptr, fields, bytes);
++	v.data.string_data.heap_ptr[v.str_size] = 0;
++	v.data.string_data.owns_memory = true;
++	setPropertyWithFlags(app_context, ts_obj, "__ts_fields__", 13, &v, PROPERTY_FLAGS_DONTENUM);
++}
++
++// malloc'd copy of the snapshot's fields (NULL when it covers no static text).
++static TsField* tsLoadFields(ASObject* ts_obj, u32* count)
++{
++	*count = 0;
++	ActionVar* v = getProperty(ts_obj, "__ts_fields__", 13);
++	if (v == NULL || v->type != ACTION_STACK_VALUE_STRING) return NULL;
++	size_t bytes = (size_t) v->str_size * sizeof(uint16_t);
++	TsField* fields = (TsField*) malloc(bytes + 1);
++	if (fields == NULL) return NULL;
++	memcpy(fields, varGetU16Ptr(v), bytes);
++	*count = (u32) (bytes / sizeof(TsField));
++	return fields;
++}
++
++static ASObject* tsNativeThis(void* this_obj)
++{
++	ASObject* obj = (ASObject*) this_obj;
++	return (obj != NULL && obj->native_type == NATIVE_TEXTSNAPSHOT) ? obj : NULL;
++}
++
++// A character index argument: ToInt32, with negatives clamped to 0.
++static u32 tsIndexArg(SWFAppContext* app_context, ActionVar* arg)
++{
++	int32_t i = ecmaToInt32(tsArgToDouble_ctx(app_context, arg));
++	return i < 0 ? 0 : (u32) i;
++}
++
++// Metrics and geometry of one snapshot character. Matrix terms are in the
++// coordinates of the clip the snapshot was taken from, translations in twips.
++typedef struct
++{
++	const char* font;
++	u32 color;             // 0xRRGGBB
++	int height;            // twips
++	double m[6];           // a b c d tx ty
++	double corner[4][2];   // twips; bottom left, bottom right, top right, top left
++	int has_metrics;       // the font has a layout table, so corners are a real box
++} TsGlyph;
++
++static double tsFixed(double v) { return rint(v * 65536.0) / 65536.0; }
++
++static int tsGlyphInfo(SWFAppContext* app_context, const TsField* f, u32 i, u16 code, TsGlyph* g)
++{
++	u32 at = f->text_start + (i - f->first);
++	const NgTextRecord* rec = ng_findTextRecord(at);
++	if (rec == NULL || app_context->transform_data == NULL) return 0;
++	memset(g, 0, sizeof(*g));
++	g->font = ng_getFontNameSWFDefined(rec->font_id);
++	g->color = rec->color;
++	g->height = rec->height;
++
++	// The baked glyph row holds TextMatrix * pen; only its translation is
++	// needed, because the linear part also carries the height/EM scale.
++	const float* row = (const float*) app_context->transform_data
++		+ (size_t) (f->xform_start + (i - f->first)) * 16;
++	const double* p = f->m;
++	g->m[0] = tsFixed(p[0] * rec->m[0] + p[2] * rec->m[1]);
++	g->m[1] = tsFixed(p[1] * rec->m[0] + p[3] * rec->m[1]);
++	g->m[2] = tsFixed(p[0] * rec->m[2] + p[2] * rec->m[3]);
++	g->m[3] = tsFixed(p[1] * rec->m[2] + p[3] * rec->m[3]);
++	g->m[4] = rint(p[0] * row[12] + p[2] * row[13] + p[4]);
++	g->m[5] = rint(p[1] * row[12] + p[3] * row[13] + p[5]);
++
++	// The box spans the font's own advance and ascent/descent, each rounded to
++	// a twip (TextSnapshotTest.c:220-281), not the record's advance.
++	double x1 = 0, top = 0, bottom = 0;
++	s16 ascent, descent;
++	int em;
++	int fi = ng_find_font_with_metrics(rec->font_id);
++	if (fi >= 0 && !ng_font_is_builtin(fi) && ng_font_get_metrics(fi, &ascent, &descent, &em) && em > 0)
++	{
++		double k = (double) rec->height / em;
++		s32 adv = ng_font_glyph_advance_by_idx(fi, ng_font_find_glyph(fi, code));
++		if (adv < 0) adv = 0;
++		x1 = rint(adv * k);
++		top = -rint(ascent * k);
++		bottom = rint(descent * k);
++		g->has_metrics = adv > 0 && bottom > top;
++	}
++	const double cx[4] = { 0, x1, x1, 0 }, cy[4] = { bottom, bottom, top, top };
++	for (int c = 0; c < 4; c++)
++	{
++		g->corner[c][0] = rint(g->m[0] * cx[c] + g->m[2] * cy[c] + g->m[4]);
++		g->corner[c][1] = rint(g->m[1] * cx[c] + g->m[3] * cy[c] + g->m[5]);
++	}
++	return 1;
++}
++
++// UTF-16 text of a native snapshot, or NULL.
++static const uint16_t* tsText(ASObject* obj)
++{
++	ActionVar* tv = getProperty(obj, "__ts_text__", 11);
++	return (tv != NULL && tv->type == ACTION_STACK_VALUE_STRING) ? varGetU16Ptr(tv) : NULL;
++}
++
+ // Capture text content from a MovieClip's display list into a TextSnapshot object.
+ // Stores "__ts_text__" (UTF-16), "__ts_count__" (F64), "__ts_nl__" (UTF-16, '0'/'1' per char).
+ static void textSnapshotCapture(SWFAppContext* app_context, ASObject* ts_obj, MovieClip* mc)
+@@ -1544,6 +1744,8 @@ static void textSnapshotCapture(SWFAppContext* app_context, ASObject* ts_obj, Mo
+ 	uint16_t nl_buf[4096];  // '0' or '1' per character
+ 	size_t text_len = 0;
+ 	int first_entry = 1;
++	TsField* fields = NULL;  // the captured static texts, in reading order
++	u32 field_count = 0;
+ 
+ 	if (dl != NULL) {
+ 		for (size_t d = 1; d <= dl_max && text_len < 4090; d++) {
+@@ -1570,8 +1772,11 @@ static void textSnapshotCapture(SWFAppContext* app_context, ASObject* ts_obj, Mo
+ 				text_len++;
+ 			}
+ 			if (tsz > 0) first_entry = 0;
++			tsAddField(&fields, &field_count, &dl[d], (u32) text_len);
+ 		}
+ 	}
++	tsStoreFields(app_context, ts_obj, fields, field_count);
++	free(fields);
+ 
+ 	// Store text as UTF-16 string property
+ 	ActionVar tv = {0};
+@@ -1622,50 +1827,219 @@ static ActionVar builtin_ts_getCount(SWFAppContext* app_context, ActionVar* args
+ 	return ret;
+ }
+ 
+-// TextSnapshot.getSelected(start, end) — always returns a boolean (stub).
+-// With !=2 args returns undefined.
+-static ActionVar builtin_ts_getSelected_stub(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
++// TextSnapshot.setSelected(start, end[, selected = true]): flags [start, end).
++static ActionVar builtin_ts_setSelected(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
+ {
+-	(void)app_context; (void)args; (void)registers; (void)this_obj;
++	(void)registers;
+ 	ActionVar ret = {0};
+-	if (arg_count == 2) {
+-		ret.type = ACTION_STACK_VALUE_BOOLEAN;
+-		ret.data.numeric_value = 0;
+-	} else {
+-		ret.type = ACTION_STACK_VALUE_UNDEFINED;
+-	}
++	ret.type = ACTION_STACK_VALUE_UNDEFINED;
++	ASObject* obj = tsNativeThis(this_obj);
++	if (obj == NULL || arg_count < 2 || arg_count > 3) return ret;
++	u32 start = tsIndexArg(app_context, &args[0]);
++	u32 end = tsIndexArg(app_context, &args[1]);
++	int on = (arg_count > 2) ? tsArgTruthy(&args[2]) : 1;
++
++	u32 n;
++	TsField* fields = tsLoadFields(obj, &n);
++	for (u32 k = 0; k < n; k++)
++		for (u32 i = start > fields[k].first ? start : fields[k].first; i < end && i < fields[k].end; i++)
++			tsSelect(&fields[k], i, on);
++	free(fields);
+ 	return ret;
+ }
+ 
+-// TextSnapshot.getSelectedText([includeNewlines]) — always returns a string (stub).
+-// With >1 args returns undefined.
+-static ActionVar builtin_ts_getSelectedText_stub(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
++// TextSnapshot.getSelected(start, end): true if any character of
++// [start, max(end, start + 1)) is selected. Undefined unless called with 2
++// arguments (TextSnapshotTest.c:163-181).
++static ActionVar builtin_ts_getSelected(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
+ {
+-	(void)app_context; (void)args; (void)registers; (void)this_obj;
++	(void)registers;
+ 	ActionVar ret = {0};
+-	if (arg_count <= 1) {
+-		ret.type = ACTION_STACK_VALUE_STRING;
+-		ret.str_size = 0;
+-		ret.data.numeric_value = (u64) u16_empty;
+-	} else {
+-		ret.type = ACTION_STACK_VALUE_UNDEFINED;
++	ret.type = ACTION_STACK_VALUE_UNDEFINED;
++	ASObject* obj = tsNativeThis(this_obj);
++	if (obj == NULL || arg_count != 2) return ret;
++	u32 start = tsIndexArg(app_context, &args[0]);
++	u32 end = tsIndexArg(app_context, &args[1]);
++	if (end <= start) end = start + 1;
++
++	u32 n;
++	int found = 0;
++	TsField* fields = tsLoadFields(obj, &n);
++	for (u32 k = 0; k < n && !found; k++)
++		for (u32 i = start > fields[k].first ? start : fields[k].first; i < end && i < fields[k].end && !found; i++)
++			found = tsIsSelected(&fields[k], i);
++	free(fields);
++	ret.type = ACTION_STACK_VALUE_BOOLEAN;
++	ret.data.numeric_value = (u64) found;
++	return ret;
++}
++
++// TextSnapshot.getSelectedText([includeNewlines]): the selected characters,
++// optionally with a newline between two static texts.
++static ActionVar builtin_ts_getSelectedText(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
++{
++	(void)app_context; (void)registers;
++	ActionVar ret = {0};
++	ret.type = ACTION_STACK_VALUE_UNDEFINED;
++	ASObject* obj = tsNativeThis(this_obj);
++	if (obj == NULL || arg_count > 1) return ret;
++	int newlines = (arg_count > 0) ? tsArgTruthy(&args[0]) : 0;
++
++	u32 n, len = 0;
++	const uint16_t* text = tsText(obj);
++	TsField* fields = tsLoadFields(obj, &n);
++	ret.type = ACTION_STACK_VALUE_STRING;
++	ret.data.numeric_value = (u64) u16_empty;
++	// Each static text adds at most one newline.
++	uint16_t* out = (n > 0 && text != NULL)
++		? (uint16_t*) malloc((fields[n - 1].end + n + 1) * sizeof(uint16_t)) : NULL;
++	if (out != NULL)
++	{
++		for (u32 k = 0; k < n; k++)
++		{
++			int broke = !newlines || len == 0;
++			for (u32 i = fields[k].first; i < fields[k].end; i++)
++			{
++				if (!tsIsSelected(&fields[k], i)) continue;
++				if (!broke) { out[len++] = '\n'; broke = 1; }
++				out[len++] = text[i];
++			}
++		}
++		out[len] = 0;
++		ret.str_size = len;
++		ret.data.string_data.heap_ptr = out;
++		ret.data.string_data.owns_memory = true;
+ 	}
++	free(fields);
++	return ret;
++}
++
++static ActionVar makeStringActionVar(SWFAppContext* app_context, const char* str, u32 len);
++
++static void tsSetNumber(SWFAppContext* app_context, ASObject* obj, const char* name, double v)
++{
++	ActionVar n = {0};
++	n.type = ACTION_STACK_VALUE_F64;
++	VAL(double, &n.data.numeric_value) = v;
++	setProperty(app_context, obj, name, (u32) strlen(name), &n);
++}
++
++// TextSnapshot.getTextRunInfo(start, end): one object per character of
++// [start, max(end, start + 1)], end INCLUDED (4, 10 gives 7 entries). The
++// objects have no prototype: `el.hasOwnProperty(...)` is undefined in FP32
++// (TextSnapshotTest.c:202-284).
++static ActionVar builtin_ts_getTextRunInfo(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
++{
++	(void)registers;
++	ActionVar ret = {0};
++	ret.type = ACTION_STACK_VALUE_UNDEFINED;
++	ASObject* obj = tsNativeThis(this_obj);
++	if (obj == NULL || arg_count != 2) return ret;
++	u32 start = tsIndexArg(app_context, &args[0]);
++	u32 end = tsIndexArg(app_context, &args[1]);
++	if (end <= start) end = start + 1;
++
++	ASArray* arr = allocArray(app_context, 4);
++	u32 n, at = 0;
++	const uint16_t* text = tsText(obj);
++	TsField* fields = tsLoadFields(obj, &n);
++	for (u32 k = 0; k < n && text != NULL; k++)
++	{
++		for (u32 i = start > fields[k].first ? start : fields[k].first; i <= end && i < fields[k].end; i++)
++		{
++			TsGlyph g;
++			if (!tsGlyphInfo(app_context, &fields[k], i, text[i], &g)) continue;
++			ASObject* el = allocObject(app_context, 20);
++			tsSetNumber(app_context, el, "indexInRun", i);
++			ActionVar v = {0};
++			v.type = ACTION_STACK_VALUE_BOOLEAN;
++			v.data.numeric_value = (u64) tsIsSelected(&fields[k], i);
++			setProperty(app_context, el, "selected", 8, &v);
++			v = makeStringActionVar(app_context, g.font, (u32) strlen(g.font));
++			setProperty(app_context, el, "font", 4, &v);
++			tsSetNumber(app_context, el, "color", g.color);
++			tsSetNumber(app_context, el, "height", g.height / 20.0);
++			tsSetNumber(app_context, el, "matrix_a", g.m[0]);
++			tsSetNumber(app_context, el, "matrix_b", g.m[1]);
++			tsSetNumber(app_context, el, "matrix_c", g.m[2]);
++			tsSetNumber(app_context, el, "matrix_d", g.m[3]);
++			tsSetNumber(app_context, el, "matrix_tx", g.m[4] / 20.0);
++			tsSetNumber(app_context, el, "matrix_ty", g.m[5] / 20.0);
++			for (int c = 0; c < 4; c++)
++			{
++				char name[16];
++				snprintf(name, sizeof(name), "corner%dx", c);
++				tsSetNumber(app_context, el, name, g.corner[c][0] / 20.0);
++				snprintf(name, sizeof(name), "corner%dy", c);
++				tsSetNumber(app_context, el, name, g.corner[c][1] / 20.0);
++			}
++			ActionVar ev = {0};
++			ev.type = ACTION_STACK_VALUE_OBJECT;
++			ev.data.numeric_value = (u64) (uintptr_t) el;
++			setArrayElement(app_context, arr, at++, &ev);
++			releaseObject(app_context, el);
++		}
++	}
++	free(fields);
++	ret.type = ACTION_STACK_VALUE_ARRAY;
++	ret.data.numeric_value = (u64) (uintptr_t) arr;
+ 	return ret;
+ }
+ 
+-// TextSnapshot.hitTestTextNearPos(x, y[, closeDist]) — always returns a number (stub).
+-// Real method returns index of character closest to (x, y) within closeDist, or -1.
+-// With >3 args it returns undefined (matches Flash's arg-count gate).
++// Squared distance (twips) from (x, y) to a character box; 0 inside it.
++static double tsBoxDistance2(const TsGlyph* g, double x, double y)
++{
++	int neg = 0, pos = 0;
++	double best = INFINITY;
++	for (int c = 0; c < 4; c++)
++	{
++		const double* a = g->corner[c];
++		const double* b = g->corner[(c + 1) & 3];
++		double dx = b[0] - a[0], dy = b[1] - a[1], len2 = dx * dx + dy * dy;
++		double cross = dx * (y - a[1]) - dy * (x - a[0]);
++		if (cross < 0) neg = 1;
++		if (cross > 0) pos = 1;
++		double t = len2 > 0 ? ((x - a[0]) * dx + (y - a[1]) * dy) / len2 : 0;
++		t = t < 0 ? 0 : (t > 1 ? 1 : t);
++		double ex = a[0] + t * dx - x, ey = a[1] + t * dy - y;
++		if (ex * ex + ey * ey < best) best = ex * ex + ey * ey;
++	}
++	return (neg && pos) ? best : 0;
++}
++
++// TextSnapshot.hitTestTextNearPos(x, y[, closeDist = 0]): index of the
++// character whose box holds (x, y), else of the nearest one within closeDist
++// pixels, else -1. A font without a layout table is never hit (Flash docs).
++// No Flash capture covers a hit yet.
+ static ActionVar builtin_ts_hitTestTextNearPos(SWFAppContext* app_context, ActionVar* args, u32 arg_count, ActionVar* registers, void* this_obj)
+ {
+-	(void)app_context; (void)args; (void)registers; (void)this_obj;
++	(void)registers;
+ 	ActionVar ret = {0};
+-	if (arg_count >= 2 && arg_count <= 3) {
+-		ret.type = ACTION_STACK_VALUE_F64;
+-		VAL(double, &ret.data.numeric_value) = -1.0;
+-	} else {
+-		ret.type = ACTION_STACK_VALUE_UNDEFINED;
++	ret.type = ACTION_STACK_VALUE_UNDEFINED;
++	ASObject* obj = tsNativeThis(this_obj);
++	if (obj == NULL || arg_count < 2 || arg_count > 3) return ret;
++	double x = tsArgToDouble_ctx(app_context, &args[0]) * 20.0;
++	double y = tsArgToDouble_ctx(app_context, &args[1]) * 20.0;
++	double dist = (arg_count > 2) ? tsArgToDouble_ctx(app_context, &args[2]) * 20.0 : 0.0;
++	if (!(dist > 0)) dist = 0;
++
++	double hit = -1.0, best = INFINITY;
++	u32 n;
++	const uint16_t* text = tsText(obj);
++	TsField* fields = tsLoadFields(obj, &n);
++	for (u32 k = 0; k < n && text != NULL; k++)
++	{
++		for (u32 i = fields[k].first; i < fields[k].end; i++)
++		{
++			TsGlyph g;
++			if (!tsGlyphInfo(app_context, &fields[k], i, text[i], &g) || !g.has_metrics) continue;
++			double d2 = tsBoxDistance2(&g, x, y);
++			if (d2 <= dist * dist && d2 < best) { best = d2; hit = i; }
++		}
+ 	}
++	free(fields);
++	ret.type = ACTION_STACK_VALUE_F64;
++	VAL(double, &ret.data.numeric_value) = hit;
+ 	return ret;
+ }
+ 
+@@ -22908,6 +23282,7 @@ typedef struct {
+ 	ASObject* doc;
+ 	const char* content;
+ 	u32 content_length;
++	u8 byte_strings;   // loaded by SWF 5 or below code: the file is cp1252
+ } XmlLoadDeferred;
+ 
+ static void aq_dispatch_xml_load(SWFAppContext* app_context, void* user) {
+@@ -22965,7 +23340,16 @@ static void aq_dispatch_xml_load(SWFAppContext* app_context, void* user) {
+ 			// Build raw src string and call this.onData(src). Default onData
+ 			// parses and fires onLoad(true); overrides may intercept.
+ 			u32 src_u16_len;
+-			uint16_t* src_u16 = utf8_to_u16(app_context, d->content, d->content_length, &src_u16_len);
++			// SWF 5 reads the file as cp1252, so a UTF-8 BOM becomes three
++			// characters of text before the root element (gnash XML.as:881-898, FP32).
++			int dec_len = 0;
++			char* dec = d->byte_strings
++				? swf5_loaded_text_to_utf8((const unsigned char*) d->content, (int) d->content_length, &dec_len)
++				: NULL;
++			uint16_t* src_u16 = dec != NULL
++				? utf8_to_u16(app_context, dec, (u32) dec_len, &src_u16_len)
++				: utf8_to_u16(app_context, d->content, d->content_length, &src_u16_len);
++			free(dec);
+ 			ActionVar src_arg = {0};
+ 			src_arg.type = ACTION_STACK_VALUE_STRING;
+ 			src_arg.str_size = src_u16_len;
+@@ -23052,6 +23436,7 @@ static ActionVar builtin_xml_load(SWFAppContext* app_context, ActionVar* args, u
+ 		d->doc = doc;
+ 		d->content = success ? data->content : NULL;
+ 		d->content_length = success ? (u32)data->content_length : 0;
++		d->byte_strings = EFFECTIVE_SWF_VERSION() <= 5;
+ 		retainObject(doc);
+ 		actionQueueCallbackEx(app_context, aq_dispatch_xml_load, (void*)d,
+ 		                      AQ_PRIORITY_NORMAL, NULL, /*is_unload=*/0, AQ_KIND_SCRIPT);
+@@ -24986,6 +25371,7 @@ static size_t extractTextFieldParams(SWFAppContext* app_context, MovieClip* mc,
+ 	int* out_left_margin_twips, int* out_right_margin_twips, int* out_indent_twips);
+ static void applyAutoSize(SWFAppContext* app_context, MovieClip* mc, int skip_if_empty);
+ static int tf_embedded_font_missing(MovieClip* mc, u16 font_id);
++static size_t tf_drop_missing_runs(MovieClip* mc, char* utf8, size_t len);
+ static void tf_note_font_style(SWFAppContext* app_context, MovieClip* mc, int missing);
+ static int tf_font_style_missing(MovieClip* mc, const char* name, int bold, int italic);
+ 
+@@ -25027,8 +25413,9 @@ typedef struct {
+ } TFRunTable;
+ static TFRunTable* tf_get_table(MovieClip* mc);
+ static TFRunTable* tf_find_table(MovieClip* mc);
++static int tf_html_run_font_missing(const TFRun* r);
+ static void tf_get_defaults(MovieClip* mc, TFRun* def);
+-static int tf_runs_font_style_missing(MovieClip* mc, const TFRunTable* table);
++static int tf_runs_font_style_missing(const TFRunTable* table);
+ static int tf_apply_new_format_font(MovieClip* mc, TFRun* def);
+ static int tf_parse_html(TFRunTable* table, const char* html, u32 html_len,
+                          const TFRun* defaults, int condense_white, int swf_version, int is_multiline);
+@@ -25369,7 +25756,7 @@ static void tfRebuildFromHtml(SWFAppContext* app_context, MovieClip* mc,
+ 			fid_val.type = ACTION_STACK_VALUE_F64;
+ 			VAL(double, &fid_val.data.numeric_value) = (double)found_fid;
+ 			setProperty(app_context, props, "_tf_fontId", 10, &fid_val);
+-			tf_note_font_style(app_context, mc, tf_runs_font_style_missing(mc, table));
++			tf_note_font_style(app_context, mc, tf_runs_font_style_missing(table));
+ 		}
+ 		// Leading: only overwrite if not already set by setTextFormat /
+ 		// setNewTextFormat (which is more authoritative than the parsed default).
+@@ -32746,6 +33133,20 @@ static void tf_ps_on_typed_plain(SWFAppContext* app_context, MovieClip* mc, u32
+ 
+ static u32 tf_cx_rgb(u32 rgb);
+ 
++// The span table without the LRU stamp bump (rendering and measuring must not
++// change which table is evicted).
++static const TFPlainSpans* tf_ps_peek(MovieClip* mc)
++{
++	for (int i = 0; i < TF_PS_MAX_TABLES; i++)
++		if (g_tf_ps_tables[i].mc == mc) return &g_tf_ps_tables[i];
++	return NULL;
++}
++
++static int tf_ps_span_missing(MovieClip* mc, const TFPSSpan* sp)
++{
++	return tf_font_style_missing(mc, sp->f.font, sp->f.bold, sp->f.italic);
++}
++
+ // s26 w2-avm1-text-resolve (item 5b): the render colours of a plain (no run
+ // table) field from its TFPlainSpans (Ruffle renders FormatSpans; textColor /
+ // new_text_format only seed new text). Non-touching lookup (no LRU stamp
+@@ -32755,15 +33156,19 @@ static u32 tf_cx_rgb(u32 rgb);
+ // byte range and returns the run count (> 1). Chars past the model's length
+ // take the last span (tf_ps_ensure_spans' rule).
+ static int tf_ps_render_runs(MovieClip* mc, const char* utf8, size_t utf8_len, u32* io_color,
+-                             u16 font_height, u8 align, TextFieldGlyphRun* out_runs)
++                             u16 font_height, u8 align, int embed, TextFieldGlyphRun* out_runs)
+ {
+-	TFPlainSpans* ps = NULL;
+-	for (int i = 0; i < TF_PS_MAX_TABLES; i++)
+-		if (g_tf_ps_tables[i].mc == mc) { ps = &g_tf_ps_tables[i]; break; }
++	const TFPlainSpans* ps = tf_ps_peek(mc);
+ 	if (ps == NULL || !ps->has_spans || ps->span_count == 0) return 0;
+ 	int uniform = 1;
+ 	for (u32 i = 1; i < ps->span_count; i++)
+ 		if (ps->spans[i].f.color != ps->spans[0].f.color) { uniform = 0; break; }
++	u8 miss[TF_PS_MAX_SPANS] = {0};
++	if (embed)
++		for (u32 i = 0; i < ps->span_count; i++) {
++			miss[i] = (u8)tf_ps_span_missing(mc, &ps->spans[i]);
++			if (miss[i] != miss[0]) uniform = 0;
++		}
+ 	if (uniform) { *io_color = ps->spans[0].f.color; return 1; }
+ 	int n = 0;
+ 	u32 si = 0, left = ps->spans[0].len;
+@@ -32780,7 +33185,7 @@ static int tf_ps_render_runs(MovieClip* mc, const char* utf8, size_t utf8_len, u
+ 		if (!boundary && left == 0 && si + 1 < ps->span_count) {
+ 			u32 nx = si + 1;
+ 			while (nx + 1 < ps->span_count && ps->spans[nx].len == 0) nx++;
+-			boundary = (ps->spans[nx].f.color != ps->spans[cur].f.color);
++			boundary = (ps->spans[nx].f.color != ps->spans[cur].f.color || miss[nx] != miss[cur]);
+ 		}
+ 		if (boundary) {
+ 			if (n >= TF_MAX_RUNS) break;
+@@ -32791,7 +33196,7 @@ static int tf_ps_render_runs(MovieClip* mc, const char* utf8, size_t utf8_len, u
+ 			r->font_height = font_height;
+ 			r->align = align;
+ 			r->bullet = 0;
+-			r->font_id = 0;
++			r->font_id = miss[cur] ? TF_RUN_FONT_NONE : 0;
+ 			r->kerning = 0;
+ 			run_start = b;
+ 		}
+@@ -34313,6 +34718,7 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 		// Get font info: _tf_fontId/_tf_fontHeight from TextFormat, or static metadata
+ 		u16 font_id = 0;
+ 		u16 font_height = 240; // 12px default
++		int embed_fonts = 0;
+ 		{
+ 			ActionVar* fid_prop = getProperty(props, "_tf_fontId", 10);
+ 			ActionVar* fh_prop = getProperty(props, "_tf_fontHeight", 14);
+@@ -34335,6 +34741,7 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 				ActionVar* ef = getProperty(props, "embedFonts", 10);
+ 				int embed = (ef && ef->type == ACTION_STACK_VALUE_BOOLEAN &&
+ 				             ef->data.numeric_value != 0);
++				embed_fonts = embed;
+ 				if (!embed) {
+ 					const char* fname = ng_getFontName(font_id);
+ 					if (fname == NULL || fname[0] != '_') {
+@@ -34443,6 +34850,10 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 					    && _rf != font_id)
+ 						_tfg_runs[ri].font_id = _rf;
+ 				}
++				// SWF 8 and below: a run whose style is not embedded draws
++				// nothing and takes no room.
++				if (embed_fonts && tf_html_run_font_missing(r))
++					_tfg_runs[ri].font_id = TF_RUN_FONT_NONE;
+ 			}
+ 			runs_out = _tfg_runs;
+ 			run_count_out = rc;
+@@ -34486,7 +34897,7 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 				                                  font_height,
+ 				                                  mc->ng_textfield_idx >= 0
+ 				                                      ? (u8)ng_getTextFieldAlign(mc->ng_textfield_idx) : 0,
+-				                                  _tfg_runs);
++				                                  embed_fonts, _tfg_runs);
+ 				if (_ps_nruns > 1) {
+ 					runs_out = _tfg_runs;
+ 					run_count_out = _ps_nruns;
+@@ -34944,6 +35355,7 @@ static void otf_emit_textfield(SWFAppContext* app_context, int tf_idx,
+ 			def.color = text_color & 0x00FFFFFF;
+ 			def.font_height = (s16)font_height;
+ 			def.align = ng_getTextFieldAlign(tf_idx);
++			strncpy(def.font_name, ng_getFontNameSWFDefined(font_id), 63);
+ 			int is_ml = (tf_flags & 0x0002) != 0;
+ 			tf_parse_html(&otf_html_table, raw_html, (u32)strlen(raw_html),
+ 				&def, 0, g_swf_version, is_ml);
+@@ -34958,7 +35370,8 @@ static void otf_emit_textfield(SWFAppContext* app_context, int tf_idx,
+ 					otf_html_runs[ri].font_height = (u16)r->font_height;
+ 					otf_html_runs[ri].align = r->align;
+ 					otf_html_runs[ri].bullet = 0;
+-					otf_html_runs[ri].font_id = 0;
++					otf_html_runs[ri].font_id =
++						((tf_flags & 0x0080) && tf_html_run_font_missing(r)) ? TF_RUN_FONT_NONE : 0;
+ 					otf_html_runs[ri].kerning = r->kerning ? 1 : 0;
+ 				}
+ 				emit_runs = otf_html_runs;
+@@ -39602,6 +40015,18 @@ static int isDateObjectSWF6(ActionVar* obj_var)
+ 	return (obj->native_type == NATIVE_DATE);
+ }
+ 
++// 1 when a SWF 5 function has no primitive value: its Function.prototype is
++// hidden, so only an own valueOf / toString can give it one. It then converts
++// as undefined (gnash String.as:1095: "" + fn is "", FP32).
++static int swf5FunctionIsUndefined(const ActionVar* v)
++{
++	if (g_swf_version >= 6 || v->type != ACTION_STACK_VALUE_FUNCTION) return 0;
++	ASFunction* f = (ASFunction*)(uintptr_t) v->data.numeric_value;
++	return !(f != NULL && f->own_props != NULL &&
++	         (getProperty(f->own_props, "valueOf", 7) != NULL ||
++	          getProperty(f->own_props, "toString", 8) != NULL));
++}
++
+ void actionAdd2(SWFAppContext* app_context, char* str_buffer)
+ {
+ 	// Flash Add2 algorithm:
+@@ -39642,6 +40067,10 @@ void actionAdd2(SWFAppContext* app_context, char* str_buffer)
+ 			a_vo = objectCallToString(app_context, &a_raw, &a_vo_found);
+ 		else
+ 			a_vo = objectCallValueOf(app_context, &a_raw, &a_vo_found);
++		if (swf5FunctionIsUndefined(&a_raw)) {
++			a_vo.type = ACTION_STACK_VALUE_UNDEFINED;
++			a_vo.data.numeric_value = 0;
++		}
+ 		a_vo_is_prim = (a_vo.type != ACTION_STACK_VALUE_OBJECT &&
+ 		                a_vo.type != ACTION_STACK_VALUE_ARRAY &&
+ 		                a_vo.type != ACTION_STACK_VALUE_FUNCTION);
+@@ -39656,6 +40085,10 @@ void actionAdd2(SWFAppContext* app_context, char* str_buffer)
+ 			b_vo = objectCallToString(app_context, &b_raw, &b_vo_found);
+ 		else
+ 			b_vo = objectCallValueOf(app_context, &b_raw, &b_vo_found);
++		if (swf5FunctionIsUndefined(&b_raw)) {
++			b_vo.type = ACTION_STACK_VALUE_UNDEFINED;
++			b_vo.data.numeric_value = 0;
++		}
+ 		b_vo_is_prim = (b_vo.type != ACTION_STACK_VALUE_OBJECT &&
+ 		                b_vo.type != ACTION_STACK_VALUE_ARRAY &&
+ 		                b_vo.type != ACTION_STACK_VALUE_FUNCTION);
+@@ -41144,6 +41577,9 @@ void actionCharToAscii(SWFAppContext* app_context)
+ 	// Flash returns U+FFFD for surrogate code units (supplementary chars)
+ 	uint16_t unit = str[0];
+ 	float code = (unit >= 0xD800 && unit <= 0xDFFF) ? 65533.0f : (float)unit;
++	// SWF 5 and below: a string is bytes, so this is the byte.
++	if (EFFECTIVE_SWF_VERSION() <= 5 && cp1252_from_unit(unit) >= 0)
++		code = (float) cp1252_from_unit(unit);
+ 	PUSH(ACTION_STACK_VALUE_F32, VAL(u32, &code));
+ }
+ 
+@@ -41405,6 +41841,31 @@ void actionStop(SWFAppContext* app_context)
+ 	is_playing = 0;
+ }
+ 
++// trace() output of a string. SWF 5 and below hold byte strings (here: the
++// cp1252 decoding of each byte), and Flash prints bytes that form valid UTF-8
++// as they are: the literal C3 B6 prints "ö" (gnash String.as:758, FP32).
++// Bytes that are not UTF-8 print as cp1252 (avm1/swf5_encoding).
++static int traceTextToUtf8(const uint16_t* u16, u32 len, char* out, size_t out_size)
++{
++	if (EFFECTIVE_SWF_VERSION() <= 5) {
++		int high = 0;
++		for (u32 i = 0; i < len && !high; i++) high = u16[i] >= 0x80;
++		if (high && len < out_size) {
++			u32 i = 0;
++			for (; i < len; i++) {
++				int b = cp1252_from_unit(u16[i]);
++				if (b < 0) break;
++				out[i] = (char) b;
++			}
++			if (i == len && utf8_is_valid((const unsigned char*) out, (int) len)) {
++				out[len] = '\0';
++				return (int) len;
++			}
++		}
++	}
++	return (int) u16_to_utf8(u16, len, out, out_size);
++}
++
+ void actionTrace(SWFAppContext* app_context)
+ {
+ 	if (g_execution_halted) { POP(); return; }
+@@ -41428,7 +41889,7 @@ void actionTrace(SWFAppContext* app_context)
+ 			if (u16 != NULL && u16_len > 0)
+ 			{
+ 				char utf8_buf[4096];
+-				int utf8_len = u16_to_utf8(u16, u16_len, utf8_buf, sizeof(utf8_buf));
++				int utf8_len = traceTextToUtf8(u16, u16_len, utf8_buf, sizeof(utf8_buf));
+ 				// Replace \r with \n in output (Flash uses \r internally as line separator)
+ 				for (int ti = 0; ti < utf8_len; ti++) {
+ 					if (utf8_buf[ti] == '\r') utf8_buf[ti] = '\n';
+@@ -41498,7 +41959,7 @@ void actionTrace(SWFAppContext* app_context)
+ 				if (u16 && fn_ts.str_size > 0)
+ 				{
+ 					char utf8_buf[4096];
+-					int utf8_len = u16_to_utf8(u16, fn_ts.str_size, utf8_buf, sizeof(utf8_buf));
++					int utf8_len = traceTextToUtf8(u16, fn_ts.str_size, utf8_buf, sizeof(utf8_buf));
+ 					fwrite(utf8_buf, 1, utf8_len, stdout);
+ 				}
+ 				printf("\n");
+@@ -41650,7 +42111,7 @@ void actionTrace(SWFAppContext* app_context)
+ 						if (_tr_u16 && _tr_elem->str_size > 0)
+ 						{
+ 							char _tr_utf8[4096];
+-							int _tr_utf8_len = u16_to_utf8(_tr_u16, _tr_elem->str_size, _tr_utf8, sizeof(_tr_utf8));
++							int _tr_utf8_len = traceTextToUtf8(_tr_u16, _tr_elem->str_size, _tr_utf8, sizeof(_tr_utf8));
+ 							fwrite(_tr_utf8, 1, _tr_utf8_len, stdout);
+ 						}
+ 					}
+@@ -41707,7 +42168,7 @@ void actionTrace(SWFAppContext* app_context)
+ 				if (u16 && ts.str_size > 0)
+ 				{
+ 					char utf8_buf[4096];
+-					int utf8_len = u16_to_utf8(u16, ts.str_size, utf8_buf, sizeof(utf8_buf));
++					int utf8_len = traceTextToUtf8(u16, ts.str_size, utf8_buf, sizeof(utf8_buf));
+ 					fwrite(utf8_buf, 1, utf8_len, stdout);
+ 				}
+ 				printf("\n");
+@@ -41739,7 +42200,7 @@ void actionTrace(SWFAppContext* app_context)
+ 					if (u16 != NULL && u16_len > 0)
+ 					{
+ 						char utf8_buf[4096];
+-						int utf8_len = u16_to_utf8(u16, u16_len, utf8_buf, sizeof(utf8_buf));
++						int utf8_len = traceTextToUtf8(u16, u16_len, utf8_buf, sizeof(utf8_buf));
+ 						fwrite(utf8_buf, 1, utf8_len, stdout);
+ 					}
+ 				}
+@@ -41772,7 +42233,7 @@ void actionTrace(SWFAppContext* app_context)
+ 					if (u16 && ts.str_size > 0)
+ 					{
+ 						char utf8_buf[4096];
+-						int utf8_len = u16_to_utf8(u16, ts.str_size, utf8_buf, sizeof(utf8_buf));
++						int utf8_len = traceTextToUtf8(u16, ts.str_size, utf8_buf, sizeof(utf8_buf));
+ 						fwrite(utf8_buf, 1, utf8_len, stdout);
+ 					}
+ 					printf("\n");
+@@ -42870,6 +43331,8 @@ static int avm1LoadFormIntoMC(SWFAppContext* app_context, MovieClip* mc, const c
+ 	}
+ 	char* buf = (cs == LEGACY_CS_UTF8)
+ 		? formFlashLenientUtf8(fbytes, len)
++		: (cs == LEGACY_CS_WINDOWS_1252 && !avm1_system_use_codepage())
++		? swf5_loaded_text_to_utf8((const unsigned char*) data->content, len, NULL)
+ 		: legacy_charset_to_utf8((const unsigned char*) data->content, len, cs, NULL);
+ 	if (buf != NULL) {
+ 		parseURLEncodedVars(app_context, buf, mc);
+@@ -47098,14 +47561,14 @@ static void initTextSnapshotPrototype(SWFAppContext* app_context, ASFunction* ct
+ 	} while(0)
+ 
+ 	TS_REAL_METHOD("getCount",           8, builtin_ts_getCount);
+-	TS_STUB_METHOD("setSelected",       11);
+-	TS_REAL_METHOD("getSelected",       11, builtin_ts_getSelected_stub);
++	TS_REAL_METHOD("setSelected",       11, builtin_ts_setSelected);
++	TS_REAL_METHOD("getSelected",       11, builtin_ts_getSelected);
+ 	TS_REAL_METHOD("getText",            7, builtin_ts_getText);
+-	TS_REAL_METHOD("getSelectedText",   15, builtin_ts_getSelectedText_stub);
++	TS_REAL_METHOD("getSelectedText",   15, builtin_ts_getSelectedText);
+ 	TS_REAL_METHOD("hitTestTextNearPos",18, builtin_ts_hitTestTextNearPos);
+ 	TS_REAL_METHOD("findText",           8, builtin_ts_findText);
+ 	TS_STUB_METHOD("setSelectColor",    14);
+-	TS_STUB_METHOD("getTextRunInfo",    14);
++	TS_REAL_METHOD("getTextRunInfo",    14, builtin_ts_getTextRunInfo);
+ 
+ 	#undef TS_REAL_METHOD
+ 	#undef TS_STUB_METHOD
+@@ -57859,6 +58322,9 @@ void actionAsciiToChar(SWFAppContext* app_context, char* str_buffer)
+ 	// Wrap to 16-bit unsigned: & 0xFFFF
+ 	uint16_t code = (uint16_t)((unsigned int)varToInt32(&a) & 0xFFFF);
+ 
++	// SWF 5 and below: one byte (chr(865) is "a", gnash String.as:757, FP32).
++	if (EFFECTIVE_SWF_VERSION() <= 5) code = cp1252_to_unit((unsigned char) (code & 0xFF));
++
+ 	// Code 0 → empty string
+ 	if (code == 0) {
+ 		PUSH_U16(u16_empty, 0);
+@@ -59685,11 +60151,7 @@ void actionEquals2(SWFAppContext* app_context)
+ 		{
+ 			ActionVar* fv = fvs[fi];
+ 			if (fv->type != ACTION_STACK_VALUE_FUNCTION) continue;
+-			ASFunction* ff = (ASFunction*)(uintptr_t) fv->data.numeric_value;
+-			int has_own = ff != NULL && ff->own_props != NULL &&
+-			              (getProperty(ff->own_props, "valueOf", 7) != NULL ||
+-			               getProperty(ff->own_props, "toString", 8) != NULL);
+-			if (!has_own) {
++			if (swf5FunctionIsUndefined(fv)) {
+ 				fv->type = ACTION_STACK_VALUE_UNDEFINED;
+ 				fv->data.numeric_value = 0;
+ 			} else {
+@@ -63890,7 +64352,7 @@ void actionSetMember(SWFAppContext* app_context)
+ 							fid_val.type = ACTION_STACK_VALUE_F64;
+ 							VAL(double, &fid_val.data.numeric_value) = (double)found_fid;
+ 							setProperty(app_context, props, "_tf_fontId", 10, &fid_val);
+-							tf_note_font_style(app_context, mc, tf_runs_font_style_missing(mc, table));
++							tf_note_font_style(app_context, mc, tf_runs_font_style_missing(table));
+ 						}
+ 						// Sync leading: only overwrite _tf_leading if the HTML explicitly specified
+ 						// a leading value (via <textformat> tag). Otherwise, preserve the existing
+@@ -64316,6 +64778,7 @@ void actionSetMember(SWFAppContext* app_context)
+ 				size_t _hs_len = extractTextFieldParams(app_context, mc, _hs_utf8,
+ 					&_hs_fid, &_hs_fh, &_hs_ld, &_hs_ww, &_hs_fwt, &_hs_lm, &_hs_rm, &_hs_ind);
+ 				setDeviceFontModeForMC(mc);
++				_hs_len = tf_drop_missing_runs(mc, _hs_utf8, _hs_len);
+ 				int _hs_tw = ng_computeTextWidth(_hs_fid, _hs_fh, _hs_utf8, _hs_len,
+ 					0, 0, g_swf_version, 0, 0, 0, 0, getLetterSpacingTwips(mc)) / 20;
+ 				int _hs_vw = (int)mc->width - 4;
+@@ -65318,7 +65781,8 @@ static __attribute__((noinline)) int computeTextFieldDimension(
+ 	// s27 n-levels-5plus: margins/indent are read for unwrapped fields too —
+ 	// they move the origin default TAB stops count from (Flash oracle
+ 	// regression/avm1_edittext_tabstops_metric); the unwrapped
+-	// ng_computeTextWidth path uses them for nothing else.
++	// ng_computeTextWidth path uses them for nothing else (SWF 6 adds them
++	// to an embedded field's textWidth below).
+ 	if (word_wrap || mc->dynamic_props) {
+ 		// field_width_twips = textfield width in twips minus 2*GUTTER (40 twips each side)
+ 		if (word_wrap) field_width_twips = (int)(mc->width * 20.0f) - 80;
+@@ -65389,11 +65853,21 @@ static __attribute__((noinline)) int computeTextFieldDimension(
+ 		}
+ 		int ls_twips = getLetterSpacingTwips(mc);
+ 		setDeviceFontModeForMC(mc);
+-		ng_setSmallTextCeilMode(1);  // s30 w2-rm-avm1-gnash-land (SmallText ceil)
++		ng_setSmallTextCeilMode(g_swf_version >= 7);  // SmallText ceil: SWF 7 and up
++		utf8_len = tf_drop_missing_runs(mc, utf8, utf8_len);
+ 		int tw_twips = ng_computeTextWidth(font_id, font_height, utf8, utf8_len,
+ 		    word_wrap, field_width_twips, g_swf_version,
+ 		    left_margin_twips, right_margin_twips, indent_twips, align, ls_twips);
+ 		ng_setSmallTextCeilMode(0);
++		// SWF 6 and below: an embedded-font field's textWidth includes the left
++		// margin and the indent (Flash 32, regression/avm1_embed_smalltext_textwidth_v6:
++		// all 12 fields; the SWF 7 build of that movie does not). Unwrapped text
++		// only, and device fonts are not measured.
++		if (g_swf_version <= 6 && !word_wrap && tw_twips > 0) {
++			ActionVar* _v6_ef = getProperty((ASObject*)mc->dynamic_props, "embedFonts", 10);
++			if (_v6_ef != NULL && _v6_ef->type == ACTION_STACK_VALUE_BOOLEAN && _v6_ef->data.numeric_value)
++				tw_twips += left_margin_twips + indent_twips;
++		}
+ 		// Device text keeps its aspect ratio: textWidth is reported in the
+ 		// field's local space, i.e. scaled by d/a of the concatenated matrix
+ 		// (Ruffle edit_text.rs layout_to_local_matrix device_font_scale_x;
+@@ -65495,7 +65969,9 @@ static int tf_embedded_font_missing(MovieClip* mc, u16 font_id)
+ 	if (!(ef && ef->type == ACTION_STACK_VALUE_BOOLEAN && ef->data.numeric_value)) return 0;
+ 	if (!ng_isSwfEmbeddedFont(font_id)) return 1;
+ 	ActionVar* sm = getProperty((ASObject*)mc->dynamic_props, "_tf_fontStyleMiss", 17);
+-	return sm != NULL && sm->type == ACTION_STACK_VALUE_F64 && sm->data.numeric_value != 0;
++	if (sm != NULL && sm->type == ACTION_STACK_VALUE_F64 && sm->data.numeric_value != 0) return 1;
++	TFRunTable* table = tf_find_table(mc);
++	return table != NULL && tf_runs_font_style_missing(table);
+ }
+ 
+ // Records whether the format just resolved into _tf_fontId names a face the
+@@ -65524,15 +66000,69 @@ static int tf_font_style_missing(MovieClip* mc, const char* name, int bold, int
+ 	return 1;
+ }
+ 
+-// The field measures and draws through one face, so html counts as missing
+-// only when every run with text misses.
+-static int tf_runs_font_style_missing(MovieClip* mc, const TFRunTable* table)
++// An html run names its own face, bold and italic included, so a tag field's
++// face gets no exemption: at SWF 8 a field on a bold-only font whose html has
++// no <b> measures 0 (Flash 32, regression/avm1_embed_mixed_style_v8).
++static int tf_html_run_font_missing(const TFRun* r)
++{
++	return ng_embeddedFontStyleMissing(r->font_name, r->bold, r->italic);
++}
++
++// Removes from `utf8` (the field's text, line breaks as \n or \r) the
++// characters of every run whose style is not embedded: at SWF 8 and below such
++// a run measures 0 by itself and the runs around it keep their width.
++// Returns the new length; line breaks stay.
++static size_t tf_drop_missing_runs(MovieClip* mc, char* utf8, size_t len)
++{
++	extern int g_swf_version;
++	if (g_swf_version >= 9 || mc == NULL || mc->dynamic_props == NULL || len == 0) return len;
++	ActionVar* ef = getProperty((ASObject*)mc->dynamic_props, "embedFonts", 10);
++	if (!(ef && ef->type == ACTION_STACK_VALUE_BOOLEAN && ef->data.numeric_value)) return len;
++	size_t out = 0;
++	TFRunTable* table = tf_find_table(mc);
++	if (table != NULL && table->run_count > 0) {
++		if (table->text_len != len) return len;
++		size_t pos = 0;
++		for (u32 i = 0; i < table->run_count && pos < len; i++) {
++			const TFRun* r = &table->runs[i];
++			size_t end = (size_t)r->start + r->length;
++			if (end > len) end = len;
++			while (pos < r->start && pos < len) utf8[out++] = utf8[pos++];
++			int miss = tf_html_run_font_missing(r);
++			for (; pos < end; pos++)
++				if (!miss || utf8[pos] == '\n' || utf8[pos] == '\r') utf8[out++] = utf8[pos];
++		}
++		while (pos < len) utf8[out++] = utf8[pos++];
++	} else {
++		const TFPlainSpans* ps = tf_ps_peek(mc);
++		if (ps == NULL || !ps->has_spans || ps->span_count == 0) return len;
++		u32 si = 0, left = ps->spans[0].len;
++		int miss = tf_ps_span_missing(mc, &ps->spans[0]);
++		for (size_t pos = 0; pos < len; ) {
++			while (left == 0 && si + 1 < ps->span_count) {
++				si++;
++				left = ps->spans[si].len;
++				miss = tf_ps_span_missing(mc, &ps->spans[si]);
++			}
++			unsigned char c = (unsigned char)utf8[pos];
++			size_t nb = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
++			u32 units = nb == 4 ? 2 : 1;
++			left = left > units ? left - units : 0;
++			for (; nb > 0 && pos < len; nb--, pos++)
++				if (!miss || c == '\n' || c == '\r') utf8[out++] = utf8[pos];
++		}
++	}
++	return out;
++}
++
++// 1 when no run with text has an embedded face, so the whole field is blank.
++static int tf_runs_font_style_missing(const TFRunTable* table)
+ {
+ 	int seen = 0;
+ 	for (u32 i = 0; i < table->run_count; i++) {
+ 		const TFRun* r = &table->runs[i];
+ 		if (r->length == 0) continue;
+-		if (!tf_font_style_missing(mc, r->font_name, r->bold, r->italic)) return 0;
++		if (!tf_html_run_font_missing(r)) return 0;
+ 		seen = 1;
+ 	}
+ 	return seen;
+@@ -65741,6 +66271,7 @@ static void applyAutoSize(SWFAppContext* app_context, MovieClip* mc, int skip_if
+ 		}
+ 		int _as_ls = getLetterSpacingTwips(mc);
+ 		setDeviceFontModeForMC(mc);
++		_as_len = tf_drop_missing_runs(mc, _as_utf8, _as_len);
+ 		tw_twips = ng_computeTextWidth(_as_fid, _as_fh, _as_utf8, _as_len,
+ 			_as_ww, _as_fwt, g_swf_version, _as_lm, _as_rm, _as_ind, _as_align, _as_ls);
+ 		th_twips = ng_computeTextHeight(_as_fid, _as_fh, _as_ld, _as_utf8, _as_len,
+@@ -65810,6 +66341,7 @@ static __attribute__((noinline)) int computeScrollProperty(
+ 	if (is_maxhscroll) {
+ 		// maxhscroll = max(0, textWidth - visible_width_px)
+ 		// visible_width_px = field_width - 2*gutter(2px) = field_width - 4
++		utf8_len = tf_drop_missing_runs(mc, utf8, utf8_len);
+ 		int text_w = ng_computeTextWidth(font_id, font_height, utf8, utf8_len,
+ 			0, 0, g_swf_version, 0, 0, 0, 0, ls_twips) / 20; // non-wrap to get full text width (twips→px)
+ 		int visible_w = (int)mc->width - 4; // subtract 2*gutter (2px each side)
+@@ -78560,6 +79092,8 @@ static int callStringPrimitiveMethod(SWFAppContext* app_context, char* str_buffe
+ {
+ 	(void)str_buffer;
+ 	int slen = (int)str_len; // UTF-16 code unit count
++	// SWF 5 and below map the case of ASCII letters only (gnash ASnative.as:217, FP32).
++	const int byte_strings = EFFECTIVE_SWF_VERSION() <= 5;
+ 	method_name = swf6CanonBuiltinName(method_name, method_name_len, k_swf6_string_methods); // s27 item 6
+ 
+ 	// toUpperCase() - no arguments
+@@ -78571,7 +79105,7 @@ static int callStringPrimitiveMethod(SWFAppContext* app_context, char* str_buffe
+ 			uint16_t c = str_value[i];
+ 			if (c >= 'a' && c <= 'z') {
+ 				result[i] = c - ('a' - 'A');
+-			} else if (c > 0x7F) {
++			} else if (c > 0x7F && !byte_strings) {
+ 				// Binary search in lower-to-upper table
+ 				int lo = 0, hi = CASE_MAP_LOWER_TO_UPPER_COUNT - 1;
+ 				uint16_t mapped = c;
+@@ -78599,7 +79133,7 @@ static int callStringPrimitiveMethod(SWFAppContext* app_context, char* str_buffe
+ 			uint16_t c = str_value[i];
+ 			if (c >= 'A' && c <= 'Z') {
+ 				result[i] = c + ('a' - 'A');
+-			} else if (c > 0x7F) {
++			} else if (c > 0x7F && !byte_strings) {
+ 				// Binary search in upper-to-lower table
+ 				int lo = 0, hi = CASE_MAP_UPPER_TO_LOWER_COUNT - 1;
+ 				uint16_t mapped = c;
+@@ -78666,6 +79200,8 @@ static int callStringPrimitiveMethod(SWFAppContext* app_context, char* str_buffe
+ 		{
+ 			// Return UTF-16 code unit value
+ 			float code = (float)str_value[index];
++			if (EFFECTIVE_SWF_VERSION() <= 5 && cp1252_from_unit(str_value[index]) >= 0)
++				code = (float) cp1252_from_unit(str_value[index]);
+ 			PUSH(ACTION_STACK_VALUE_F32, VAL(u32, &code));
+ 		}
+ 		return 1;
+diff --git a/SWFModernRuntime/src/libswf/ng_shared.c b/SWFModernRuntime/src/libswf/ng_shared.c
+index 43f8c63a..07655223 100644
+--- a/SWFModernRuntime/src/libswf/ng_shared.c
++++ b/SWFModernRuntime/src/libswf/ng_shared.c
+@@ -892,7 +892,8 @@ int ng_findEmbeddedFontId(const char* name, int bold, int italic, u16* out_id)
+ // Flash 32 measured on both sides: a SWF 8 movie finds only the exact
+ // (name, bold, italic) face (fonts/embed_name_font_info_brute_force, d_*), a
+ // SWF 15 AVM1 movie finds a regular face for a bold request
+-// (fonts/embed_name_lookup). Where between 9 and 15 it switches is unmeasured.
++// (fonts/embed_name_lookup); the same movie at every version in between
++// switches exactly at 9.
+ #define NG_EMBED_STYLE_FALLBACK_MIN_SWF 9
+ 
+ int ng_embeddedFontStyleMissing(const char* name, int bold, int italic)
+@@ -3038,6 +3039,54 @@ static u32 ng_rebase_style_word(u32 style_type, u32 style_index,
+ 	return (hi << 16) | lo;
+ }
+ 
++// Styles of the static-text records, sorted by text_start (AVM1 TextSnapshot).
++static NgTextRecord* ng_text_records = NULL;
++static size_t ng_text_record_count = 0;
++static size_t ng_text_record_cap = 0;
++
++// Number of records that start at or before text_index.
++static size_t ng_text_records_upto(u32 text_index)
++{
++	size_t lo = 0, hi = ng_text_record_count;
++	while (lo < hi) {
++		size_t mid = lo + (hi - lo) / 2;
++		if (ng_text_records[mid].text_start <= text_index) lo = mid + 1; else hi = mid;
++	}
++	return lo;
++}
++
++const NgTextRecord* ng_findTextRecord(u32 text_index)
++{
++	size_t n = ng_text_records_upto(text_index);
++	if (n == 0) return NULL;
++	const NgTextRecord* r = &ng_text_records[n - 1];
++	return text_index - r->text_start < r->count ? r : NULL;
++}
++
++void tagTextRecordStyle(size_t text_start, size_t count, u16 font_id, u16 height, u32 color,
++    double a, double b, double c, double d)
++{
++	u32 start = (u32) text_start + ng_movieTextBase(g_current_movie_id);
++	size_t at = ng_text_records_upto(start);
++	// Idempotent: a movie whose define tags run again updates its records.
++	if (at > 0 && ng_text_records[at - 1].text_start == start) {
++		at--;
++	} else {
++		if (ng_text_record_count >= ng_text_record_cap
++		    && !ng_table_grow((void**)&ng_text_records, &ng_text_record_cap, sizeof(*ng_text_records), 64)) return;
++		memmove(&ng_text_records[at + 1], &ng_text_records[at],
++		        (ng_text_record_count - at) * sizeof(*ng_text_records));
++		ng_text_record_count++;
++	}
++	NgTextRecord* r = &ng_text_records[at];
++	r->text_start = start;
++	r->count = (u32) count;
++	r->font_id = font_id;
++	r->height = height;
++	r->color = color;
++	r->m[0] = a; r->m[1] = b; r->m[2] = c; r->m[3] = d;
++}
++
+ void ng_buildMovieRenderTables(SWFAppContext* app_context)
+ {
+ 	if (g_ng_render_tables_built) return;
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index a8609cab..dbf10cf2 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -8939,7 +8939,8 @@ static int tf_soft_wrap_breaks(const TextFieldGlyphInfo* info, size_t** out)
+ 		float a = 0.0f;
+ 		if (cp != '\n' && cp != '\r') {
+ 			int fi = base_fi;
+-			if (fid) { int f2 = ng_find_font_with_metrics(fid); if (f2 >= 0) fi = f2; }
++			if (fid == TF_RUN_FONT_NONE) fi = -1;
++			else if (fid) { int f2 = ng_find_font_with_metrics(fid); if (f2 >= 0) fi = f2; }
+ 			s16 asc, dsc; int em = 1024;
+ 			if (fi >= 0 && ng_font_get_metrics(fi, &asc, &dsc, &em) && em) {
+ 				int gi = ng_font_find_glyph(fi, cp);
+@@ -9568,6 +9569,7 @@ static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void*
+ 				continue;
+ 			}
+ 
++			if (cur_fid == TF_RUN_FONT_NONE) continue;
+ 			TF_RESOLVE_RUN_FONT(cur_fid);
+ 			int glyph_idx = ng_font_find_glyph(run_font_idx, cp);
+ 			if (glyph_idx < 0) continue;
+@@ -9932,6 +9934,7 @@ static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void*
+ 			continue;
+ 		}
+ 
++		if (cur_fid == TF_RUN_FONT_NONE) continue;
+ 		TF_RESOLVE_RUN_FONT(cur_fid);
+ 		int glyph_idx = ng_font_find_glyph(run_font_idx, cp);
+ 		if (glyph_idx < 0) continue; // missing glyph — skip
+diff --git a/SWFModernRuntime/src/utils.c b/SWFModernRuntime/src/utils.c
+index c612d4ae..69f06729 100644
+--- a/SWFModernRuntime/src/utils.c
++++ b/SWFModernRuntime/src/utils.c
+@@ -1855,6 +1855,38 @@ static int is_strict_utf8(const unsigned char* p, int n)
+ 	return 1;
+ }
+ 
++int utf8_is_valid(const unsigned char* p, int n)
++{
++	return is_strict_utf8(p, n);
++}
++
++uint16_t cp1252_to_unit(unsigned char b)
++{
++	return (b >= 0x80 && b <= 0x9F) ? cp1252_80_9f[b - 0x80] : (uint16_t) b;
++}
++
++int cp1252_from_unit(uint16_t u)
++{
++	if (u < 0x80 || (u >= 0xA0 && u <= 0xFF)) return u;
++	for (int i = 0; i < 32; i++)
++		if (cp1252_80_9f[i] == u) return 0x80 + i;
++	return -1;
++}
++
++char* swf5_loaded_text_to_utf8(const unsigned char* body, int len, int* out_len)
++{
++	int n = 0;
++	char* once = legacy_charset_to_utf8(body, len, LEGACY_CS_WINDOWS_1252, &n);
++	if (once == NULL || n == len || !is_strict_utf8(body, len))
++	{
++		if (out_len != NULL) *out_len = n;
++		return once;
++	}
++	char* twice = legacy_charset_to_utf8((const unsigned char*) once, n, LEGACY_CS_WINDOWS_1252, out_len);
++	free(once);
++	return twice;
++}
++
+ // A stream counts as Shift-JIS only if the WHOLE of it decodes and it holds at
+ // least one real double-byte sequence. Without that second condition plain
+ // Latin-1 text would qualify (0xA1..0xDF are single halfwidth-katakana bytes in
+diff --git a/SWFRecomp/src/swf.cpp b/SWFRecomp/src/swf.cpp
+index 01d60c33..e6623805 100644
+--- a/SWFRecomp/src/swf.cpp
++++ b/SWFRecomp/src/swf.cpp
+@@ -3665,6 +3665,13 @@ namespace SWFRecomp
+ 				// top of earlier text instead of continuing the line.
+ 				MATRIX temp_matrix = matrix;
+ 
++				// A TEXTRECORD without a font or colour keeps the previous one's.
++				u16 font_id = 0;
++				u16 text_height = 0;
++				u8 r = 0;
++				u8 g = 0;
++				u8 b = 0;
++
+ 				size_t text_record_count = 0;
+ 				while (true)
+ 				{
+@@ -3744,13 +3751,8 @@ namespace SWFRecomp
+ 
+ 					size_t current_field = 0;
+ 
+-					u16 font_id;
+-					u8 r;
+-					u8 g;
+-					u8 b;
+ 					s16 x_offset;
+ 					s16 y_offset;
+-					u16 text_height;
+ 
+ 					u32 cxform_id = 0;
+ 
+@@ -3919,6 +3921,24 @@ namespace SWFRecomp
+ 							 << to_string(text_bounds_ymin) << ", "
+ 							 << to_string(text_bounds_ymax)
+ 							 << ");";
++
++					// Per-record style for TextSnapshot.getTextRunInfo.
++					if (text_size > 0)
++					{
++						char record_info[256];
++						snprintf(record_info, sizeof(record_info),
++							"%u, 0x%02X%02X%02X, %.17g, %.17g, %.17g, %.17g",
++							(unsigned) text_height, r, g, b,
++							(double) matrix.scale_x, (double) matrix.rotateskew_0,
++							(double) matrix.rotateskew_1, (double) matrix.scale_y);
++						tag_init << endl
++								 << "\t" << "tagTextRecordStyle("
++								 << to_string(text_start) << ", "
++								 << to_string(text_size) << ", "
++								 << charId(font_id) << ", "
++								 << record_info
++								 << ");";
++					}
+ 				}
+ 
+ 				break;
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v15/output.txt b/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v15/output.txt
+new file mode 100644
+index 00000000..d16af256
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v15/output.txt
+@@ -0,0 +1,17 @@
++Reg: 62
++Reg bold: 62
++Bld: 62
++Bld bold: 62
++IIII: 62
++<b>IIII</b>: 62
++<b>II</b>II: 62
++II<b>II</b>: 62
++range before: 62
++range 0-2 bold: 62
++whole before: 62
++whole bold: 62
++tag Bld plain: 62
++tag Bld html: 62
++tag Bld html, set again: 62
++tag Bld, format without bold: 62
++tag Reg html bold: 62
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v15/test.swf b/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v15/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..5205bc4109e29b1968f1fa8bc1f25bb39205643b
+GIT binary patch
+literal 3190
+zcmbuBJ8#oa6vvO_CYM0e7HGxLsx=)tprEGd1PY<zQB(=FQb8(WK~8d$xJql37+RRh
+zfW(4?7(6lY8DL{zWM*V$;IZ%x!uiK`;<&c!v>Bpv?|JzA&V8J_w*6q@d5-9S)L%pw
+z-w@3ybmu(r?{=!&?G|zh9V+UUY$!BFQ#3iPzyJ6m+qm-O=Z_DcCuv<%zp<^RKB^U`
+zC*fAerRbHS-fGp7dQ`J%YSR2FDS3LmoT7IMhv_1g^IPX1RkN9a(Mp8TPFDDglp~Q!
+zl`?{rmMUd>n_2v=rfC-7on;LFs2Q3gCHJ*c#PF{wFq}W^tk6yM?l~g+GKo3PNdVcA
+zkYP_EokWHQwjg@aHcg9WZ7yTAEp<yiln2(DAzL-tx@4=wwzKv)k=(7w+M2m%bttWD
+z+A}1k5RZ#ZA_b}EXSR2Bi&pJ42^7Zjzd+QH)`r~o84aTIl3M&xqF(Vfkrju%uJzp+
+z2L{_l&1%xdy~Sa+5`TzY_zx0QMqsO)fbG70hCgC*eNYD<D1t?ULK_6-F@tId=F-9{
+zp7t?7!6_h7bp+aKEG-{`V^$LW(SXnf0Xb0)>$1Thp6viwpc0UX^GUo*YbRifTuB6r
+z28A{V%3}uguOzJEX>EXlQ$Qj)0<8?C<--aEZ_lQ++v;skcdF=2;q(!e>U@f|x?Ytx
+z7I^zDXdUAvi^al%d*MJ|rcDIGiFB6_q2qx*fdwc664gflsz(7q5dgx}wS+*vOSH7)
+zaZPXy2A8Xghp6#*-$4d20g3qDOT0T9QFu@U@GvzJ9y$d2L=exJckvK49`7H>045-D
+zYf6sSjKYH=fQPB1cueJ>RmwwnzIhi9QRDH(xgR-rkjNMT&j`g!-T~nseVsrXyiWLW
+z($@DHQme?i*_JLOERR6Or!joRopmnwUK!B2_;%>^SOn%n!7X~YKXcMf8ilJx|J@dv
+z$k2Nu->)_#+8LqRJDkjE-W%|bt~RtG)!uKKtw6P5d8%sro(6~&R$%6IzdU#XgnpM_
+zXO`a3&|{vqbYl-YVvJX8IV?%uJ)SWdfoEF`vqcan*ax;whj8CvGsAK68gCFyZ}>hR
+z8q(X5$2=&!^dr{FQwJAI>nD}h_-ycVQ`<MJruoe3?@-V6$m&fyzIby1cF18Rq&l?9
+Gd-p$r;nHIO
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v15/test.toml b/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v15/test.toml
+new file mode 100644
+index 00000000..cf612396
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v15/test.toml
+@@ -0,0 +1 @@
++num_ticks = 1
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v8/avm1asm.py b/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v8/avm1asm.py
+new file mode 100644
+index 00000000..3e9c9b49
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v8/avm1asm.py
+@@ -0,0 +1,192 @@
++"""Tiny AVM1 / SWF assembler shared by the s26 w1-avm1-dispatch-scope fixtures.
++
++Every helper returns raw bytes. Stdlib only. Names follow the SWF spec.
++"""
++import struct
++
++
++def tag(code, data):
++    if len(data) < 63 and code not in (20, 21, 35, 36):
++        return struct.pack('<H', (code << 6) | len(data)) + data
++    return struct.pack('<HI', (code << 6) | 0x3f, len(data)) + data
++
++
++def s(x):
++    return x.encode('utf-8') + b'\0'
++
++
++class Reg:
++    def __init__(self, n):
++        self.n = n
++
++
++UNDEF = object()
++NULL = object()
++
++
++def push(*items):
++    b = b''
++    for it in items:
++        if isinstance(it, Reg):
++            b += b'\x04' + bytes([it.n])
++        elif it is UNDEF:
++            b += b'\x03'
++        elif it is NULL:
++            b += b'\x02'
++        elif isinstance(it, bool):
++            b += b'\x05' + bytes([1 if it else 0])
++        elif isinstance(it, str):
++            b += b'\x00' + s(it)
++        elif isinstance(it, int):
++            b += b'\x07' + struct.pack('<i', it)
++        elif isinstance(it, float):
++            b += b'\x06' + struct.pack('<d', it)[4:] + struct.pack('<d', it)[:4]
++        else:
++            raise TypeError(it)
++    return b'\x96' + struct.pack('<H', len(b)) + b
++
++
++def op(code, payload=b''):
++    if code >= 0x80:
++        return bytes([code]) + struct.pack('<H', len(payload)) + payload
++    return bytes([code])
++
++
++GETVAR = op(0x1c)
++SETVAR = op(0x1d)
++GETMEM = op(0x4e)
++SETMEM = op(0x4f)
++ADD2 = op(0x47)
++TRACE = op(0x26)
++STOP = op(0x07)
++POP = op(0x17)
++CALLM = op(0x52)
++CALLF = op(0x3d)
++TYPEOF = op(0x44)
++INITOBJ = op(0x43)
++DEFLOCAL = op(0x3c)
++RETURN = op(0x3e)
++NEWOBJ = op(0x40)
++EQ2 = op(0x49)
++
++
++def settarget(name):
++    return op(0x8b, s(name))
++
++
++def with_block(body):
++    return op(0x94, struct.pack('<H', len(body))) + body
++
++
++PRELOAD_THIS = 0x0001
++SUPPRESS_THIS = 0x0002
++PRELOAD_ARGUMENTS = 0x0004
++
++
++def deffunc2(name, params, body, nregs=4, flags=0, first_param_reg=1):
++    """DefineFunction2; params in registers first_param_reg.. (0 = by name).
++    flags: PRELOAD_THIS puts this in r1, so pass first_param_reg=2."""
++    p = s(name) + struct.pack('<HBH', len(params), nregs, flags)
++    for i, pn in enumerate(params):
++        p += bytes([(i + first_param_reg) if first_param_reg else 0]) + s(pn)
++    p += struct.pack('<H', len(body))
++    return op(0x8e, p) + body
++
++
++def deffunc1(name, params, body):
++    p = s(name) + struct.pack('<H', len(params))
++    for pn in params:
++        p += s(pn)
++    p += struct.pack('<H', len(body))
++    return op(0x9b, p) + body
++
++
++def get(path):
++    """Push the value at a dotted path: a.b.c -> GetVariable a, GetMember b, c."""
++    parts = path.split('.')
++    code = push(parts[0]) + GETVAR
++    for q in parts[1:]:
++        code += push(q) + GETMEM
++    return code
++
++
++def callm(target, meth, *args, keep=False):
++    """target.meth(args) via CallMethod; pops the result unless keep."""
++    code = push(*reversed(args)) if args else b''
++    code += push(len(args)) + get(target) + push(meth) + CALLM
++    return code if keep else code + POP
++
++
++def callf(name, *args, keep=False):
++    """bare name(args) via CallFunction; pops the result unless keep."""
++    code = push(*reversed(args)) if args else b''
++    code += push(len(args), name) + CALLF
++    return code if keep else code + POP
++
++
++def trace_concat(*parts):
++    """trace(p0 + p1 + ...): str parts are literals, bytes parts are code that
++    leaves one value on the stack."""
++    code = b''
++    first = True
++    for p in parts:
++        code += push(p) if isinstance(p, str) else p
++        if not first:
++            code += ADD2
++        first = False
++    return code + TRACE
++
++
++def typeof_(path):
++    return get(path) + TYPEOF
++
++
++def doaction(a):
++    return tag(12, a + b'\0')
++
++
++def place(depth, cid, name, x=0, y=0):
++    flags = 0x02 | 0x20
++    data = struct.pack('<HH', depth, cid)
++    if x or y:
++        flags |= 0x04
++        data += matrix_translate(x, y)
++    return tag(26, bytes([flags]) + data + s(name))
++
++
++def matrix_translate(x, y):
++    tx, ty = int(x * 20), int(y * 20)
++    nb = max(abs(tx).bit_length(), abs(ty).bit_length()) + 1
++    bits = '0' + '0' + '{:05b}'.format(nb)
++    for v in (tx, ty):
++        bits += format(v & ((1 << nb) - 1), '0{}b'.format(nb))
++    bits += '0' * ((8 - len(bits) % 8) % 8)
++    return int(bits, 2).to_bytes(len(bits) // 8, 'big')
++
++
++SHOW = tag(1, b'')
++
++
++def sprite(cid, frames):
++    body = b''.join(f + SHOW for f in frames) + tag(0, b'')
++    return tag(39, struct.pack('<HH', cid, len(frames)) + body)
++
++
++def export(cid, name):
++    return tag(56, struct.pack('<HH', 1, cid) + s(name))
++
++
++def rect(xmin, xmax, ymin, ymax):
++    vals = (xmin, xmax, ymin, ymax)
++    nb = max(max(abs(v).bit_length() for v in vals) + 1, 1)
++    bits = '{:05b}'.format(nb) + ''.join(format(v & ((1 << nb) - 1), '0{}b'.format(nb)) for v in vals)
++    bits += '0' * ((8 - len(bits) % 8) % 8)
++    return int(bits, 2).to_bytes(len(bits) // 8, 'big')
++
++
++def swf(version, defs, root_frames, w=400, h=300, fps=30, as3=False):
++    body = (tag(69, struct.pack('<I', 0x08 if as3 else 0)) + tag(9, b'\xff\xff\xff') + defs
++            + b''.join(f + SHOW for f in root_frames) + tag(0, b''))
++    hdr_rest = rect(0, w * 20, 0, h * 20) + struct.pack('<HH', fps << 8, len(root_frames))
++    total = 8 + len(hdr_rest) + len(body)
++    return b'FWS' + bytes([version]) + struct.pack('<I', total) + hdr_rest + body
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v8/create_test_swf.py b/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v8/create_test_swf.py
+new file mode 100644
+index 00000000..ff69689b
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v8/create_test_swf.py
+@@ -0,0 +1,90 @@
++#!/usr/bin/env python3
++"""avm1_embed_font_style_swf8: which text an embedFonts field shows when the SWF
++embeds a face only in ANOTHER style (SWF 8 and below: exact style, no fallback).
++
++fonts/embed_name_font_info_brute_force pins fields in ONE style. This probe pins the
++mixed cases: a <b> run inside regular text, a ranged setTextFormat, and a tag field
++whose own face is bold only. One DefineFont2 glyph "I" (advance 800/1024), size 20.
++"Reg" is embedded regular only, "Bld" bold only.
++Usage: create_test_swf.py <out.swf> [swf version, default 8]
++"""
++import os
++import struct
++import sys
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import avm1asm as A  # noqa
++
++
++def rect(*v): return A.rect(*v)
++
++
++def font2(fid, name, bold):
++    # square glyph, 100..400 x -700..0
++    bits = '0001' '0000' '0' '0' '0' '1' '0' '1'
++    nb = 11
++    f = lambda v, n: format(v & ((1 << n) - 1), '0%db' % n)
++    bits += f(nb, 5) + f(100, nb) + f(-700, nb) + '1'
++    for dx, dy in ((300, 0), (0, 700), (-300, 0), (0, -700)):
++        bits += '11' + f(nb - 2, 4) + '0' + ('0' + f(dx, nb) if dx else '1' + f(dy, nb))
++    bits += '000000'
++    bits += '0' * (-len(bits) % 8)
++    glyph = int(bits, 2).to_bytes(len(bits) // 8, 'big')
++    b = struct.pack('<HBBB', fid, 0x80 | bold, 1, len(name)) + name.encode()
++    b += struct.pack('<HHH', 1, 4, 4 + len(glyph)) + glyph + b'I'
++    b += struct.pack('<HHhh', 800, 200, 0, 800) + rect(100, 400, -700, 0) + struct.pack('<H', 0)
++    return A.tag(48, b)
++
++
++def edittext(cid, fid, html, text):
++    b = struct.pack('<H', cid) + rect(0, 4000, 0, 600)
++    b += bytes([0x80 | 0x04 | 0x01, 0x01 | 0x10 | 0x20 | (0x02 if html else 0)])
++    b += struct.pack('<HH', fid, 400) + b'\0\0\0\xff' + bytes([0]) + struct.pack('<HHHh', 0, 0, 0, 0)
++    return A.tag(37, b + A.s('') + A.s(text))
++
++
++def setm(t, k, v): return A.get(t) + A.push(k, v) + A.SETMEM
++
++
++def fmt(name, bold=None):
++    c = A.push(20, name, 2, 'TextFormat') + A.NEWOBJ
++    return c if bold is None else c + A.op(0x4c) + A.push('bold', bold) + A.SETMEM
++
++
++def with_fmt(t, meth, f, *pre):
++    return f + (A.push(*reversed(pre)) if pre else b'') + A.push(len(pre) + 1) + A.get(t) + A.push(meth) + A.CALLM + A.POP
++
++
++y = [0]
++
++
++def field(n):
++    y[0] += 30
++    return (A.push(30, 200, y[0], 0, y[0], n, 6) + A.get('_root') + A.push('createTextField') + A.CALLM + A.POP
++            + setm(n, 'embedFonts', True))
++
++
++def show(label, t): return A.trace_concat(label + ': ', A.get(t + '.textWidth'))
++
++
++def html(n, h): return field(n) + setm(n, 'html', True) + setm(n, 'htmlText', '<font face="Reg" size="20">' + h + '</font>') + show(h, n)
++
++
++def plain(n, name, bold, label):
++    return field(n) + with_fmt(n, 'setNewTextFormat', fmt(name, bold)) + setm(n, 'text', 'IIII') + show(label, n)
++
++
++sc = (plain('a', 'Reg', None, 'Reg') + plain('b', 'Reg', True, 'Reg bold')
++      + plain('c', 'Bld', None, 'Bld') + plain('d', 'Bld', True, 'Bld bold')
++      + html('e', 'IIII') + html('f', '<b>IIII</b>') + html('g', '<b>II</b>II') + html('h', 'II<b>II</b>')
++      + plain('i', 'Reg', None, 'range before') + with_fmt('i', 'setTextFormat', fmt('Reg', True), 0, 2)
++      + show('range 0-2 bold', 'i')
++      + plain('j', 'Reg', None, 'whole before') + with_fmt('j', 'setTextFormat', fmt('Reg', True))
++      + show('whole bold', 'j')
++      + show('tag Bld plain', 's1') + show('tag Bld html', 's2')
++      + setm('s2', 'htmlText', 'IIII') + show('tag Bld html, set again', 's2')
++      + with_fmt('s1', 'setNewTextFormat', fmt('Bld')) + setm('s1', 'text', 'IIII') + show('tag Bld, format without bold', 's1')
++      + show('tag Reg html bold', 's3'))
++defs = (font2(1, 'Reg', 0) + font2(2, 'Bld', 1) + edittext(5, 2, 0, 'IIII') + edittext(6, 2, 1, 'IIII')
++        + edittext(7, 1, 1, '<b>IIII</b>'))
++fr = A.place(1001, 5, 's1', 0, 400) + A.place(1002, 6, 's2', 0, 430) + A.place(1003, 7, 's3', 0, 460) + A.doaction(sc)
++open(sys.argv[1], 'wb').write(A.swf(int(sys.argv[2]) if len(sys.argv) > 2 else 8, defs, [fr], 400, 500))
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v8/output.txt b/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v8/output.txt
+new file mode 100644
+index 00000000..e38e3f09
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v8/output.txt
+@@ -0,0 +1,17 @@
++Reg: 62
++Reg bold: 0
++Bld: 0
++Bld bold: 62
++IIII: 62
++<b>IIII</b>: 0
++<b>II</b>II: 31
++II<b>II</b>: 31
++range before: 62
++range 0-2 bold: 31
++whole before: 62
++whole bold: 0
++tag Bld plain: 62
++tag Bld html: 0
++tag Bld html, set again: 0
++tag Bld, format without bold: 62
++tag Reg html bold: 0
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v8/test.swf b/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v8/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a6d3a6a7b973edb4fd53047584290a2e24f29fd
+GIT binary patch
+literal 3190
+zcmbuBJ8#oa6vvO_Cbxm86llfJsx=)tprEGd1PY<zQB(=FQb8(WK~8d$xJql37+RRh
+zfW(4?7(6lY8DL{zWM*V$;IZ%x!uiK`V!O7Rv>Bpv?|JzA&V8J_w*6rId5-9S)L%pw
+z-w@3ybmu(r?{=!&?G|zh9V+UUY$!BFQ#3iPzyJ6m+qm-O=Z_DcCuv<%zp<^RKB^U`
+zC*fAerRbHS-fGo`^{8gk)TH@UQu6eAIYsXj4%0;}=eN#3s%A3-qm>w=oviQ~DMuoe
+zDrE#KEmg|&HnaF!P17vEJIfgUQ8P40O73f?h~ZyVU^su+S)rTi-LpjYWfF6olK`?K
+zA;X?TI*AMqY(ey-ZJHL%+FZtJTk4j4C=aYPL$+$Pb;(wVZD;KXBDq_UwKa3k>QGwQ
+zv}Z_6As!c-L<&;R&us7N7OmQ85-5!4e}SkYtqr;FGa5waCAIjYM7`o|A}bDiUF*9u
+z4h*)9n$@I@dy7G~5`TzY_zx0QMqsO)fbG6L&L1(kKB$8a6v5&_p$&ubm_aoJb7^6f
+zO#2w1;1rOkIs$Dqk(Lj^F)IoGctB{wfSf3Yb=hE$%ys}QPzgxH`3${FYbRifT}cFs
+z2Zc5a%3}uguOzIJX>EXlQ$Qj)0<Das<--aEZ_lQ++v;skcdF=2;q(!e>U@f|x?Ytx
+z7I^zDXdUAvi^al%d*MJ|rcDIGiFB6_p_73=fdwc664gfls>cCA5dy;0wIP9gmuP9p
+z<2uJR7+kI{9-=1WeFqu91SH~nZ|L3Gh{J;-gomk-@X#U9C&GBnyo-mZ$$0-j1~37M
+zThs7(%{V+LLU@=O7LTbMv`RUE=bLx&5H%TZg8Pw!2Z@Xk@Qg^j;X5Gw<F6BF!`BHv
+zPTKljLuwUSH`~&Mgyj*)<TQd;+!^PB@09_ai*JWsk40cU6x^bN{h5<?(kNUl`tP>L
+zL;~-Pe81X|XlI0K?{G4wd2hf!zS_`6RC~W^wnEj0<*BOedm12CRDqe({qo=m5cyqx
+zomqNALyvjd(v3arh%sKV<)|ci_jtx=1fFd%$`(POU?12z9m0Kw%>?7*HQpea-tc`s
+zGNiX7k9kmd>Bp><rw%Wc)=w(0@!8<#rnYZbP4k)6-=UuCk=2`aeDUT2Y`|e9qB^w7
+Gd-p#pywY3%
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v8/test.toml b/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v8/test.toml
+new file mode 100644
+index 00000000..cf612396
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_embed_mixed_style_v8/test.toml
+@@ -0,0 +1 @@
++num_ticks = 1
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_embed_smalltext_textwidth_v6/make_variants.py b/ruffle-tests/tests/swfs/regression/avm1_embed_smalltext_textwidth_v6/make_variants.py
+new file mode 100644
+index 00000000..4675b372
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_embed_smalltext_textwidth_v6/make_variants.py
+@@ -0,0 +1,9 @@
++#!/usr/bin/env python3
++"""Rebuild the header-version variants for the Flash requests in w1-fonts-embed-report.md.
++Only byte 3 (the SWF version) of the source SWF changes.
++Usage: make_variants.py <src.swf> <out dir> <prefix> <version>...
++"""
++import sys
++d = open(sys.argv[1], 'rb').read()
++for v in sys.argv[4:]:
++    open('%s/%s_v%s.swf' % (sys.argv[2], sys.argv[3], v), 'wb').write(d[:3] + bytes([int(v)]) + d[4:])
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_embed_smalltext_textwidth_v6/output.txt b/ruffle-tests/tests/swfs/regression/avm1_embed_smalltext_textwidth_v6/output.txt
+new file mode 100644
+index 00000000..b7614ec9
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_embed_smalltext_textwidth_v6/output.txt
+@@ -0,0 +1,87 @@
++PASSED: tf1._width  ==  84 [EmbeddedFontTest.c:225]
++PASSED: tf1._height  ==  20 [EmbeddedFontTest.c:226]
++PASSED: tf1._x  ==  48 [EmbeddedFontTest.c:227]
++PASSED: tf1._y  ==  28 [EmbeddedFontTest.c:228]
++PASSED: tf1.textHeight  ==  23 [EmbeddedFontTest.c:229]
++46
++PASSED: tf1.textWidth >= 44 && tf1.textWidth <= 48 [EmbeddedFontTest.c:232]
++PASSED: tf2._width  ==  84 [EmbeddedFontTest.c:234]
++PASSED: tf2._height  ==  20 [EmbeddedFontTest.c:235]
++PASSED: tf2._x  ==  48 [EmbeddedFontTest.c:236]
++PASSED: tf2._y  ==  58 [EmbeddedFontTest.c:237]
++PASSED: tf2.textHeight  ==  23 [EmbeddedFontTest.c:238]
++75
++FAILED: tf2.textWidth >= 76 && tf2.textWidth <= 80 [EmbeddedFontTest.c:241] 
++PASSED: tf3._width  ==  1344 [EmbeddedFontTest.c:243]
++PASSED: tf3._height  ==  20 [EmbeddedFontTest.c:244]
++PASSED: tf3._x  ==  18 [EmbeddedFontTest.c:245]
++PASSED: tf3._y  ==  88 [EmbeddedFontTest.c:246]
++PASSED: tf3.textHeight  ==  23 [EmbeddedFontTest.c:247]
++214
++FAILED: tf3.textWidth >= 225 && tf3.textWidth <= 235 [EmbeddedFontTest.c:250] 
++PASSED: tf4._width  ==  1344 [EmbeddedFontTest.c:252]
++PASSED: tf4._height  ==  20 [EmbeddedFontTest.c:253]
++PASSED: tf4._x  ==  18 [EmbeddedFontTest.c:254]
++PASSED: tf4._y  ==  118 [EmbeddedFontTest.c:255]
++PASSED: tf4.textHeight  ==  23 [EmbeddedFontTest.c:256]
++148
++FAILED: tf4.textWidth >= 153 && tf4.textWidth <= 159 [EmbeddedFontTest.c:259] 
++PASSED: tf5._width  ==  1344 [EmbeddedFontTest.c:261]
++PASSED: tf5._height  ==  20 [EmbeddedFontTest.c:262]
++PASSED: tf5._x  ==  18 [EmbeddedFontTest.c:263]
++PASSED: tf5._y  ==  148 [EmbeddedFontTest.c:264]
++PASSED: tf5.textHeight  ==  23 [EmbeddedFontTest.c:265]
++176
++FAILED: tf5.textWidth >= 183 && tf5.textWidth <= 189 [EmbeddedFontTest.c:268] 
++PASSED: tf6._width  ==  1344 [EmbeddedFontTest.c:270]
++PASSED: tf6._height  ==  20 [EmbeddedFontTest.c:271]
++PASSED: tf6._x  ==  18 [EmbeddedFontTest.c:272]
++PASSED: tf6._y  ==  178 [EmbeddedFontTest.c:273]
++PASSED: tf6.textHeight  ==  23 [EmbeddedFontTest.c:274]
++181
++FAILED: tf6.textWidth >= 189 && tf6.textWidth <= 199 [EmbeddedFontTest.c:277] 
++PASSED: tf7._width  ==  1344 [EmbeddedFontTest.c:279]
++PASSED: tf7._height  ==  20 [EmbeddedFontTest.c:280]
++PASSED: tf7._x  ==  18 [EmbeddedFontTest.c:281]
++PASSED: tf7._y  ==  208 [EmbeddedFontTest.c:282]
++PASSED: tf7.textHeight  ==  23 [EmbeddedFontTest.c:283]
++237
++FAILED: tf7.textWidth >= 240 && tf7.textWidth <= 254 [EmbeddedFontTest.c:286] 
++PASSED: tf8._width  ==  672 [EmbeddedFontTest.c:288]
++PASSED: tf8._height  ==  20 [EmbeddedFontTest.c:289]
++PASSED: tf8._x  ==  34 [EmbeddedFontTest.c:290]
++PASSED: tf8._y  ==  238 [EmbeddedFontTest.c:291]
++PASSED: tf8.textHeight  ==  23 [EmbeddedFontTest.c:292]
++206
++FAILED: tf8.textWidth >= 217 && tf8.textWidth <= 227 [EmbeddedFontTest.c:295] 
++PASSED: tf9._width  ==  672 [EmbeddedFontTest.c:297]
++PASSED: tf9._height  ==  20 [EmbeddedFontTest.c:298]
++PASSED: tf9._x  ==  34 [EmbeddedFontTest.c:299]
++PASSED: tf9._y  ==  268 [EmbeddedFontTest.c:300]
++PASSED: tf9.textHeight  ==  23 [EmbeddedFontTest.c:301]
++141
++FAILED: tf9.textWidth >= 144 && tf9.textWidth <= 152 [EmbeddedFontTest.c:304] 
++PASSED: tf10._width  ==  16.8 [EmbeddedFontTest.c:306]
++PASSED: tf10._height  ==  20 [EmbeddedFontTest.c:307]
++PASSED: tf10._x  ==  49.6 [EmbeddedFontTest.c:308]
++PASSED: tf10._y  ==  298 [EmbeddedFontTest.c:309]
++PASSED: tf10.textHeight  ==  23 [EmbeddedFontTest.c:310]
++107
++FAILED: tf10.textWidth >= 95 && tf10.textWidth <= 103 [EmbeddedFontTest.c:313] 
++PASSED: tf11._width  ==  84 [EmbeddedFontTest.c:316]
++PASSED: tf11._height  ==  80 [EmbeddedFontTest.c:317]
++PASSED: tf11._x  ==  48 [EmbeddedFontTest.c:318]
++PASSED: tf11._y  ==  322 [EmbeddedFontTest.c:319]
++PASSED: tf11.textHeight  ==  23 [EmbeddedFontTest.c:320]
++87
++PASSED: tf11.textWidth >= 84 && tf11.textWidth <= 88 [EmbeddedFontTest.c:323]
++PASSED: tf12._width  ==  84 [EmbeddedFontTest.c:325]
++PASSED: tf12._height  ==  160 [EmbeddedFontTest.c:326]
++PASSED: tf12._x  ==  48 [EmbeddedFontTest.c:327]
++PASSED: tf12._y  ==  404 [EmbeddedFontTest.c:328]
++PASSED: tf12.textHeight  ==  23 [EmbeddedFontTest.c:329]
++87
++PASSED: tf12.textWidth >= 84 && tf12.textWidth <= 88 [EmbeddedFontTest.c:332]
++#passed: 63
++#failed: 9
++#total tests run: 72
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_embed_smalltext_textwidth_v6/test.swf b/ruffle-tests/tests/swfs/regression/avm1_embed_smalltext_textwidth_v6/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..f86e5a70643b40ea347ac3c213621316e9a1acf4
+GIT binary patch
+literal 49963
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_embed_smalltext_textwidth_v6/test.toml b/ruffle-tests/tests/swfs/regression/avm1_embed_smalltext_textwidth_v6/test.toml
+new file mode 100644
+index 00000000..ebfdaa87
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_embed_smalltext_textwidth_v6/test.toml
+@@ -0,0 +1 @@
++num_ticks = 30

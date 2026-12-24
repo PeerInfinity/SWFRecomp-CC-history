@@ -39,10 +39,10 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | 14 | w2-init-action-order | session_018CoDi3wh9LTCr4sP6UGqDV |
 | 15 | w2-high-sample-bias | session_018CoDi7H2pH1vW4VzB6D2Ar |
 | 16 | w2-avm1-rows | session_018CoDi72f8jdJpQE6gF9Rzz; landed `c912f2536` |
-| 17 | w2-avm1-text | session_018CoDi7fj5T19PiAyWzNxAN |
+| 17 | w2-avm1-text | session_018CoDi7fj5T19PiAyWzNxAN; landed `37c72eed3` |
 | 18 | w2-avm2-display | session_018CoDi3uPF4Y2hhunECy1Ec |
 | 19 | w2-avm2-core | session_018CoDi6sGpk4SRbvQtXWaYe; landed `716d0d201` |
-| 20 | w2-avm2-text | session_018CoDi7D8up6hRniGns4eyj |
+| 20 | w2-avm2-text | session_018CoDi7D8up6hRniGns4eyj; landed `98b040a6f` |
 | 21 | w2-version-gating-land | session_018CoDi5jRWg3sBjtFbfLsab (base `a6c2271e3`) |
 
 ## Local one-task sessions
