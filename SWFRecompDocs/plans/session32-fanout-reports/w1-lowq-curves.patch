@@ -1,0 +1,1400 @@
+diff --git a/SWFModernRuntime/src/rendering/render_webgpu.c b/SWFModernRuntime/src/rendering/render_webgpu.c
+index 1915a6a4..27b22c49 100644
+--- a/SWFModernRuntime/src/rendering/render_webgpu.c
++++ b/SWFModernRuntime/src/rendering/render_webgpu.c
+@@ -5110,9 +5110,10 @@ const float* render_webgpu_stroke_snap(WebGPURenderContext* ctx, const StrokeSna
+ //      a curve is flattened into), rounds to a whole device px, ties to EVEN.
+ //   3. Row r is sampled at its top, y = r: an edge covers rows y0 <= r < y1.
+ //   4. A span covers columns rhe(x_left) .. rhe(x_right) - 1.
+-//   5. A curve is stepped from its top end: x advances one row at a time by a
+-//      slope of the curve (lqs_chain, lowq_scan_segs) and is not corrected, so
+-//      it drifts a little off the true curve, as Flash's does.
++//   5. A curve is stepped from its top end by forward differences, half a row
++//      per step on average, and drawn as the chords that reach the next row
++//      (lqs_bent). The differences leave out the second-order term, so it runs
++//      a little off the true curve, as Flash's does.
+ // The vertex shader cannot do this: it sees a tessellated fill, whose curve
+ // points and intersection points are not path points. So a draw whose range
+ // holds fill runs (fill_run_data, or a drawing-API path handed over by
+@@ -5139,6 +5140,7 @@ static LowqSpan* lqs_span = NULL;
+ static size_t lqs_span_n = 0, lqs_span_cap = 0;
+ static int lqs_y0, lqs_y1, lqs_x0, lqs_x1;   // clip, device px
+ static int lqs_fail;
++static int lqs_strip;   // height of one of Flash's 16 strips, see lqs_bent
+ 
+ static int lowq_scan_opt(const char* name, int dflt)
+ {
+@@ -5172,170 +5174,111 @@ static void lqs_add(int r, double x, int w)
+ 	c->r = r; c->x = (int) q; c->w = w;
+ }
+ 
+-// One y-monotone chain of m chords, top to bottom (rule 5). lead > 0: the row
+-// step from r to r + 1 takes the slope found at y = r + lead, and x is never
+-// put back on the curve. lead = 0: the chord active at r, see below.
+-static void lqs_chain(const double (*P)[2], int m, int w, double lead)
+-{
+-	if (!(P[m][1] > P[0][1])) return;
+-	const int end = (int) ceil(P[m][1] < lqs_y1 ? P[m][1] : (double) lqs_y1);
+-	if (P[0][1] >= end) return;
+-	#define LQS_SLOPE(k) ((P[(k) + 1][1] - P[k][1]) > 1e-9 \
+-		? (P[(k) + 1][0] - P[k][0]) / (P[(k) + 1][1] - P[k][1]) : 0.0)
+-	int r = (int) ceil(P[0][1]);
+-	int k = 0;
+-	if (m == 1 && r < lqs_y0) r = lqs_y0;
+-	while (k < m - 1 && P[k + 1][1] <= r + lead) k++;
+-	double sl = LQS_SLOPE(k);
+-	double x = lead > 0.0 ? P[0][0] : P[k][0] + sl * (r - P[k][1]);
+-	while (r < end)
+-	{
+-		if (r >= lqs_y0) lqs_add(r, x, w);
+-		r++;
+-		if (m == 1) { x = P[0][0] + sl * (r - P[0][1]); continue; }
+-		const double xr = x;   // x on row r - 1
+-		x += sl;
+-		if (lead > 0.0)
+-		{
+-			while (k < m - 1 && P[k + 1][1] <= r + lead) k++;
+-			sl = LQS_SLOPE(k);
+-			continue;
+-		}
+-		if (k == m - 1 || P[k + 1][1] > r) continue;
+-		if (k + 1 == m - 1 || P[k + 2][1] > r) { k++; sl = LQS_SLOPE(k); continue; }
+-		double y = r - 1;
+-		x = xr;
+-		while (k < m - 1 && P[k + 1][1] <= r)
+-		{
+-			k++;
+-			x += sl * (P[k][1] - y);
+-			y = P[k][1];
+-			sl = LQS_SLOPE(k);
+-		}
+-		x += sl * (r - y);
+-	}
+-	#undef LQS_SLOPE
+-}
+-
+ static void lqs_line(double x0, double y0, double x1, double y1, int w)
+ {
+-	double P[2][2] = { { x0, y0 }, { x1, y1 } };
+-	if (y1 < y0) { P[0][0] = x1; P[0][1] = y1; P[1][0] = x0; P[1][1] = y0; w = -w; }
+-	lqs_chain((const double (*)[2]) P, 1, w, 0.0);
+-}
+-
+-// Chords of a curve with second difference (ax, ay) px, p0 - 2c + p1.
+-//  - PROVED: one chord when d = |floor(ax / 2)| + |floor(ay / 2)| <= 1, i.e.
+-//    the integer test |((p0 + p1) >> 1) - c| <= 1. The signs matter: (-2, 1) is
+-//    straight, (2, -1) is not. 111 glyph curves of regression/
+-//    lowq_glyph_probe_df2 (FP32 LOW): 11 wrong rows of 517, any other count
+-//    gives 145 or more; two of the eight octants of a radius-10 circle.
+-//  - Every other fill curve and thick-stroke edge is walked row by row, see
+-//    lqs_bent. SWF_LOWQ_SCAN_WALK=0 restores the fitted chord counts below (32
+-//    with a 0.22 px lead for d < 9, else the power of two >= |a| / 1.5).
+-// lead == NULL: a thin stroke, drawn chord by chord, always by the last rule.
+-static int lowq_scan_segs(double ax, double ay, double* lead)
+-{
+-	static int force = -1;
+-	if (force < 0) force = lowq_scan_opt("SWF_LOWQ_SCAN_SEGS", 0);
+-	if (lead != NULL) *lead = 0.0;
+-	if (force > 0) return force > 64 ? 64 : force;
+-	const double d = fabs(floor(ax * 0.5)) + fabs(floor(ay * 0.5));
+-	if (d <= 1.0) return 1;
+-	if (d < 9.0 && lead != NULL) { *lead = 0.22; return 32; }
+-	const double m = sqrt(ax * ax + ay * ay) / 1.5;
+-	int n = 8;
+-	while (n < m && n < 64) n *= 2;
+-	return n;
+-}
+-
+-// A bent curve is walked down from its top end. Per row, with X = x'(t) and
+-// Y = y'(t), a = y'' / 2, ax = x'' / 2 and a look-ahead d in t:
+-//     slope = (X + ax d) / (Y + a d),  x += slope,  t += 1 / (Y + a d)
+-// and neither x nor t is ever put back on the curve. d is
+-//  - first row: the whole chord that covers the row, to the nearest 1 / (2 h)
+-//    of t, when the curve steepens (a > 0); none when it flattens (a < 0);
+-//  - later rows (and a = 0): half that chord; on rows 1 to 3 of a curve that
+-//    starts flat, rounded down to a multiple of 1 / (2 h).
+-// Flash Player 32, LOW: 52 wrong rows of 3300 on the 132 bent curves
+-// of regression/lowq_curve_probe and 118 of 2777 on the glyph curves of
+-// lowq_glyph_probe_df2; the fitted chord counts give 299 and 152. Not
+-// used to find it: visual/simple_shapes/heavy_tesselation 6344 -> 3199 px,
+-// avm2/displayobject_mask 8 -> 0, the two mouse_pick_dobj_mask rows 37 -> 2.
+-// The rounding on rows 1 to 3 is fitted; the rest has no constant.
+-static double lqs_ahead(double a, double Y, double u, int first, int flat)
+-{
+-	const double D = Y * Y + 4.0 * a;
+-	const double d = 1.0 / fmax(Y + sqrt(fmax(0.0, D)), 1e-9);   // half the chord
+-	if (first && a > 0.0) return fmax(1.0, floor(2.0 * d / u + 0.5 + 1e-9)) * u;
+-	if (first) return a < 0.0 ? 0.0 : d;
+-	return flat ? floor(d / u + 1e-9) * u : d;
+-}
+-
+-// A bent curve that only goes down, (0, 0) - c - e relative to its top end
+-// (x0, y0). Path points are whole px here.
++	if (y1 < y0)
++	{
++		double v = x0; x0 = x1; x1 = v;
++		v = y0; y0 = y1; y1 = v;
++		w = -w;
++	}
++	const int end = (int) ceil(y1 < lqs_y1 ? y1 : (double) lqs_y1);
++	if (!(y1 > y0) || y0 >= end) return;
++	const double sl = y1 - y0 > 1e-9 ? (x1 - x0) / (y1 - y0) : 0.0;
++	int r = (int) ceil(y0);
++	if (r < lqs_y0) r = lqs_y0;
++	for (; r < end; r++) lqs_add(r, x0 + sl * (r - y0), w);
++}
++
++// How far a curve with second difference (ax, ay) px, p0 - 2c + p1, bends:
++// |floor(ax / 2)| + |floor(ay / 2)|, i.e. |((p0 + p1) >> 1) - c|. At 1 or less
++// Flash draws one straight line. The signs matter: (-2, 1) is straight, (2, -1)
++// is not. 111 glyph curves of regression/lowq_glyph_probe_df2 (FP32 LOW): 11
++// wrong rows of 517.
++static double lqs_bend(double ax, double ay)
++{
++	return fabs(floor(ax * 0.5)) + fabs(floor(ay * 0.5));
++}
++
++// A bent curve that only goes down, (x0, y0) - c - e, all whole px. Flash steps
++// it by plain forward differences (Euler, no second-order term) with
++// dt = 1 / (2 h), h = its height:
++//     x += x'(t) dt,  y += y'(t) dt,  t += dt
++// until y reaches the next row. The chord from the point it left to the point
++// it reached gives x on every row in between; the next chord starts at that
++// point. Flash renders the stage in 16 strips of floor(height / 16) rows (the
++// last one takes the rest). A strip enters the curve at its first row, so on
++// that row the chord comes from the curve's top end; the steps and the rows
++// below do not change.
++// The arithmetic is FLOAT, on absolute device px: that decides the exact ties
++// (double, or float from the curve's own end, gets 19 to 95 of 10,700 rows wrong).
++// No constant is fitted. Flash Player 32, LOW: every row of
++// regression/lowq_flat_probe, lowq_curve_probe and lowq_turnback_probe, and every
++// pixel of visual/simple_shapes/heavy_tesselation.
+ static void lqs_bent(double x0, double y0, double cx, double cy, double ex, double ey, int w)
+ {
+-	const int end = (int) ceil(y0 + ey < lqs_y1 ? y0 + ey : (double) lqs_y1);
+-	const double ax = ex - 2.0 * cx, a = ey - 2.0 * cy;
+-	const int flat = a > 0.0 && cy < 1e-6;
+-	int r = (int) ceil(y0);
+-	double x = x0, t = 0.0;
+-	const int cut = r + 3;   // rows 1 to 3 (regression/lowq_curve_probe)
+-	for (int first = 1; r < end; r++, first = 0)
++	const int end = (int) ceil(ey < lqs_y1 ? ey : (double) lqs_y1);
++	const float X0 = (float) x0, Y0 = (float) y0;
++	const float ax = (float) (cx - x0), ay = (float) (cy - y0);
++	const float bx = (float) (ex - x0), by = (float) (ey - y0);
++	const float dt = 1.0f / (2.0f * by);
++	float dx = 2.0f * ax * dt, dy = 2.0f * ay * dt;
++	const float ddx = 2.0f * (bx - 2.0f * ax) * dt * dt, ddy = 2.0f * (by - 2.0f * ay) * dt * dt;
++	float xa = X0, ya = Y0, xb = X0, yb = Y0, sl = 0.0f;
++	int i = 0;
++	const int n = (int) (2.0 * (ey - y0)) + 2;
++	for (int r = (int) ceil(y0); r < end; r++)
+ 	{
+-		if (r >= lqs_y0) lqs_add(r, x, w);
+-		const double X = 2.0 * (cx + ax * t);
+-		const double Y = fmax(0.0, 2.0 * (cy + a * t));
+-		const double d = lqs_ahead(a, Y, 0.5 / ey, first, flat && r <= cut);
+-		const double e = fmax(Y + a * d, 1e-6);
+-		x = floor((x + (X + ax * d) / e) * 1048576.0 + 0.5) / 1048576.0;   // keep ties
+-		t += 1.0 / e;
++		const float y = (float) r;
++		if (yb < y)
++		{
++			xa = xb; ya = yb;
++			for (; yb < y && i < n; i++)
++			{
++				xb += dx; yb += dy;
++				dx += ddx; dy += ddy;
++			}
++			sl = yb > ya ? (xb - xa) / (yb - ya) : 0.0f;
++		}
++		if (r < lqs_y0) continue;
++		const int entry = y > Y0 && lqs_strip > 0 && r >= 0 && r < 16 * lqs_strip && r % lqs_strip == 0;
++		const float x = entry && yb > Y0 ? X0 + (xb - X0) * ((y - Y0) / (yb - Y0)) : xa + sl * (y - ya);
++		lqs_add(r, x, w);
+ 	}
+ }
+ 
++// Nearest integer, ties up: the points Flash makes when it splits a curve.
++static inline double lqs_rhu(double v)
++{
++	return floor(v + 0.5 + 1e-7);
++}
++
+ static void lqs_quad(double x0, double y0, double cx, double cy, double x1, double y1, int w)
+ {
+-	static int walk = -1;
+-	if (walk < 0) walk = lowq_scan_opt("SWF_LOWQ_SCAN_WALK", 1);
+-	double lead;
+-	const double A = x0 - 2.0 * cx + x1, B = y0 - 2.0 * cy + y1;
+-	const int n = lowq_scan_segs(A, B, &lead);
+-	if (walk && n > 1 && (cy - y0) * (y1 - cy) >= 0.0)
++	// A control point 1 or 2 rows past an end is pulled back to that end's row,
++	// so a curve that only just turns back is stepped whole. 1, 2 and 3 rows:
++	// 1,599, 0 and 417 wrong px in visual/simple_shapes/heavy_tesselation, a
++	// Flash golden of 10,102 fills (3,081 without this).
++	const double lo = y0 < y1 ? y0 : y1, hi = y0 < y1 ? y1 : y0;
++	if (cy < lo && cy >= lo - 2.0) cy = lo;
++	else if (cy > hi && cy <= hi + 2.0) cy = hi;
++	const double B = y0 - 2.0 * cy + y1;
++	if (lqs_bend(x0 - 2.0 * cx + x1, B) <= 1.0) lqs_line(x0, y0, x1, y1, w);
++	else if ((cy - y0) * (y1 - cy) >= 0.0)
+ 	{
+-		if (y1 > y0) lqs_bent(x0, y0, cx - x0, cy - y0, x1 - x0, y1 - y0, w);
+-		else if (y1 < y0) lqs_bent(x1, y1, cx - x1, cy - y1, x0 - x1, y0 - y1, -w);
+-		return;
++		if (y1 > y0) lqs_bent(x0, y0, cx, cy, x1, y1, w);
++		else if (y1 < y0) lqs_bent(x1, y1, cx, cy, x0, y0, -w);
+ 	}
+-	if (walk && n > 1)   // turns back in y: two curves that meet on a whole px
++	else
+ 	{
+-		const double t = (y0 - cy) / B, u = 1.0 - t;
+-		const double lx = lqs_rhe(u * x0 + t * cx), rx = lqs_rhe(u * cx + t * x1), my = lqs_rhe(u * y0 + t * cy);
+-		const double mx = lqs_rhe(u * u * x0 + 2.0 * u * t * cx + t * t * x1);
++		// Turns back in y: split there (de Casteljau), every new point rounded,
++		// the meeting point taken between the two ROUNDED control points
++		// (regression/lowq_turnback_probe; heavy_tesselation agrees).
++		const double t = (y0 - cy) / B;
++		const double lx = lqs_rhu(x0 + t * (cx - x0)), rx = lqs_rhu(cx + t * (x1 - cx));
++		const double my = lqs_rhu(y0 + t * (cy - y0)), mx = lqs_rhu(lx + t * (rx - lx));
+ 		if (my != y0) lqs_quad(x0, y0, lx, my, mx, my, w);
+ 		if (my != y1) lqs_quad(mx, my, rx, my, x1, y1, w);
+-		return;
+-	}
+-	double P[65][2], C[65][2];
+-	for (int i = 0; i <= n; i++)
+-	{
+-		const double t = (double) i / n, u = 1.0 - t;
+-		P[i][0] = i == 0 ? x0 : i == n ? x1 : u * u * x0 + 2.0 * u * t * cx + t * t * x1;
+-		P[i][1] = i == 0 ? y0 : i == n ? y1 : u * u * y0 + 2.0 * u * t * cy + t * t * y1;
+-	}
+-	int i = 0;
+-	while (i < n)
+-	{
+-		const double d = P[i + 1][1] - P[i][1];
+-		int j = i + 1;
+-		while (j < n && (P[j + 1][1] - P[j][1]) * d > 0.0) j++;
+-		if (d > 0.0) lqs_chain((const double (*)[2]) &P[i], j - i, w, lead);
+-		else if (d < 0.0)
+-		{
+-			for (int k = 0; k <= j - i; k++) { C[k][0] = P[j - k][0]; C[k][1] = P[j - k][1]; }
+-			lqs_chain((const double (*)[2]) C, j - i, -w, lead);
+-		}
+-		i = j;
+ 	}
+ }
+ 
+@@ -5706,21 +5649,84 @@ static void lqs_seg_thick(const LqsSeg* s, double h, int depth)
+ 	lqs_line(r0[0], r0[1], l0[0], l0[1], w);
+ }
+ 
++// --- Curves of a thin stroke. Flash halves the curve, every new point rounded
++// DOWN to a whole px, until a piece is nearly straight (lqs_bend <= 2) or keeps
++// to one octant. A piece is then swept with ONE pen, that of its chord, so its
++// two sides are the same curve moved by the pen's offsets, walked like a fill's
++// (lqs_quad). Pieces whose pens differ meet in a bevel on the outer side of the
++// turn. regression/lowq_thin_curve_probe (Flash Player 32, LOW).
++
++// Do the two legs of a curve share an octant? A 45-degree leg counts as x-major,
++// as in lqs_pen; a leg of length 0 fits any octant.
++static int lqs_octants_meet(double ax, double ay, double bx, double by)
++{
++	if ((ax == 0.0 && ay == 0.0) || (bx == 0.0 && by == 0.0)) return 1;
++	return (fabs(ax) >= fabs(ay)) == (fabs(bx) >= fabs(by)) && ax * bx >= 0.0 && ay * by >= 0.0;
++}
++
++// The pieces, in order, into out[LQS_THIN_MAX]; returns the new count.
++#define LQS_THIN_DEPTH 6
++#define LQS_THIN_MAX (1 << LQS_THIN_DEPTH)
++static int lqs_thin_split(const LqsSeg* s, int depth, LqsSeg* out, int n)
++{
++	const double bend = lqs_bend(s->x0 - 2.0 * s->cx + s->x1, s->y0 - 2.0 * s->cy + s->y1);
++	if (depth == LQS_THIN_DEPTH || bend <= 2.0
++	    || lqs_octants_meet(s->cx - s->x0, s->cy - s->y0, s->x1 - s->cx, s->y1 - s->cy))
++	{
++		// A piece may shrink to a point; it has no direction and draws nothing.
++		if (s->x0 != s->x1 || s->y0 != s->y1) out[n++] = *s;
++		return n;
++	}
++	const double lx = floor(0.5 * (s->x0 + s->cx)), ly = floor(0.5 * (s->y0 + s->cy));
++	const double rx = floor(0.5 * (s->cx + s->x1)), ry = floor(0.5 * (s->cy + s->y1));
++	const double mx = floor(0.5 * (lx + rx)), my = floor(0.5 * (ly + ry));
++	const LqsSeg a = { s->x0, s->y0, lx, ly, mx, my, 1 }, b = { mx, my, rx, ry, s->x1, s->y1, 1 };
++	n = lqs_thin_split(&a, depth + 1, out, n);
++	return lqs_thin_split(&b, depth + 1, out, n);
++}
++
++// The bevel where the pen changes inside a curve, travel (d0) then (d1).
++static void lqs_thin_bevel(double x, double y, const double d0[2], const double d1[2], int W)
++{
++	double p[2][2], q[2][2];
++	lqs_pen(W, d0[0], d0[1], p[0], p[1]);
++	lqs_pen(W, d1[0], d1[1], q[0], q[1]);
++	const double turn = d0[0] * d1[1] - d0[1] * d1[0];
++	for (int i = 0; i < 2; i++)
++	{
++		const double* a = p[i];
++		const double* b = q[i];
++		// Which side of travel each offset lies on: < 0 left, the outer side of
++		// a turn to the right (turn > 0, y down).
++		if ((d0[0] * a[1] - d0[1] * a[0]) * turn >= 0.0 || (d1[0] * b[1] - d1[1] * b[0]) * turn >= 0.0) continue;
++		const double T[3][2] = { { x, y }, { x + a[0], y + a[1] }, { x + b[0], y + b[1] } };
++		lqs_poly(T, 3);
++	}
++}
++
+ static void lqs_seg_thin(const LqsSeg* s, int W)
+ {
+-	const int n = s->curve ? lowq_scan_segs(s->x0 - 2.0 * s->cx + s->x1, s->y0 - 2.0 * s->cy + s->y1, NULL) : 1;
+-	double px = s->x0, py = s->y0;
+-	for (int i = 1; i <= n; i++)
++	LqsSeg piece[LQS_THIN_MAX];
++	int n = 1;
++	if (s->curve) n = lqs_thin_split(s, 0, piece, 0);
++	else piece[0] = *s;
++	double prev[2] = { 0.0, 0.0 };
++	for (int i = 0; i < n; i++)
+ 	{
+-		const double t = (double) i / n, u = 1.0 - t;
+-		const double x = i == n ? s->x1 : u * u * s->x0 + 2.0 * u * t * s->cx + t * t * s->x1;
+-		const double y = i == n ? s->y1 : u * u * s->y0 + 2.0 * u * t * s->cy + t * t * s->y1;
++		const LqsSeg* g = &piece[i];
++		const double d[2] = { g->x1 - g->x0, g->y1 - g->y0 };
+ 		double a[2], b[2];
+-		lqs_pen(W, x - px, y - py, a, b);
+-		const double P[4][2] = { { px + a[0], py + a[1] }, { x + a[0], y + a[1] },
+-		                         { x + b[0], y + b[1] }, { px + b[0], py + b[1] } };
+-		lqs_poly(P, 4);
+-		px = x; py = y;
++		lqs_pen(W, d[0], d[1], a, b);
++		if (i > 0) lqs_thin_bevel(g->x0, g->y0, prev, d, W);
++		prev[0] = d[0]; prev[1] = d[1];
++		const double P[4][2] = { { g->x0 + a[0], g->y0 + a[1] }, { g->x1 + a[0], g->y1 + a[1] },
++		                         { g->x1 + b[0], g->y1 + b[1] }, { g->x0 + b[0], g->y0 + b[1] } };
++		if (!g->curve) { lqs_poly(P, 4); continue; }
++		const int w = d[0] * (b[1] - a[1]) - d[1] * (b[0] - a[0]) > 0.0 ? 1 : -1;
++		lqs_quad(P[0][0], P[0][1], g->cx + a[0], g->cy + a[1], P[1][0], P[1][1], w);
++		lqs_line(P[1][0], P[1][1], P[2][0], P[2][1], w);
++		lqs_quad(P[2][0], P[2][1], g->cx + b[0], g->cy + b[1], P[3][0], P[3][1], w);
++		lqs_line(P[3][0], P[3][1], P[0][0], P[0][1], w);
+ 	}
+ }
+ 
+@@ -5895,6 +5901,7 @@ static void lowq_scan_begin(const WebGPURenderContext* ctx)
+ 	// A blend / filter layer may show parts outside the stage: keep a margin.
+ 	lqs_x0 = -(int) ctx->width; lqs_x1 = 2 * (int) ctx->width;
+ 	lqs_y0 = -(int) ctx->height; lqs_y1 = 2 * (int) ctx->height;
++	lqs_strip = (int) ctx->height / 16;
+ }
+ 
+ // Scan-converts one fill into lqs_span (appending). 0 = keep the triangles.
+diff --git a/ruffle-tests/render_canary_tests.txt b/ruffle-tests/render_canary_tests.txt
+index a84cdf6b..deba31e4 100644
+--- a/ruffle-tests/render_canary_tests.txt
++++ b/ruffle-tests/render_canary_tests.txt
+@@ -940,3 +940,9 @@ regression/avm2_turned_bitmap_high                  # turned Bitmaps, 16-point e
+ regression/avm2_turned_bitmap_low                   # the same at LOW                  1 cmp
+ regression/avm1_bitmap_keep                         # writes to shrunk bitmaps, AVM1   1 cmp
+ regression/avm2_bitmap_keep                         # the same, AVM2                   1 cmp
++# s32 w1-lowq-curves: LOW curves that start flat or turn back, and thin curved strokes
++#   (render_webgpu.c lqs_bent, lqs_quad, lqs_seg_thin). FP32 LOW captures.
++# tier=1
++regression/lowq_flat_probe                          # curves flat at one end, LOW       1 cmp
++regression/lowq_turnback_probe                      # curves that turn back in y, LOW   1 cmp
++regression/lowq_thin_curve_probe                    # curved strokes 1 to 3 px, LOW     1 cmp
+diff --git a/ruffle-tests/tests/swfs/regression/README.md b/ruffle-tests/tests/swfs/regression/README.md
+index 518cb903..ec432417 100644
+--- a/ruffle-tests/tests/swfs/regression/README.md
++++ b/ruffle-tests/tests/swfs/regression/README.md
+@@ -238,9 +238,12 @@ arms cannot be reached any other way.
+ | `avm2_turned_paint` | s31 `w3-3d-queries`: how such objects are drawn: ten shapes and a `Bitmap`, half a pixel right and down, bilinear. Golden = real **FP32 LNX** image (`SWFRecomp-CC-history:SWFRecompDocs/plans/session31-fanout-reports/w3-avm2-3d-strokes-oracle/turned_paint.lnx.png`). The outlier budget is ours: we draw geometry where Flash filters a bitmap, so inner edges are sharper. Owner: `avm2_display.c` `avm2_w3_*`, `render_webgpu.c` `render_webgpu_draw_bitmap_quad_turned` |
+ | `avm2_hole_ties` | s31 `w3-3d-queries`: `hitTestPoint(x, y, true)` tests a thick closed outline at a whole pixel, a half going to the even one. Golden = real **FP32 LNX** trace (`SWFRecomp-CC-history:SWFRecompDocs/plans/session31-fanout-reports/w3-avm2-3d-strokes-oracle/hole_ties.lnx.txt`). Owner: `avm2_display.c` `do_hit_test_point` |
+ | `avm2_curve_split` | s31 `w3-3d-queries`: a thick quadratic that turns by 95 degrees or more is cut in two before it is offset. Golden = real **FP32 LNX** image (`SWFRecomp-CC-history:SWFRecompDocs/plans/session31-fanout-reports/w3-avm2-3d-strokes-oracle/curve_split.lnx.png`). The outlier budget is ours: nearly all of it is the cubic in the last cell, which Flash builds from fewer quadratics. Owner: `stroke_outline.h` `stroke_pts_quad` |
+-| `lowq_curve_probe` | s31 `w3-low-curves`: 144 isolated curves at quality LOW, for how Flash steps a curve from row to row. Golden = real **FP32 LNX** image (`SWFRecomp-CC-history:SWFRecompDocs/plans/session31-fanout-reports/w3-local-oracles/low-residues/`). Budget = the measured residual. |
+-| `lowq_join_probe` | s31 `w3-low-curves`: round joins and caps at quality LOW, widths 4 to 12, turns of 30 to 135 degrees. Golden = real **FP32 LNX** image (same folder). Budget = the measured residual. |
+-| `lowq_cap_probe` | s32 `w1-lowq-caps`: round caps at quality LOW, one 28 px leg every 7.5 degrees over the full circle, widths 6, 8, 10 and 12. Golden = real **FP32 LNX** image (`SWFRecomp-CC-history:SWFRecompDocs/plans/session32-fanout-reports/pre-launch-oracles/low_caps*`). Budget = the measured residual. |
++| `lowq_curve_probe` | s31 `w3-low-curves`: 144 isolated curves at quality LOW, for how Flash steps a curve from row to row. Golden = real **FP32 LNX** image (`SWFRecomp-CC-history:SWFRecompDocs/plans/session31-fanout-reports/w3-local-oracles/low-residues/`). Budget 0: every pixel matches. |
++| `lowq_join_probe` | s31 `w3-low-curves`: round joins and caps at quality LOW, widths 4 to 12, turns of 30 to 135 degrees. Golden = real **FP32 LNX** image (same folder). Budget 0: every pixel matches. |
++| `lowq_cap_probe` | s32 `w1-lowq-caps`: round caps at quality LOW, one 28 px leg every 7.5 degrees over the full circle, widths 6, 8, 10 and 12. Golden = real **FP32 LNX** image (`SWFRecomp-CC-history:SWFRecompDocs/plans/session32-fanout-reports/pre-launch-oracles/low_caps*`). Budget 0: every pixel matches. |
++| `lowq_flat_probe` | s32 `w1-lowq-curves`: 800 small curves at quality LOW, 3 to 12 px high, flat at the start or at the end. Golden = real **FP32 LNX** image (`SWFRecomp-CC-history:SWFRecompDocs/plans/session32-fanout-reports/pre-launch-oracles/low_flat.low.lnx.png`). Budget 0: every pixel matches. |
++| `lowq_turnback_probe` | s32 `w1-lowq-curves`: 216 curves at quality LOW that turn back in y. Golden = real **FP32 LNX** image (`SWFRecomp-CC-history:SWFRecompDocs/plans/session32-fanout-reports/pre-launch-oracles/low_turnback.low.lnx.png`). Budget 0: every pixel matches. |
++| `lowq_thin_curve_probe` | s32 `w1-lowq-curves`: 288 curved strokes at quality LOW, 1 to 3 px wide. Golden = real **FP32 LNX** image (`SWFRecomp-CC-history:SWFRecompDocs/plans/session32-fanout-reports/pre-launch-oracles/low_thin_curves.low.lnx.png`). Budget = the measured residual (5 px). |
+ | `avm1_asnative_mc_probe_swf5` | SWF5: `ASnative(901,0)` held in a variable and bare-called makes a clip (A); after `MovieClip.prototype.createEmptyMovieClip = ASnative(901,0)` a bare `createEmptyMovieClip` WORKS — a script SetMember clears the native SWF6 hide flag (B); own-property `_root.mk` (C); SWF5 identity true/true (D); `ASnative(900,10)` as `a3.gd` (E); bare `cs()` inside a method (F). Golden = **FP32** (`SWFRecomp-CC-history:SWFRecompDocs/plans/session30-fanout-reports/w1-local-oracles/w1-rm-avm1-gnash/avm1_asnative_mc_probe/swf5.lnx.txt`). Owners: `action.c` `builtin_asnative`/`actionMCNativeByASnativeId`, `actionSetMember`, `actionCallFunction` createEmptyMovieClip arm (s30 w2-rm-avm1-gnash-land) |
+ | `avm1_asnative_mc_probe_swf6` | Same probe at SWF6: section D `ASnative(901,0) == MovieClip.prototype.createEmptyMovieClip` and two calls compared are both **false** (a fresh function object per call); bare `cs("inner",1)` inside a method lands on `_root` (F). Golden = **FP32** (`.../swf6.lnx.txt`). Owner: `actionMCNativeByASnativeId` / `actionMCNativeStubOf` (s30 w2-rm-avm1-gnash-land) |
+ | `avm1_replace_sprite_keeps_clip` | **A REPLACE tag naming a different sprite keeps the existing clip** (s31 `browser-replace-setname`): name, variables, playhead and frame scripts survive, only matrix / colour transform / ratio apply, and the new character, its name and its clip actions are ignored. Arms: `tagPlaceObject2` (root), `tagPlaceObject2Ratio` (root), and a child inside a sprite. Native already passed; the browser built the new sprite instead until the REPLACE blocks were ungated. **Golden = FP32** |
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_cap_probe/test.toml b/ruffle-tests/tests/swfs/regression/lowq_cap_probe/test.toml
+index 1d9c57f1..5648b599 100644
+--- a/ruffle-tests/tests/swfs/regression/lowq_cap_probe/test.toml
++++ b/ruffle-tests/tests/swfs/regression/lowq_cap_probe/test.toml
+@@ -3,10 +3,11 @@ num_ticks = 1
+ # Golden = Flash Player 32 quality LOW (Linux capture).
+ # One 28 px leg with round caps every 7.5 degrees over the full circle, widths
+ # 6, 8, 10 and 12 (render_webgpu.c lqs_side, lqs_cap, lqs_fan).
+-# Budget = the measured residual, 30 px (90 channels) over 384 caps.
++# Every pixel of the 384 caps matches since s32 w1-lowq-curves (lqs_bent in
++# floats); 30 px were wrong before it.
+ [image_comparisons.output]
+ tolerance = 0
+-max_outliers = 90
++max_outliers = 0
+ 
+ [player_options]
+ with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_curve_probe/test.toml b/ruffle-tests/tests/swfs/regression/lowq_curve_probe/test.toml
+index e93a1908..ee57a1a8 100644
+--- a/ruffle-tests/tests/swfs/regression/lowq_curve_probe/test.toml
++++ b/ruffle-tests/tests/swfs/regression/lowq_curve_probe/test.toml
+@@ -3,11 +3,11 @@ num_ticks = 1
+ # s31 w3-low-curves. Golden = Flash Player 32 quality LOW (Linux capture).
+ # 144 isolated quadratics, one per 80 x 66 px cell, all going down: heights 4 to
+ # 60 px, 12 bends each. Every row's right end is the curve's x (render_webgpu.c
+-# lqs_bent). Budget = the measured residual, 52 px (156 channels); the fitted chord counts
+-# before it gave 434 px.
++# lqs_bent). Every pixel matches since s32 w1-lowq-curves (52 px, 156 channels,
++# were wrong before it).
+ [image_comparisons.output]
+ tolerance = 0
+-max_outliers = 156
++max_outliers = 0
+ 
+ [player_options]
+ with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_flat_probe/Test.as b/ruffle-tests/tests/swfs/regression/lowq_flat_probe/Test.as
+new file mode 100644
+index 00000000..1a42c7e6
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/lowq_flat_probe/Test.as
+@@ -0,0 +1,20 @@
++package {
++  import flash.display.*;
++  // Curves that start (rows 0-19) or end (rows 20-39) flat, at LOW. Cell (col, row) is 60 x 16 px. h = 3 + col % 10; col < 10 runs right, col >= 10 left.
++  // rows 0-9: p0 = (x, y), control = p0 + (+-k, 0), p1 = p0 + (+-(k + 6), h), k = 4 (row + 1). rows 10-19: the same with p1 = p0 + (+-(k + 1), h).
++  // rows 20-39: the same curves mirrored in y (flat end at the bottom). The fill is closed by the vertical x = 60 col + 2.
++  // x = 60 col + 8 going right, 60 col + 56 going left.
++  [SWF(width="1200", height="640", backgroundColor="#ffffff", frameRate="24")]
++  public class Test extends Sprite {
++    public function Test() {
++      var g:Graphics = graphics;
++      for (var row:int = 0; row < 40; row++) for (var col:int = 0; col < 20; col++) {
++        var h:int = 3 + col % 10, k:int = 4 * (row % 10 + 1), s:int = col < 10 ? 1 : -1, t:int = int(row / 10) % 2 ? 1 : 6;
++        var x:int = col * 60 + (s > 0 ? 8 : 56), l:int = col * 60 + 2, y0:int = row * 16 + 2, y1:int = y0 + h;
++        if (row >= 20) { var m:int = y0; y0 = y1; y1 = m; }
++        g.beginFill(0); g.moveTo(l, y0); g.lineTo(x, y0); g.curveTo(x + s * k, y0, x + s * (k + t), y1); g.lineTo(l, y1); g.lineTo(l, y0); g.endFill();
++      }
++      trace("ok");
++    }
++  }
++}
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_flat_probe/output.expected.png b/ruffle-tests/tests/swfs/regression/lowq_flat_probe/output.expected.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f9610506f2a5671f52df518b0225ff668fb13d6
+GIT binary patch
+literal 18897
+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
+Mv-!E?C(qyi7gA3~vj6}9
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_flat_probe/output.txt b/ruffle-tests/tests/swfs/regression/lowq_flat_probe/output.txt
+new file mode 100644
+index 00000000..9766475a
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/lowq_flat_probe/output.txt
+@@ -0,0 +1 @@
++ok
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_flat_probe/test.swf b/ruffle-tests/tests/swfs/regression/lowq_flat_probe/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..651a4e15c76e4c10e3f5bcae22b0ab12cb2f56d0
+GIT binary patch
+literal 854
+zcmV-c1F8H&S5qeF1ONbd+J#bIi`zyJ-(5>uNw&|rza$T(h6t_?v88iL=^c(~h<hPV
+zhFl7z5bD)>ZL23sLR#CGr-pojet<k2m%Q|$6!HZMfj;!@?m`>rCkPb!72H|*5~qEs
+z&@i(zzu(O6%sfHlZ-np<2wlUdyM7%Z^!?^rj8Hop3=bZ359=qBD9#VybbEI!WqROw
+z^ZC3vztv2#k+-+Mzwh}iuhnV*qLDw2B|B-v`HkI9k)SJbo`tCllen(VEJ&vE_U`Ug
+z)&YN?G@WKqk#fL25s8V2W$x`Y_aM=L9}JUh!eob~X%up%(s?J1e4Oy(Ih%>bFk<<*
+z?X7@{BSRU9&YhI;v8W$L;-r3OMK8chgu)J1_v~C<Xb6lZE7--o3dV;x#Y?9_6y{@*
+zy{mJS4CS0<P%xRsgH@>&P|<iMm`whc^bV#d5sODtHWD2XfBV%@5q|F~UcjX2bOo=s
+zKD}9Q`K`~E_f_7u_n%Q*d0@I7)OFsL+UPD>EEeC`B^bW}qB+OE-GU`RXr@2-@eHhA
+z?S~?l=$EZ$1l9!t!;DSD9&%7q!M2g6;?-gh%|V!_5qoSLrCBJ2Im%c%4tZ|gyD~~)
+zEUiF{!uT+ZB4d)w#KXjh!Wb0g(@Y(yhzBaF%ZzbBl4GM6d?&c9EK7))T9De8N_C+e
+zlhDYl+Fe#&Lf7xdQUF_qGqLpS{40Jpfo+ANnZAQ}O4rDagVre~lxP&|lo%9KicN|w
+zifxL^6jvy&Qe30jIwc#FY*MnNI=1>SCRV9v4<;CE7{LLXR_WZo2QFH*?3d)+chMUc
+zaScQVF+eDY31WfRAZ3us`F+$cJ<)!5(I3uV2tn+P^QY3K*RK8IG=~h@C0H&#J<GWc
+z&Yw15crJEeMD8Nz#v>i#&kuF%k{2I@jGWWgZu=~N(m!ud@R&~>c!>M?Q^;znkW0X_
+zE?sA7*?}Espv#x;R;`9mVCTFNlvSVt-U}D?415t-f!(9zA}~Rlg*F2H>=ej_70^>S
+zlzWz@pydK$EulRdy@F?LZGXI2ydszGC);a_#iR1gwO$!R>j-qyym9Ue)UWvcs^4Gp
+g`!&Ds_<aKZ*XX0-8!M=_soGyG>la}B17#pzOVFRF-2eap
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_flat_probe/test.toml b/ruffle-tests/tests/swfs/regression/lowq_flat_probe/test.toml
+new file mode 100644
+index 00000000..5abeb61d
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/lowq_flat_probe/test.toml
+@@ -0,0 +1,14 @@
++num_ticks = 1
++
++# s32 w1-lowq-curves. Golden = Flash Player 32 quality LOW (Linux capture,
++# SWFRecomp-CC-history:SWFRecompDocs/plans/session32-fanout-reports/pre-launch-oracles/
++# low_flat). 800 quadratics, 3 to 12 px high, control point 4 to 40 px sideways,
++# flat at the start or at the end, both directions. Every row's right end is the
++# curve's x (render_webgpu.c lqs_bent). Every pixel matches; 1,156 px were
++# wrong with the fitted first rows.
++[image_comparisons.output]
++tolerance = 0
++max_outliers = 0
++
++[player_options]
++with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_join_probe/test.toml b/ruffle-tests/tests/swfs/regression/lowq_join_probe/test.toml
+index 8f69222e..5fba99f4 100644
+--- a/ruffle-tests/tests/swfs/regression/lowq_join_probe/test.toml
++++ b/ruffle-tests/tests/swfs/regression/lowq_join_probe/test.toml
+@@ -3,10 +3,11 @@ num_ticks = 1
+ # s31 w3-low-curves. Golden = Flash Player 32 quality LOW (Linux capture).
+ # Round joins and caps, stroke widths 4 to 12 (rows), turns of 30, 45, 60, 90,
+ # 120 and 135 degrees in two quadrants (columns) (render_webgpu.c lqs_fan).
+-# Budget = the measured residual, 9 px (27 channels).
++# Every pixel matches since s32 w1-lowq-curves (lqs_bent in floats); 9 px were
++# wrong before it.
+ [image_comparisons.output]
+ tolerance = 0
+-max_outliers = 27
++max_outliers = 0
+ 
+ [player_options]
+ with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_stroke_probe/test.toml b/ruffle-tests/tests/swfs/regression/lowq_stroke_probe/test.toml
+index 6c2b5cf7..96e014d4 100644
+--- a/ruffle-tests/tests/swfs/regression/lowq_stroke_probe/test.toml
++++ b/ruffle-tests/tests/swfs/regression/lowq_stroke_probe/test.toml
+@@ -9,9 +9,10 @@ num_ticks = 1
+ # channels): 1-px diagonal hairline raster, 30/60-degree polygon caps, corners.
+ # s31 w3-low-residues: 203 channels with the LOW scan (render_webgpu.c lowq_scan);
+ # the budget was 5745. s32 w1-lowq-caps: 11 channels (round caps and joins).
++# s32 w1-lowq-curves: 0 (lqs_bent in floats).
+ [image_comparisons.output]
+ tolerance = 0
+-max_outliers = 11
++max_outliers = 0
+ 
+ [player_options]
+ with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_thin_curve_probe/Test.as b/ruffle-tests/tests/swfs/regression/lowq_thin_curve_probe/Test.as
+new file mode 100644
+index 00000000..d7563bd4
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/lowq_thin_curve_probe/Test.as
+@@ -0,0 +1,19 @@
++package {
++  import flash.display.*;
++  // Thin curved strokes at LOW: width 1, 2, 3, caps none. Cell (col, row) is 60 x 50 px. p0 = (60 col + 28, 50 row + 4), p1 = p0 + (6, h),
++  // h = 9, 16, 25, 40; second difference A = p0 - 2c + p1 from P (Ax negated in rows 12-23, |Ay| capped at h).
++  // row = h index (4) + 4 * (width - 1) + 12 * (sign of Ax). The control point is on a half px where Ax or h - Ay is odd.
++  [SWF(width="720", height="1200", backgroundColor="#ffffff", frameRate="24")]
++  public class Test extends Sprite {
++    public function Test() {
++      var H:Array = [9, 16, 25, 40], P:Array = [[2, 0], [4, 2], [6, -4], [10, 0], [14, 8], [20, 0], [20, -16], [28, 10], [36, 0], [36, 24], [8, 30], [0, 24]], g:Graphics = graphics;
++      for (var row:int = 0; row < 24; row++) for (var c:int = 0; c < 12; c++) {
++        var x:int = c * 60 + 28, y:int = row * 50 + 4, h:int = H[row % 4], ax:Number = P[c][0] * (row < 12 ? 1 : -1), ay:Number = P[c][1];
++        if (Math.abs(ay) > h) ay = ay > 0 ? h : -h;
++        g.lineStyle(1 + int(row / 4) % 3, 0, 1, false, "normal", "none", "round");
++        g.moveTo(x, y); g.curveTo((2 * x + 6 - ax) / 2, (2 * y + h - ay) / 2, x + 6, y + h);
++      }
++      trace("ok");
++    }
++  }
++}
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_thin_curve_probe/output.expected.png b/ruffle-tests/tests/swfs/regression/lowq_thin_curve_probe/output.expected.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..b27779b34795a42cfb6266fd946eaa394fc03705
+GIT binary patch
+literal 14914
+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
+Z_S>F5Ht#hK9_xg_E+H<KoWK6#{{;B>zXJdO
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_thin_curve_probe/output.txt b/ruffle-tests/tests/swfs/regression/lowq_thin_curve_probe/output.txt
+new file mode 100644
+index 00000000..9766475a
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/lowq_thin_curve_probe/output.txt
+@@ -0,0 +1 @@
++ok
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_thin_curve_probe/test.swf b/ruffle-tests/tests/swfs/regression/lowq_thin_curve_probe/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab78031aebd3021de3016756b629c1f217f5f148
+GIT binary patch
+literal 1012
+zcmV<Q0}K2^S5qbq1^@tf+J#fiZrer>-d+AINlUi;Z_7@iA`93DTcqV8fCWdW5!FEs
+zg@HIViUL8kq*fMdiWJDDWuI!~3Hk`Gl1mRoAEAJO9C~wW^yd+R9*R6b0d<#hqBt#D
+zf;&4q^UXK2oZ%UO7XY9?0a$>bKDh`0_-gtU1YkREwyKZoyQPy(5GGY|y1&xqyj!*H
+zUawc~ZI+|>(B9bE+OnOBU8$@K#CmcXa(c2JCU;kA89|*TUhH?dAB81(rf!t-`ztHg
+ztWEDNX*Z37jI!z3EMOfL^2FXKZwR8MS8YXchw>Wjb_3s|lFmL^Puh`p)T762y%o@;
+zy={+xGKTv+V6~kt_1dho8?cko&L}(s4-pdE9MxI7E~q6U$~244>dGSC#mTsC>IQz&
+zX7QUm`%#PcXe<&&Y1ka48UbaP7c<JE{|$NrlOX{O4^w)`YApQX)BVi-)|B0Va#pJ|
+zuT=SPtyFO;_lEUK>$d$~E3Pe~yERZRyi&Ho12h;6KDQLneqAiJaP;G*7y<xZ=O2ID
+z7urkf2}?NmVdg?$q^A|r4%+|)P?oSeK$ZS{)`)V`Pr3m;)%Uxx&zZIp$Mn=VjA^&+
+zdx`PzTKVAmL(^vDva%O-?4A8hyW%+aY&Z1-?uRos=&D0Ha?@BJ?tAW+%;OItF@Ju@
+z;yX7%k3!C3>T&;=4S`GlL9#sbv12)c)sN*S{gjJV#p)-Nw-xFpiXU=4l+zZdVH7eg
+zmc26rk$s<^22Afn$LvXjy)>4)#zlUHq9c8nB=>HTiT9G^Z`3pSkLu_C{n8V2a86l3
+z8qmNzG>jrDnnkNPR?HRib48R_A<}fL7^XFr%THs7Fj6tpFw`-^OAy0x3@0!wU^s)}
+zEQWI!&SSWU$Cof##^@GCx8;0{9te@CWWxXvgenB$01Z>QbRG&*e$2G~K$i{yo+g$q
+z78c7`^~_bzx_ktPNeX0<tRARm$}a>FaDa$PkdQk0OGqoTj1xo1nM|J{uZ3JDmXIW~
+z5V9boL2e5Pq<)Y)Q+{ozXWDNfms<E808<uFcqtTDBintle4co^tCC8es6xd*30-~B
+z(i6}4+0|O2&X#oNzMH}T5csShE=>l{`l)9Q{jjB{p4GsvwQE4v7@r5g6}5gZ@ve~;
+zRJnbf3d|LOPfbbxeAk3Td2udkgez;4Yg22}dltTObr<iAp(}!1y-)OW*ZhW{=i-F>
+zu5s>K^5p8$fyH?*r(S5{4!POQ!Qes_ybH6X!Qg3rZDB7D#V1Fi3&!0`hk?ep)0l7?
+i1*b9TG^U&e67Of=R`#?d)SQ-W%YNyPgz`5wMXm`y_V5M(
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_thin_curve_probe/test.toml b/ruffle-tests/tests/swfs/regression/lowq_thin_curve_probe/test.toml
+new file mode 100644
+index 00000000..cc45b42f
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/lowq_thin_curve_probe/test.toml
+@@ -0,0 +1,13 @@
++num_ticks = 1
++
++# s32 w1-lowq-curves. Golden = Flash Player 32 quality LOW (Linux capture,
++# SWFRecomp-CC-history:SWFRecompDocs/plans/session32-fanout-reports/pre-launch-oracles/
++# low_thin_curves). 288 curved strokes, 1 to 3 px wide (render_webgpu.c
++# lqs_seg_thin). Budget = the measured residual, 5 px (15 channels);
++# 5,242 px were wrong with fixed chord counts.
++[image_comparisons.output]
++tolerance = 0
++max_outliers = 15
++
++[player_options]
++with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_turnback_probe/Test.as b/ruffle-tests/tests/swfs/regression/lowq_turnback_probe/Test.as
+new file mode 100644
+index 00000000..911d41d7
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/lowq_turnback_probe/Test.as
+@@ -0,0 +1,18 @@
++package {
++  import flash.display.*;
++  // Quadratics that turn back in y, at LOW. Cell (col, row) is 56 x 50 px; p0 = (56 col + 16, 50 row + 4).
++  // p1 = p0 + (+-dx, e), dx = 6 or 20, e = 0, 3, 8; the control point is D px below p0, D = 6, 8, 11, 14, 17, 21, 26, 33, 40,
++  // at x = the chord's middle (k = 0) or 9 px further along (k = 1). The fill is the curve closed by its chord.
++  // col = D index (9) + 9 k; row = e index (3) + 3 * (dx index) + 6 * (direction: 0 right, 1 left; left starts at 56 col + 40).
++  [SWF(width="1008", height="600", backgroundColor="#ffffff", frameRate="24")]
++  public class Test extends Sprite {
++    public function Test() {
++      var D:Array = [6, 8, 11, 14, 17, 21, 26, 33, 40], E:Array = [0, 3, 8], X:Array = [6, 20], g:Graphics = graphics;
++      for (var row:int = 0; row < 12; row++) for (var col:int = 0; col < 18; col++) {
++        var s:int = row < 6 ? 1 : -1, x:int = col * 56 + (s > 0 ? 16 : 40), y:int = row * 50 + 4, dx:int = X[int(row / 3) % 2], e:int = E[row % 3];
++        g.beginFill(0); g.moveTo(x, y); g.curveTo(x + s * (dx / 2 + (col < 9 ? 0 : 9)), y + D[col % 9], x + s * dx, y + e); g.lineTo(x, y); g.endFill();
++      }
++      trace("ok");
++    }
++  }
++}
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_turnback_probe/output.expected.png b/ruffle-tests/tests/swfs/regression/lowq_turnback_probe/output.expected.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..7310622d53280885e9b40f1ce66496bf1737614a
+GIT binary patch
+literal 9456
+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
+z!0>evbotLQKhM2fGSB!7S&}W?ya4z4iTz%0AM*;qQOMSeoBks+n<WV$GqVqiZ%Ukc
+zs6O!raRkQL@yXYairMMS&>l;<okLF+*Dl2{?l~+wy-x5olAdw10Od{GVEnK>l&vhf
+zv9*sjN>E6p)Cz-yhoqJ<UgC1dR!)jT?^IovwB@4?_It|DWrfNmHxt(d=JtJxT#?+3
+zp;3Fx2Ara*72{%~sH#~^F#Gp6C{%QUqO1fYAx6gC%XB4f67d9OyU6^hZ-)qNqTtg{
+z2r6+~1U2N`P8((aU77p3=9kjKhmq9#CmPHg-93^}euY-47|*jIv#0}?LRvl6g7vS~
+z=RxC6e3G1n!#RIF!1Mi5alng|$K3TqVK8U8XM?0PB3T`u<^$(YA0$4c*z~$>?3vS3
+z76RID#m^pXGXX1CGfog1cc{pxcA+dw+K_0IyIS=o4S8UcJ`dH$E2uk5MvP$0D597L
+zqdjq%`|ZwYZ!j6BPyXm7ZyPj+4SmZ=J85AF%!SOoaDkt)7-&-M_rcH`JG21_QC$8)
+zOHdE$Qh2O%ske!OWDnr03LOW!?j1|gK6{{G2?n^B;m$$vuYls<yhn~OC55$VFz+#l
+zr~+1btY}oFnzXvJ+W45DNeuWi;WbKTZPWo~Vi$}9#&GA_pJ^-9w<l+blz~xTJM{PT
+bixY6Y?MnLq2vhZ+Ou+s<Ub~BSp1t;8*JCWT
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_turnback_probe/output.txt b/ruffle-tests/tests/swfs/regression/lowq_turnback_probe/output.txt
+new file mode 100644
+index 00000000..9766475a
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/lowq_turnback_probe/output.txt
+@@ -0,0 +1 @@
++ok
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_turnback_probe/test.swf b/ruffle-tests/tests/swfs/regression/lowq_turnback_probe/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..4102ba2ee69e0c5588086768d221d5d6aca76f40
+GIT binary patch
+literal 949
+zcmV;m14{fuS5qd(1poke+J#e1Z`(!?-CastQXjVbr8shmD#!xPAr@)52x`F*>PB^t
+zlh8UfiUL8kq*fMdiWJC|WTS@~{w0RfOAkSAy%q@2LvC)1wtpe_`~Y>9QldC55<;V$
+zoq6xgaCdl$$PghsLTDAE#=>=k(2q+mF+w|0yHoqBu~$Cs`9WNR-M#g$l>M4zjYgx&
+zXsZ%Nht}ry_O@kLt!i}x5F7DHAo=k|5Z_v_Cjt!-yOGzIUKo_so;%?{-dkUvs<z!X
+zqWwYSCz5T~629n(K*rW)WfO$jZmknWJud6K-}gP2D>>_UBkqRo(TESlM#txIcgLCm
+z6-Ro~7xmpfce|pz=ZoX=?u?#*CkTaY&-$!S8|na~!V`AVSHgH3r+EE=<9l&eM6c`Y
+zhaEZM5flsuL3>te22?aR5?qEKB)x_yiqC_?0Y4OV5q$Ucev*C@O5T7=QEv#hT>a!u
+zxoTJMPWn~R9qXN|m`31s>!?w9sqLWqWIP^!o6+F<b+A<7=*1Qc0Ya}{efjeRc)w*H
+ziCCgvmwy0^%5);$6Pu`jDhhT3rBptjTtubq#eJWj===T1lOnwvMf}7#jCjB6xv}wJ
+z>S$gdZ%z-Jw?ju%+^}cu?r&LD+rDc#1J9RUuzW?bHj!jkgN@1BbiNm^ydT00dVz>O
+zz6yF6ND*;YdP6Y*uDwU(#v~_(Y7A>%s72+ugzJh-M;v;=p6B~|FC2<TA$13lT6G`l
+z!d3)rl}$^iCrEgtPegNXi_X6zn!i$i;XmCL|NkZDi@2z*k~B)AYuGSLq?9RTOSw|M
+zG*`Sv@+nNxI@Js_lg;IqC?=GoC{9zXQ$i^=)-c8M6c;F7pm>pDfGks7q;sp3T&JW&
+z$(ovp*@H1LwPXM=!8nBxY@n`oX+MCFnKLub$feDYtAkN61Iz@=fMqWqBBnEgW!W5C
+zU@NS|ZnE14=Bf4<Lri1Ffp)6>4T$9fa;p8)N}Z<N6!6l87YHd4z3>Y-PMYaY7hz5r
+zE)e)1$1Zhr_UVNK1)nWa2o=r>&^Nn%b{@M1;Hwub1+Mw$V;y$dlRX_X@>7S#Zsrda
+zNZhOg#hM0oQjX!6O_L-Jbux@R0e$mnB8?`}=GpnhxnusW62Ly6AXUi8o;Ne8sYn(?
+znmP1b2i)Sy=i~A7G}OzjSmW{I{GF9%9>cj2I7;Kzr7civ&Th@yt%BWJuv?3Ei@@(2
+X^ilG371Uf(XP<nFpMmo)PQjc~YFy9A
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/lowq_turnback_probe/test.toml b/ruffle-tests/tests/swfs/regression/lowq_turnback_probe/test.toml
+new file mode 100644
+index 00000000..0e213b7f
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/lowq_turnback_probe/test.toml
+@@ -0,0 +1,13 @@
++num_ticks = 1
++
++# s32 w1-lowq-curves. Golden = Flash Player 32 quality LOW (Linux capture,
++# SWFRecomp-CC-history:SWFRecompDocs/plans/session32-fanout-reports/pre-launch-oracles/
++# low_turnback). 216 quadratics that turn back in y, 6 to 40 px deep: how Flash
++# rounds the turning point (render_webgpu.c lqs_quad). Every pixel matches;
++# 503 px were wrong before.
++[image_comparisons.output]
++tolerance = 0
++max_outliers = 0
++
++[player_options]
++with_renderer = { optional = false, quality = "low" }

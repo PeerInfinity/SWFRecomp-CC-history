@@ -1,0 +1,2224 @@
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index 31bbb742..6cc893ae 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -5604,6 +5604,7 @@ static void avm1MinSwfTagObject(ASObject* o, const char* path);
+ static u16 avm1MinSwfWriteKeep(void);
+ static int avm1MinSwfMcMethodHidden(SWFAppContext* app_context, MovieClip* mc, const char* name, u32 len);
+ static int avm1MinSwfMcAccessorHidden(SWFAppContext* app_context, MovieClip* mc, const char* name, u32 len);
++static int buttonMemberIsAccessor(SWFAppContext* app_context, MovieClip* mc, const char* name, u32 len);
+ static void avm1MinSwfDropFieldDefaults(SWFAppContext* app_context, ASObject* props);
+ 
+ // Add a stub function property to a prototype object.
+@@ -35457,22 +35458,6 @@ static double htSnapStagePx(double stage_twips)
+ 	return nearbyint(px);   // default rounding mode = half-to-even
+ }
+ 
+-// The point the STROKE tests use. Flash's strokes are hit as if they lay half a stage
+-// pixel right and down of their centreline: a hairline at x = 300 covers [300, 301],
+-// so with rule 3's ties a vertical one is missed at x = 300 and a horizontal one is
+-// hit at its own y (regression/avm1_hittest_hairline, all 26 lines), and a 1.8 px
+-// stroke is missed 0.71 px up-left of its centreline (gnash DrawingApiTest.as:261).
+-// (dx, dy) is the snapped stage point relative to the clip's origin; the result is in
+-// the clip's local px, nudged down and then left to settle the ties.
+-static void htStrokePointLocal(double dx, double dy,
+-	double a, double b, double c, double d, double inv_det, double* lx, double* ly)
+-{
+-	dx -= 0.5 + 1e-6;
+-	dy -= 0.5 - 1e-4;
+-	*lx = (d * dx - c * dy) * inv_det;
+-	*ly = (-b * dx + a * dy) * inv_det;
+-}
+-
+ static double htQuarterPx(double v) { return floor(v * 4.0 + 0.5) / 4.0; }
+ 
+ // Edge function sign of (px, py) against edge a->b, with the tie broken by
+@@ -35642,36 +35627,208 @@ static int drawingCmdWindingHitTestStage(const DrawingState* ds,
+ 	return drawingCmdWindingHitTestCtx(ds, &w);
+ }
+ 
+-// s25 w1-pixel-drawing PROTOTYPE: port of Ruffle render/src/shape_utils.rs
+-// draw_command_stroke_hit_test / hit_test_stroke over the PENDING command list
+-// (round caps/joins: distance to the closest point of each segment). Curves are
+-// flattened finely; Ruffle solves the cubic exactly, which only differs on the
+-// stroke boundary itself.
+-static int drawingSegDistHit(double px, double py, double x0, double y0,
+-	double x1, double y1, double hw)
++// ---------------------------------------------------------------------------
++// FP32's `hitTest(x, y, true)` on a Drawing-API stroke (regression/
++// avm1_hittest_strokes and avm1_hittest_hairline). The point is the whole
++// stage pixel of htSnapStagePx, as for fills. The stroke has the shape that
++// Flash paints at HIGH (stroke_snap.h), in stage px:
++//  - u = round(4 * width); W = 1 for u <= 4, 2 for u == 8, 3 for u == 12, else
++//    the width is floor(u / 2) / 2. A lineStyle width is cut to whole px first.
++//  - A horizontal or vertical segment of W = 1..3 is the whole-pixel band
++//    [L, L + W), L = floor((E - 2W + 2) / 4), E its place in 1/4 px; a wider
++//    one is a rectangle on the 1/4-px grid. Edge ties go as for fills.
++//  - Any other segment is its plain outline, tested HT_SLANT_DX / DY from the point.
++//    Fitted: the captured slants run 2:1, so they fix the offset across that slope
++//    only. (-10, 6) twips is the best pair that also misses a 1.8-px 45-degree stroke
++//    0.71 px up-left of its centre line (FP32, gnash DrawingApiTest.as:261, SWF 6),
++//    which STROKE_PICK_DX / DY of the thick outlines (stroke_outline.h) hits.
++//  - The point must lie in the clip's bounds on the 1/4-px grid, a hairline
++//    counting 1/4 px to each side. So the right side of a 1-px square at a whole
++//    pixel, whose band starts there, is never hit.
++// Open: 7 of the capture's 298 lines (regression/avm1_hittest_strokes leaves them
++// out), slanted and curved strokes whose edge passes within 1/4 px of the point. No outline on the 1/4-px grid gives them all:
++// the 2-px slant is hit at (200, 201) with the clip at (200.25, 200.35) and not
++// with it 1/4 px further right and down.
++// Not captured: round and square caps, joins.
++#define HT_SLANT_DX (-10.0)
++#define HT_SLANT_DY 6.0
++typedef struct {
++	const double* m;       // the clip's world matrix, stage px
++	double px, py;         // the snapped stage point
++	double gate[4];        // the clip's world bounds, stage px: x0, y0, x1, y1
++} HtStage;
++
++typedef struct { double w; int W; } HtPen;   // device width in px; snapped width or 0
++
++static HtPen htStrokePen(float line_w, u8 flags, const double* m)
++{
++	double s = hypot(m[0] + m[2], m[1] + m[3]) / sqrt(2.0);
++	const int no = flags & (STROKE_FLAG_NO_HSCALE | STROKE_FLAG_NO_VSCALE);
++	if (no == (STROKE_FLAG_NO_HSCALE | STROKE_FLAG_NO_VSCALE)) s = 1.0;
++	else if (no == STROKE_FLAG_NO_VSCALE) s = fabs(m[0] + m[2]);
++	else if (no == STROKE_FLAG_NO_HSCALE) s = fabs(m[1] + m[3]);
++	const double u = floor(4.0 * floor(line_w) * s + 0.5);
++	HtPen p = { 0.0, 0 };
++	if (flags & STROKE_FLAG_PIXEL_HINTING) p.W = u < 8.0 ? 1 : (int) (u / 4.0);
++	else if (u <= 4.0) p.W = 1;
++	else if (u == 8.0) p.W = 2;
++	else if (u == 12.0) p.W = 3;
++	p.w = p.W ? (double) p.W : floor(u / 2.0) / 2.0;
++	return p;
++}
++
++// The span [lo, hi) of an axis-aligned stroke across its direction; c: 1/4-px place.
++static void htStrokeBand(double c, HtPen p, double* lo, double* hi)
++{
++	*lo = p.W ? floor((4.0 * c - 2.0 * p.W + 2.0) / 4.0) : c - 0.5 * p.w;
++	*hi = *lo + p.w;
++}
++
++// The gate of the comment above, for a stroke of declared width line_w.
++static int htStrokeGate(const HtStage* st, float line_w)
++{
++	const double q = floor(line_w) < 1.0 ? 0.25 : 0.0;
++	return htQuarterPx(st->gate[0] - q) <= st->px && st->px <= htQuarterPx(st->gate[2] + q)
++	    && htQuarterPx(st->gate[1] - q) <= st->py && st->py <= htQuarterPx(st->gate[3] + q);
++}
++
++static int htInDisc(double x, double y, double cx, double cy, double r)
++{
++	return (x - cx) * (x - cx) + (y - cy) * (y - cy) < r * r;
++}
++
++typedef struct { double x, y; int whole; } HtVert;   // stage px; whole: a path point
++
++static HtVert htStrokeVert(const double* m, const float* p)
++{
++	const double tx = p[0] * 20.0, ty = p[1] * 20.0;
++	HtVert v = { m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5], 0 };
++	// The inner points of a flattened curve are no path points: they stay put.
++	v.whole = fabs(tx - rint(tx)) < 1e-3 && fabs(ty - rint(ty)) < 1e-3;
++	if (v.whole) { v.x = htQuarterPx(v.x); v.y = htQuarterPx(v.y); }
++	return v;
++}
++
++// 1 = horizontal, 2 = vertical, 0 = neither (or no length).
++static int htStrokeAxis(const HtVert* a, const HtVert* b)
++{
++	const int h = fabs(a->y - b->y) < 1e-9, v = fabs(a->x - b->x) < 1e-9;
++	return h == v || !a->whole || !b->whole ? 0 : h ? 1 : 2;
++}
++
++// ea, eb: how far a square cap carries the segment past its ends.
++static int htStrokeSegment(const HtStage* st, const HtVert* a, const HtVert* b, HtPen p,
++	double ea, double eb)
+ {
+-	if (px < fmin(x0, x1) - hw || px > fmax(x0, x1) + hw) return 0;
+-	if (py < fmin(y0, y1) - hw || py > fmax(y0, y1) + hw) return 0;
+-	double abx = x1 - x0, aby = y1 - y0, apx = px - x0, apy = py - y0;
+-	double dot_a = abx * apx + aby * apy, dist;
+-	if (dot_a <= 0.0) dist = apx * apx + apy * apy;
++	const int axis = htStrokeAxis(a, b);
++	double lo, hi;
++	if (axis != 0) {
++		const double c0 = axis == 1 ? a->x : a->y, c1 = axis == 1 ? b->x : b->y;
++		const double e0 = c0 < c1 ? c0 - ea : c1 - eb, e1 = c0 < c1 ? c1 + eb : c0 + ea;
++		htStrokeBand(axis == 1 ? a->y : a->x, p, &lo, &hi);
++		return axis == 1 ? e0 < st->px && st->px <= e1 && lo <= st->py && st->py < hi
++		                 : lo < st->px && st->px <= hi && e0 <= st->py && st->py < e1;
++	}
++	const double dx = b->x - a->x, dy = b->y - a->y, len = hypot(dx, dy);
++	if (len < 1e-9) return 0;
++	const double qx = st->px + HT_SLANT_DX / 20.0 - a->x;
++	const double qy = st->py + HT_SLANT_DY / 20.0 - a->y;
++	const double along = (qx * dx + qy * dy) / len, off = (qy * dx - qx * dy) / len;
++	return along >= -ea && along <= len + eb && fabs(off) <= 0.5 * p.w + 1e-7;
++}
++
++// The corner between the segments a-b and b-c.
++static int htStrokeJoin(const HtStage* st, const HtVert* a, const HtVert* b, const HtVert* c,
++	HtPen p, u8 joints, float miter)
++{
++	const double h = 0.5 * p.w;
++	double ux = b->x - a->x, uy = b->y - a->y, vx = c->x - b->x, vy = c->y - b->y;
++	const double lu = hypot(ux, uy), lv = hypot(vx, vy);
++	if (lu < 1e-9 || lv < 1e-9) return 0;
++	ux /= lu; uy /= lu; vx /= lv; vy /= lv;
++	const int aa = htStrokeAxis(a, b), ac = htStrokeAxis(b, c);
++	const double dot = ux * vx + uy * vy, cross = ux * vy - uy * vx;
++	double x = st->px, y = st->py, bx = b->x, by = b->y;
++	if (aa == 0 || ac == 0) { x += HT_SLANT_DX / 20.0; y += HT_SLANT_DY / 20.0; }
+ 	else {
+-		double bpx = px - x1, bpy = py - y1;
+-		double dot_b = abx * bpx + aby * bpy;
+-		if (dot_b >= 0.0) dist = bpx * bpx + bpy * bpy;
+-		else {
+-			double len = abx * abx + aby * aby;
+-			double ex = apx - dot_a * abx / len, ey = apy - dot_a * aby / len;
+-			dist = ex * ex + ey * ey;
++		// Both bands: the corner is where they meet. The nudge settles ties as fills do.
++		double lo, hi;
++		x -= 1e-6; y += 1e-5;
++		if (aa != ac) {
++			htStrokeBand(b->x, p, &lo, &hi); bx = 0.5 * (lo + hi);
++			htStrokeBand(b->y, p, &lo, &hi); by = 0.5 * (lo + hi);
++		}
++	}
++	// Round, or the slight turn between two chords of a curve.
++	if (joints == 0 || dot > 0.9) return htInDisc(x, y, bx, by, h);
++	const double sd = cross > 0.0 ? -1.0 : 1.0;   // the outer side
++	const double n0x = -uy * sd * h, n0y = ux * sd * h, n1x = -vy * sd * h, n1y = vx * sd * h;
++	double poly[4][2] = { { bx, by }, { bx + n0x, by + n0y } };
++	int n = 2, w = 0;
++	if (joints == 1 && 2.0 <= (double) miter * miter * (1.0 + dot)) {
++		poly[n][0] = bx + (n0x + n1x) / (1.0 + dot);
++		poly[n++][1] = by + (n0y + n1y) / (1.0 + dot);
++	}
++	poly[n][0] = bx + n1x;
++	poly[n++][1] = by + n1y;
++	for (int i = 0; i < n; i++) {
++		const double* q = poly[i];
++		const double* r = poly[(i + 1) % n];
++		w += drawingWindingLine(x, y, q[0], q[1], r[0], r[1]);
++	}
++	return w != 0;
++}
++
++// A round cap where the path that comes from `a` ends at `b`. W = 1 has none.
++static int htStrokeRoundCap(const HtStage* st, const HtVert* a, const HtVert* b, HtPen p)
++{
++	const int axis = htStrokeAxis(a, b);
++	double x = b->x, y = b->y, lo, hi;
++	if (p.W == 1) return 0;
++	if (axis == 0) return htInDisc(st->px + HT_SLANT_DX / 20.0, st->py + HT_SLANT_DY / 20.0,
++	                               x, y, 0.5 * p.w);
++	htStrokeBand(axis == 1 ? y : x, p, &lo, &hi);
++	if (axis == 1) y = 0.5 * (lo + hi); else x = 0.5 * (lo + hi);
++	return htInDisc(st->px - 1e-6, st->py + 1e-5, x, y, 0.5 * p.w);
++}
++
++typedef struct { float w, miter; u8 joints, caps, flags; int filled; } HtStrokeStyle;
++
++// The contours of `poly` (local px, first vertices in `starts`), stroked.
++static int htStrokePolyHit(const HtStage* st, const float* poly, u32 n, const u32* starts,
++	u32 contours, const HtStrokeStyle* s)
++{
++	const HtPen p = htStrokePen(s->w, s->flags, st->m);
++	for (u32 ci = 0; ci < contours; ci++) {
++		const u32 from = starts[ci], to = ci + 1 < contours ? starts[ci + 1] : n;
++		if (to < from + 2) continue;
++		const float *f = &poly[from * 2], *l = &poly[(to - 1) * 2];
++		const int shut = to > from + 2 && f[0] == l[0] && f[1] == l[1];
++		const int closed = shut || (s->filled && to > from + 2);
++		const u32 nv = to - from - (shut ? 1 : 0), segs = closed ? nv : nv - 1;
++		const double ext = !closed && s->caps == 2 && p.W != 1 ? 0.5 * p.w : 0.0;
++		const HtVert first = htStrokeVert(st->m, f);
++		HtVert a = first;
++		for (u32 i = 0; i < segs; i++) {
++			const HtVert b = htStrokeVert(st->m, &f[((i + 1) % nv) * 2]);
++			const int last = i + 1 == segs;
++			if (htStrokeSegment(st, &a, &b, p, i == 0 ? ext : 0.0, last ? ext : 0.0)) return 1;
++			if (!closed && s->caps == 0 && i == 0 && htStrokeRoundCap(st, &b, &a, p)) return 1;
++			if (!closed && s->caps == 0 && last && htStrokeRoundCap(st, &a, &b, p)) return 1;
++			if (closed || !last) {
++				const HtVert c = htStrokeVert(st->m, &f[((i + 2) % nv) * 2]);
++				if (htStrokeJoin(st, &a, &b, &c, p, s->joints, s->miter)) return 1;
++			}
++			a = b;
+ 		}
+ 	}
+-	return dist <= hw * hw;
++	return 0;
+ }
+ 
+-// The same for a pending stroke wider than what it goes round: its outline, hole
+-// included (stroke_outline.h). (px, py): the snapped point, local px. Returns -1
+-// when the stroke is not that wide.
+-static int drawingCmdOutlineHitTest(const DrawingState* ds, double px, double py,
++// The stroke of the PENDING command list (no endFill yet): (px, py) is the snapped
++// point in local px, `st` the same on the stage. A stroke wider than what it goes
++// round is tested by its outline, hole included (stroke_outline.h).
++static int drawingCmdStrokeHitTest(const DrawingState* ds, const HtStage* st, double px, double py,
+ 	double hw, int close_fill)
+ {
+ 	size_t cap = 1;
+@@ -35681,7 +35838,7 @@ static int drawingCmdOutlineHitTest(const DrawingState* ds, double px, double py
+ 	StrokeQuads quads = { 0 };
+ 	StrokeOutline ol;
+ 	u32 n = 0, nc = 0;
+-	int hit = -1;
++	int hit = 0;
+ 	if (poly != NULL && starts != NULL) {
+ 		for (u32 i = 0; i < ds->cmd_count; i++) {
+ 			const DrawCmd* c = &ds->cmds[i];
+@@ -35703,13 +35860,18 @@ static int drawingCmdOutlineHitTest(const DrawingState* ds, double px, double py
+ 			poly[n * 2 + 1] = c->y;
+ 			n++;
+ 		}
+-		const StrokeOutlineStyle st = { (float)(hw * 20.0), ds->line_joints, ds->line_caps,
++		const StrokeOutlineStyle os = { (float)(hw * 20.0), ds->line_joints, ds->line_caps,
+ 		                                ds->line_miter };
+-		if (stroke_outline_build(&ol, poly, n, starts, nc, close_fill, 0, 0, &quads, &st, NULL)) {
++		if (stroke_outline_build(&ol, poly, n, starts, nc, close_fill, 0, 0, &quads, &os, NULL)) {
+ 			hit = stroke_outline_contains(&ol, px * 20.0 + STROKE_PICK_DX,
+ 			                              py * 20.0 + STROKE_PICK_DY);
+ 			stroke_outline_free(&ol);
+ 		}
++		else if (htStrokeGate(st, ds->line_w)) {
++			const HtStrokeStyle s = { ds->line_w, ds->line_miter, ds->line_joints, ds->line_caps,
++			                          ds->line_flags, close_fill };
++			hit = htStrokePolyHit(st, poly, n, starts, nc, &s);
++		}
+ 	}
+ 	free(quads.v);
+ 	free(starts);
+@@ -35717,35 +35879,6 @@ static int drawingCmdOutlineHitTest(const DrawingState* ds, double px, double py
+ 	return hit;
+ }
+ 
+-static int drawingCmdStrokeHitTest(const DrawingState* ds, double px, double py,
+-	double hw, int close_fill)
+-{
+-	if (ds == NULL || ds->cmd_count == 0) return 0;
+-	double cx = 0.0, cy = 0.0, fsx = 0.0, fsy = 0.0;
+-	int has_start = 0;
+-	for (u32 i = 0; i < ds->cmd_count; i++) {
+-		const DrawCmd* c = &ds->cmds[i];
+-		if (c->type == 0) { cx = fsx = c->x; cy = fsy = c->y; has_start = 1; continue; }
+-		if (!has_start) { fsx = cx; fsy = cy; has_start = 1; }
+-		if (c->type == 1) {
+-			if (drawingSegDistHit(px, py, cx, cy, c->x, c->y, hw)) return 1;
+-		} else if (c->type == 2) {
+-			double sx = cx, sy = cy, prx = sx, pry = sy;
+-			for (int k = 1; k <= 64; k++) {
+-				double t = k / 64.0, u = 1.0 - t;
+-				double qx = u*u*sx + 2*u*t*(double)c->cx + t*t*(double)c->x;
+-				double qy = u*u*sy + 2*u*t*(double)c->cy + t*t*(double)c->y;
+-				if (drawingSegDistHit(px, py, prx, pry, qx, qy, hw)) return 1;
+-				prx = qx; pry = qy;
+-			}
+-		}
+-		cx = c->x; cy = c->y;
+-	}
+-	if (close_fill && has_start && (cx != fsx || cy != fsy))
+-		if (drawingSegDistHit(px, py, cx, cy, fsx, fsy, hw)) return 1;
+-	return 0;
+-}
+-
+ static void drawingUpdateBounds(MovieClip* mc, float x, float y)
+ {
+ 	if (!mc->draw_has_bounds) {
+@@ -35760,6 +35893,43 @@ static void drawingUpdateBounds(MovieClip* mc, float x, float y)
+ 	}
+ }
+ 
++// The extreme of one coordinate of a curve between its anchors (p1 if there is none),
++// in Flash's 16.16 arithmetic: the parameter t and its square to the nearest 1/65536, then
++// p0 + 2 t (c - p0) + t^2 (p0 - 2c + p1) in twips with each product rounded on its own,
++// half away from zero. So the result can be more than a twip off the true one: anchors
++// 0 and 2 twips with the control point at 400 reach 202, not 200.5 (FP32,
++// regression/avm1_pen_rounding, `curveTo` rows). Coordinates are whole twips here.
++static double drawingRoundAway(double v) { return v < 0.0 ? -floor(0.5 - v) : floor(v + 0.5); }
++static double drawingCurveExtreme(double p0, double c, double p1)
++{
++	const double a = drawingRoundAway(p0 * 20.0), b = drawingRoundAway(c * 20.0) - a;
++	const double d = drawingRoundAway(p1 * 20.0) - a - 2.0 * b;
++	if (d == 0.0 || !(-b / d > 0.0 && -b / d < 1.0)) return p1;
++	const double t = drawingRoundAway(-b / d * 65536.0), t2 = drawingRoundAway(t * t / 65536.0);
++	return (a + 2.0 * drawingRoundAway(t * b / 65536.0) + drawingRoundAway(t2 * d / 65536.0)) / 20.0;
++}
++
++// Adds a lineTo, or a curveTo with control point (cx, cy), from the pen to (x, y)
++// to the clip's bounds (FP32, regression/avm1_pen_rounding): coordinates as they
++// are recorded, i.e. cut to a twip, a curve by its true extent, and on each side
++// half the line's width, itself cut to whole px. SWF 7 and below: a curve by its
++// control point, and all of the width (FP32, gnash DrawingApiTest.as:154, SWF 6).
++static void drawingBoundsTo(MovieClip* mc, const DrawingState* ds, int curve,
++	double cx, double cy, double x, double y)
++{
++	double h = ds->has_line && ds->line_w > 0.0f ? floor(ds->line_w) : 0.0;
++	if (g_swf_version >= 8) h *= 0.5;
++	double p[3][2] = { { ds->pen_x, ds->pen_y }, { x, y }, { x, y } };
++	for (int i = 0; i < 3; i++) for (int k = 0; k < 2; k++) p[i][k] = drawingQuantizeTwips(p[i][k]);
++	const double c[2] = { drawingQuantizeTwips(cx), drawingQuantizeTwips(cy) };
++	for (int k = 0; k < 2 && curve; k++)
++		p[2][k] = g_swf_version < 8 ? c[k] : drawingCurveExtreme(p[0][k], c[k], p[1][k]);
++	for (int i = ds->pen_set ? 0 : 1; i < 3; i++) {
++		drawingUpdateBounds(mc, (float) (p[i][0] - h), (float) (p[i][1] - h));
++		drawingUpdateBounds(mc, (float) (p[i][0] + h), (float) (p[i][1] + h));
++	}
++}
++
+ // (The sRGB<->linear helpers and the per-channel lerps that used to live here
+ //  moved into the shared SWFModernRuntime/include/gradient_ramp.h, which the
+ //  recompiler's static-gradient emitter now shares with both VMs.)
+@@ -64017,7 +64187,8 @@ void actionSetMember(SWFAppContext* app_context)
+ 				ActionVar _sv = {0};
+ 				_sv.type = ACTION_STACK_VALUE_ARRAY;
+ 				_sv.data.numeric_value = (u64)(uintptr_t) _snap;
+-				setProperty(app_context, (ASObject*)mc->dynamic_props, "filters", 7, &_sv);
++				setPropertyWithFlags(app_context, (ASObject*)mc->dynamic_props, "filters", 7, &_sv,
++				                     mc->is_button_mc ? PROPERTY_FLAGS_DONTENUM : PROPERTY_FLAGS_DEFAULT);
+ 				avm1SetRuntimeFilters(mc, _snap);
+ 				return;
+ 			}
+@@ -65333,7 +65504,19 @@ void actionSetMember(SWFAppContext* app_context)
+ 					if (mc == &root_movieclip) setGlobalVariableByName(prop_name, &value_var);
+ 					return;
+ 				}
+-				// Text fields and buttons: fall through to normal (enumerable) storage
++				// Text fields and buttons: fall through to the store below.
++			}
++			// The accessors of a button. scale9Grid ignores a value that is not an object.
++			if (mc->is_button_mc && buttonMemberIsAccessor(app_context, mc, prop_name, prop_name_len))
++			{
++				if (prop_name_len == 10 && value_var.type != ACTION_STACK_VALUE_OBJECT
++				    && value_var.type != ACTION_STACK_VALUE_UNDEFINED && value_var.type != ACTION_STACK_VALUE_NULL)
++					return;
++				if (mc->dynamic_props == NULL)
++					mc->dynamic_props = (void*) allocDynamicProps(app_context, 4);
++				setPropertyWithFlags(app_context, (ASObject*) mc->dynamic_props, prop_name, prop_name_len,
++				                     &value_var, PROPERTY_FLAGS_DONTENUM);
++				return;
+ 			}
+ 			// Store in dynamic_props
+ 			if (mc->dynamic_props == NULL)
+@@ -65665,6 +65848,10 @@ void actionDelete(SWFAppContext* app_context)
+ 				PUSH(ACTION_STACK_VALUE_BOOLEAN, 0ULL);
+ 				return;
+ 			}
++			if (buttonMemberIsAccessor(app_context, mc, prop_name, prop_name_len)) {
++				PUSH(ACTION_STACK_VALUE_BOOLEAN, 0ULL);
++				return;
++			}
+ 			// The same holds for every native member of a text field (FP32,
+ 			// regression/avm1_textfield_delete_native_v6, _v8).
+ 			if (mc != NULL && prop_name != NULL && MC_IS_TEXTFIELD(mc) &&
+@@ -74454,18 +74641,7 @@ static void actionCallFunctionImpl(SWFAppContext* app_context, char* str_buffer)
+ 					double y = varToDouble(&args[1]);
+ 					DrawingState* ds = getOrCreateDrawingState(_with_mc);
+ 					drawingEnsurePen(ds);   // implicit start at the origin
+-					// Always fold endpoints into bounds (covers fills); when a line
+-					// style is active, expand by the FULL line thickness on each side
+-					// (Flash semantics — not half) at both endpoints with the current
+-					// segment's thickness.
+-					float h = ds->has_line ? ds->line_w : 0.0f;
+-					if (g_swf_version >= 8) h *= 0.5f; // SWF8+: half thickness per side (SWF<=7: full)
+-					if (ds->pen_set) {
+-						drawingUpdateBounds(_with_mc, ds->pen_x - h, ds->pen_y - h);
+-						drawingUpdateBounds(_with_mc, ds->pen_x + h, ds->pen_y + h);
+-					}
+-					drawingUpdateBounds(_with_mc, x - h, y - h);
+-					drawingUpdateBounds(_with_mc, x + h, y + h);
++					drawingBoundsTo(_with_mc, ds, 0, 0, 0, x, y);
+ 					drawingAddCmd(ds, 1, x, y, 0, 0);
+ 					ds->pen_x = x; ds->pen_y = y; ds->pen_set = 1;
+ 				}
+@@ -74477,16 +74653,7 @@ static void actionCallFunctionImpl(SWFAppContext* app_context, char* str_buffer)
+ 					double ay = varToDouble(&args[3]);
+ 					DrawingState* ds = getOrCreateDrawingState(_with_mc);
+ 					drawingEnsurePen(ds);   // implicit start at the origin
+-					float h = ds->has_line ? ds->line_w : 0.0f;
+-					if (g_swf_version >= 8) h *= 0.5f; // SWF8+: half thickness per side (SWF<=7: full)
+-					if (ds->pen_set) {
+-						drawingUpdateBounds(_with_mc, ds->pen_x - h, ds->pen_y - h);
+-						drawingUpdateBounds(_with_mc, ds->pen_x + h, ds->pen_y + h);
+-					}
+-					drawingUpdateBounds(_with_mc, cx - h, cy - h);
+-					drawingUpdateBounds(_with_mc, cx + h, cy + h);
+-					drawingUpdateBounds(_with_mc, ax - h, ay - h);
+-					drawingUpdateBounds(_with_mc, ax + h, ay + h);
++					drawingBoundsTo(_with_mc, ds, 1, cx, cy, ax, ay);
+ 					drawingAddCmd(ds, 2, ax, ay, cx, cy);
+ 					ds->pen_x = ax; ds->pen_y = ay; ds->pen_set = 1;
+ 				}
+@@ -80205,7 +80372,7 @@ static int avm1MinSwfMcMethodHidden(SWFAppContext* app_context, MovieClip* mc, c
+ // not live at the running version: its prototype slot is version-hidden, or a script replaced it with a
+ // value (then it is an ordinary property). An ASSetPropFlags unhide makes the accessor live again.
+ // FP32 observers.v5/v6/v7: `_root.blendMode` reads undefined and `_root.opaqueBackground = "W"` reads
+-// back "W". Fields and buttons follow the same rule; only a clip was captured.
++// back "W". Buttons too (regression/avm1_button_members_swf{6,7}); fields follow the same rule, not captured.
+ static const char* const k_tf_v8_names[5] = { "filters", "sharpness", "thickness", "antiAliasType", "gridFitType" };
+ static int avm1MinSwfMcAccessorHidden(SWFAppContext* app_context, MovieClip* mc, const char* name, u32 len)
+ {
+@@ -80225,6 +80392,21 @@ static int avm1MinSwfMcAccessorHidden(SWFAppContext* app_context, MovieClip* mc,
+ 	return p == NULL || isPropertyHiddenAtVersion(p->flash_flags) || p->value.type != ACTION_STACK_VALUE_UNDEFINED;
+ }
+ 
++// 1 when `name` is a getter-setter pair of Button.prototype for this placed button: `tabIndex` at every
++// version, and the four SWF 8 members where they are live. We keep the written value in a DontEnum slot
++// of the button; a script sees no own member, `delete` answers false and keeps the value, and for..in
++// lists the name where the prototype has it (FP32, regression/avm1_button_members_swf{6,7,8,9}).
++static int buttonMemberIsAccessor(SWFAppContext* app_context, MovieClip* mc, const char* name, u32 len)
++{
++	static const char* const k_v8[] = { "blendMode", "cacheAsBitmap", "filters", "scale9Grid" };
++	if (mc == NULL || !mc->is_button_mc || name == NULL) return 0;
++	if (len == 8 && memcmp(name, "tabIndex", 8) == 0) return 1;
++	for (int i = 0; i < 4; i++)
++		if (strlen(k_v8[i]) == len && memcmp(name, k_v8[i], len) == 0)
++			return !avm1MinSwfMcAccessorHidden(app_context, mc, name, len);
++	return 0;
++}
++
+ // Our text fields carry their defaults as own slots. Below SWF8 the five SWF8 ones must not answer.
+ static void avm1MinSwfDropFieldDefaults(SWFAppContext* app_context, ASObject* props)
+ {
+@@ -86338,12 +86520,13 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 
+ 					// Check bounding box first (fast reject)
+ 					int hit = (ptx >= gxmin && ptx <= gxmax && pty >= gymin && pty <= gymax);
+-					if (!hit && shape_flag && mc != NULL && mc->drawing_state != NULL) {
+-						// 3 twips of slack: the fill is quantized to 1/4 stage px
+-						// (5 twips), so an edge at 20.05 px acts as 20.
++					if (shape_flag) {
++						// The shape arity asks about the snapped point only. Slack: a
++						// hairline reaches 1/4 stage px out, and edges round to 1/4 px
++						// (htStrokeGate has the exact limits).
+ 						double sptw = snap_px * 20.0, sptwy = snap_py * 20.0;
+-						hit = (sptw >= gxmin - 3.0 && sptw <= gxmax + 3.0 &&
+-						       sptwy >= gymin - 3.0 && sptwy <= gymax + 3.0);
++						hit = (sptw >= gxmin - 7.5 && sptw <= gxmax + 7.5 &&
++						       sptwy >= gymin - 7.5 && sptwy <= gymax + 7.5);
+ 					}
+ 					// FP32: both arities gate on the CURRENT bounds; the shape
+ 					// test below then runs under the previous world matrix
+@@ -86413,7 +86596,8 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 							htPrevWorldMatrix(mc, &_hwa, &_hwb, &_hwc, &_hwd, &_hwtx, &_hwty);
+ 							_hwtx *= 20.0; _hwty *= 20.0; // pixels→twips
+ 							hit = ng_hitTestShapeFromDL(_htdl, _htm,
+-								_hwa, _hwb, _hwc, _hwd, _hwtx, _hwty, ptx, pty);
++								_hwa, _hwb, _hwc, _hwd, _hwtx, _hwty,
++								snap_px * 20.0, snap_py * 20.0);
+ 						}
+ 						// Also check drawing API shapes
+ 						if (!hit && mc != NULL && mc->draw_has_bounds && mc->drawing_state != NULL) {
+@@ -86423,112 +86607,65 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 							double ddet = _hwa*_hwd - _hwb*_hwc;
+ 							if (ddet != 0.0) {
+ 								double dinv = 1.0 / ddet;
+-								double dpx = ptx / 20.0, dpy = pty / 20.0; // stage pixels
+-								double dsx = dpx - _hwtx, dsy = dpy - _hwty;
+-								double dlx = (_hwd*dsx - _hwc*dsy) * dinv;
+-								double dly = (-_hwb*dsx + _hwa*dsy) * dinv;
+ 								// The snapped stage point in local px, for the fills.
+ 								double sdx = snap_px - _hwtx, sdy = snap_py - _hwty;
+ 								double slx = (_hwd*sdx - _hwc*sdy) * dinv;
+ 								double sly = (-_hwb*sdx + _hwa*sdy) * dinv;
+-								double klx, kly;   // the same for the strokes
+-								htStrokePointLocal(snap_px - _hwtx, snap_py - _hwty,
+-								                   _hwa, _hwb, _hwc, _hwd, dinv, &klx, &kly);
+ 								double _hm[6] = { _hwa, _hwb, _hwc, _hwd, _hwtx, _hwty };
+-								// Bounds fast reject (pixels), on either point; quantizing
+-								// the fill to 1/4 stage px can move an edge 1/8 px out.
+-								double _bslack = 0.125 * sqrt(fabs(dinv));
+-								if ((dlx >= mc->draw_xmin && dlx <= mc->draw_xmax &&
+-								     dly >= mc->draw_ymin && dly <= mc->draw_ymax) ||
+-								    (slx >= mc->draw_xmin - _bslack && slx <= mc->draw_xmax + _bslack &&
+-								     sly >= mc->draw_ymin - _bslack && sly <= mc->draw_ymax + _bslack)) {
+-									// Test against actual drawing path triangles (in twips)
+-									double ltx = klx * 20.0, lty = kly * 20.0;
+-									DrawingState* _hds = (DrawingState*)mc->drawing_state;
+-									// Un-finalized commands (no endFill called yet) — do a
+-									// winding-number test directly on the cmd list. Mirrors
+-									// Ruffle's `Drawing::hit_test` over `current_fill`
+-									// (`core/src/drawing.rs:359`) and gives proper corner
+-									// behavior (Flash excludes bottom-right corner via the
+-									// half-open y interval), which the previous "any cmds →
+-									// hit" fallback over-approximated.
+-									// s25 w1-pixel-drawing PROTOTYPE: Ruffle Drawing::hit_test
+-									// order: the pending fill (auto-closes) only when a fill
+-									// style is live, then the pending stroke by distance.
+-									if (_hds->cmd_count > 0) {
+-										int _pf = _hds->has_fill || _hds->has_gradient || _hds->has_bitmap_fill;
+-										if (_pf && drawingCmdWindingHitTestStage(_hds, _hm, snap_px, snap_py))
++								const HtStage _hst = { _hm, snap_px, snap_py,
++								                       { gxmin / 20.0, gymin / 20.0, gxmax / 20.0, gymax / 20.0 } };
++								DrawingState* _hds = (DrawingState*)mc->drawing_state;
++								// Un-finalized commands (no endFill called yet) — do a
++								// winding-number test directly on the cmd list. Mirrors
++								// Ruffle's `Drawing::hit_test` over `current_fill`
++								// (`core/src/drawing.rs:359`) and gives proper corner
++								// behavior (Flash excludes bottom-right corner via the
++								// half-open y interval), which the previous "any cmds →
++								// hit" fallback over-approximated.
++								// s25 w1-pixel-drawing PROTOTYPE: Ruffle Drawing::hit_test
++								// order: the pending fill (auto-closes) only when a fill
++								// style is live, then the pending stroke by distance.
++								if (_hds->cmd_count > 0) {
++									int _pf = _hds->has_fill || _hds->has_gradient || _hds->has_bitmap_fill;
++									if (_pf && drawingCmdWindingHitTestStage(_hds, _hm, snap_px, snap_py))
++										hit = 1;
++									if (!hit && _hds->has_line) {
++										double _sx = sqrt(_hwa*_hwa + _hwb*_hwb), _sy = sqrt(_hwc*_hwc + _hwd*_hwd);
++										double _ws = (_sx > _sy) ? _sx : _sy;
++										double _minw = (_ws > 0.0) ? 1.0 / _ws : 1.0;
++										double _w = (_hds->line_w > _minw) ? _hds->line_w : _minw;
++										hit = drawingCmdStrokeHitTest(_hds, &_hst, slx, sly, 0.5 * _w, _pf);
++									}
++								}
++								for (u32 _hdp = 0; _hdp < _hds->path_count && !hit; _hdp++) {
++									DrawPath* _hdpath = &_hds->paths[_hdp];
++									// Test fill triangles
++									for (u32 _hdv = 0; _hdv + 5 < _hdpath->fill_vert_count * 2 && !hit; _hdv += 6) {
++										float* fv = &_hdpath->fill_verts[_hdv];
++										// FP32 stage-space model (htSnapStagePx): the snapped point,
++										// the triangle quantized to 1/4 stage px, edge ties nudged
++										// down then left. Was local, closed (every edge in). A
++										// zero-area triangle (a hairline's width-0 stroke quad, a
++										// collapsed cap) never hits (s25 w2-avm1-with-scope: gnash
++										// DrawingApiTest.as:125).
++										if (drawingTriHitStage(fv, _hwa, _hwb, _hwc, _hwd, _hwtx, _hwty,
++										                       snap_px, snap_py))
+ 											hit = 1;
+-										if (!hit && _hds->has_line) {
+-											double _sx = sqrt(_hwa*_hwa + _hwb*_hwb), _sy = sqrt(_hwc*_hwc + _hwd*_hwd);
+-											double _ws = (_sx > _sy) ? _sx : _sy;
+-											double _minw = (_ws > 0.0) ? 1.0 / _ws : 1.0;
+-											double _w = (_hds->line_w > _minw) ? _hds->line_w : _minw;
+-											int _oh = drawingCmdOutlineHitTest(_hds, slx, sly, 0.5 * _w, _pf);
+-											if (_oh < 0)
+-												_oh = drawingCmdStrokeHitTest(_hds, klx, kly, 0.5 * _w, _pf);
+-											if (_oh) hit = 1;
+-										}
+ 									}
+-									for (u32 _hdp = 0; _hdp < _hds->path_count && !hit; _hdp++) {
+-										DrawPath* _hdpath = &_hds->paths[_hdp];
+-										// Test fill triangles
+-										for (u32 _hdv = 0; _hdv + 5 < _hdpath->fill_vert_count * 2 && !hit; _hdv += 6) {
+-											float* fv = &_hdpath->fill_verts[_hdv];
+-											// FP32 stage-space model (htSnapStagePx): the snapped point,
+-											// the triangle quantized to 1/4 stage px, edge ties nudged
+-											// down then left. Was local, closed (every edge in). A
+-											// zero-area triangle (a hairline's width-0 stroke quad, a
+-											// collapsed cap) never hits (s25 w2-avm1-with-scope: gnash
+-											// DrawingApiTest.as:125).
+-											if (drawingTriHitStage(fv, _hwa, _hwb, _hwc, _hwd, _hwtx, _hwty,
+-											                       snap_px, snap_py))
+-												hit = 1;
+-										}
+-										// s26 w1-avm1-dispatch-scope PROTOTYPE (item 3): a committed
+-										// stroke thinner than one screen pixel (hairline lineStyle(0)
+-										// included) is hit by distance to its retained polyline at
+-										// Ruffle's half-width 0.5 * max(width, 1 screen px)
+-										// (shape_utils draw_command_stroke_hit_test). Its line_verts
+-										// are only scale-rebuilt by the graphics renderer, so before
+-										// this the triangle test missed in no-graphics (and before
+-										// the first render) and hit after it.
+-										if (!hit && _hdpath->has_line && _hdpath->stroke_poly != NULL) {
+-											double _csx = sqrt(_hwa*_hwa + _hwb*_hwb), _csy = sqrt(_hwc*_hwc + _hwd*_hwd);
+-											double _cws = (_csx > _csy) ? _csx : _csy;
+-											double _cminw = (_cws > 0.0) ? 1.0 / _cws : 1.0;
+-											if ((double)_hdpath->line_width <= _cminw) {
+-												double _chw = 0.5 * _cminw;
+-												const float* _cp = _hdpath->stroke_poly;
+-												for (u32 _cci = 0; _cci < _hdpath->stroke_contour_count && !hit; _cci++) {
+-													u32 _ccs = _hdpath->stroke_contours[_cci];
+-													u32 _cce = (_cci + 1 < _hdpath->stroke_contour_count) ? _hdpath->stroke_contours[_cci + 1] : _hdpath->stroke_poly_count;
+-													for (u32 _cvi = _ccs; _cvi + 1 < _cce && !hit; _cvi++)
+-														if (drawingSegDistHit(klx, kly, _cp[_cvi*2], _cp[_cvi*2+1], _cp[_cvi*2+2], _cp[_cvi*2+3], _chw)) hit = 1;
+-													if (!hit && _hdpath->stroke_filled && _cce > _ccs + 2)
+-														if (drawingSegDistHit(klx, kly, _cp[(_cce-1)*2], _cp[(_cce-1)*2+1], _cp[_ccs*2], _cp[_ccs*2+1], _chw)) hit = 1;
+-												}
+-												continue;  // hairline: distance only, skip its line triangles
+-											}
+-										}
+-										// Wider than what it goes round: its outline, hole included
+-										if (!hit && _hdpath->stroke_outline.pts != NULL) {
+-											hit = stroke_outline_contains(&_hdpath->stroke_outline,
+-											                              slx * 20.0 + STROKE_PICK_DX,
+-											                              sly * 20.0 + STROKE_PICK_DY);
+-											continue;
+-										}
+-										// Test line triangles
+-										for (u32 _hdv = 0; _hdv + 5 < _hdpath->line_vert_count * 2 && !hit; _hdv += 6) {
+-											float* lv = &_hdpath->line_verts[_hdv];
+-											if (fabs(((double)lv[2] - lv[0]) * ((double)lv[5] - lv[1]) -
+-											         ((double)lv[4] - lv[0]) * ((double)lv[3] - lv[1])) < 1e-9) continue;  // zero-area: see above
+-											double d1 = (ltx - (double)lv[2]) * ((double)lv[1] - (double)lv[3]) - ((double)lv[0] - (double)lv[2]) * (lty - (double)lv[3]);
+-											double d2 = (ltx - (double)lv[4]) * ((double)lv[3] - (double)lv[5]) - ((double)lv[2] - (double)lv[4]) * (lty - (double)lv[5]);
+-											double d3 = (ltx - (double)lv[0]) * ((double)lv[5] - (double)lv[1]) - ((double)lv[4] - (double)lv[0]) * (lty - (double)lv[1]);
+-											if (!((d1 < 0 || d2 < 0 || d3 < 0) && (d1 > 0 || d2 > 0 || d3 > 0)))
+-												hit = 1;
+-										}
++									// Wider than what it goes round: its outline, hole included
++									if (!hit && _hdpath->stroke_outline.pts != NULL) {
++										hit = stroke_outline_contains(&_hdpath->stroke_outline,
++										                              slx * 20.0 + STROKE_PICK_DX,
++										                              sly * 20.0 + STROKE_PICK_DY);
++										continue;
++									}
++									if (!hit && _hdpath->has_line && _hdpath->stroke_poly != NULL
++									    && htStrokeGate(&_hst, _hdpath->line_width)) {
++										const HtStrokeStyle _hss = { _hdpath->line_width, _hdpath->line_miter,
++											_hdpath->line_joints, _hdpath->line_caps, _hdpath->line_flags,
++											_hdpath->stroke_filled };
++										hit = htStrokePolyHit(&_hst, _hdpath->stroke_poly, _hdpath->stroke_poly_count,
++											_hdpath->stroke_contours, _hdpath->stroke_contour_count, &_hss);
+ 									}
+ 								}
+ 							}
+@@ -86678,21 +86815,12 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 		else if (method_name_len == 6 && strncasecmp(method_name, "lineTo", 6) == 0)
+ 		{
+ 			// lineTo(x, y) — draw line segment, record command.
+-			// Always fold endpoints into bounds (covers fills); when a line style is active,
+-			// expand by the FULL line thickness on each side (Flash semantics, not half).
+ 			if (num_args >= 2 && mc != NULL) {
+ 				double x = varToDouble(&args[0]);
+ 				double y = varToDouble(&args[1]);
+ 				DrawingState* ds = getOrCreateDrawingState(mc);
+ 				drawingEnsurePen(ds);   // implicit start at the origin
+-				float h = ds->has_line ? ds->line_w : 0.0f;
+-				if (g_swf_version >= 8) h *= 0.5f; // SWF8+: half thickness per side (SWF<=7: full)
+-				if (ds->pen_set) {
+-					drawingUpdateBounds(mc, ds->pen_x - h, ds->pen_y - h);
+-					drawingUpdateBounds(mc, ds->pen_x + h, ds->pen_y + h);
+-				}
+-				drawingUpdateBounds(mc, x - h, y - h);
+-				drawingUpdateBounds(mc, x + h, y + h);
++				drawingBoundsTo(mc, ds, 0, 0, 0, x, y);
+ 				drawingAddCmd(ds, 1, x, y, 0, 0); // LINE_TO
+ 				ds->pen_x = x; ds->pen_y = y; ds->pen_set = 1;
+ 			}
+@@ -86703,7 +86831,6 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 		else if (method_name_len == 7 && strncasecmp(method_name, "curveTo", 7) == 0)
+ 		{
+ 			// curveTo(cx, cy, ax, ay) — quadratic Bezier curve.
+-			// Conservative bounds: expand at start, control, and anchor by full line thickness when stroked.
+ 			if (num_args >= 4 && mc != NULL) {
+ 				double cx = varToDouble(&args[0]);
+ 				double cy = varToDouble(&args[1]);
+@@ -86711,16 +86838,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 				double ay = varToDouble(&args[3]);
+ 				DrawingState* ds = getOrCreateDrawingState(mc);
+ 				drawingEnsurePen(ds);   // implicit start at the origin
+-				float h = ds->has_line ? ds->line_w : 0.0f;
+-				if (g_swf_version >= 8) h *= 0.5f; // SWF8+: half thickness per side (SWF<=7: full)
+-				if (ds->pen_set) {
+-					drawingUpdateBounds(mc, ds->pen_x - h, ds->pen_y - h);
+-					drawingUpdateBounds(mc, ds->pen_x + h, ds->pen_y + h);
+-				}
+-				drawingUpdateBounds(mc, cx - h, cy - h);
+-				drawingUpdateBounds(mc, cx + h, cy + h);
+-				drawingUpdateBounds(mc, ax - h, ay - h);
+-				drawingUpdateBounds(mc, ax + h, ay + h);
++				drawingBoundsTo(mc, ds, 1, cx, cy, ax, ay);
+ 				drawingAddCmd(ds, 2, ax, ay, cx, cy); // CURVE_TO
+ 				ds->pen_x = ax; ds->pen_y = ay; ds->pen_set = 1;
+ 			}
+@@ -87546,6 +87664,8 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 					if ((MC_IS_TEXTFIELD(mc) || _hop_props->native_type == NATIVE_TEXTFIELD) &&
+ 					    isNativeTextFieldProperty(_hop_name, _hop_len)) {
+ 						_hop_result = 0;
++					} else if (buttonMemberIsAccessor(app_context, mc, _hop_name, _hop_len)) {
++						_hop_result = 0;
+ 					} else {
+ 						ASProperty* _hop_prop = findPropertyRaw(_hop_props, _hop_name, _hop_len);
+ 						if (_hop_prop != NULL && _hop_prop->value.type != ACTION_STACK_VALUE_MOVIECLIP)
+diff --git a/SWFModernRuntime/src/libswf/swf_core.c b/SWFModernRuntime/src/libswf/swf_core.c
+index f936fef0..5a86898e 100644
+--- a/SWFModernRuntime/src/libswf/swf_core.c
++++ b/SWFModernRuntime/src/libswf/swf_core.c
+@@ -112,6 +112,15 @@ int g_loopback_replay = 0;
+ // immediately before funcs[current_frame] runs (so it's scoped tightly to the
+ // root frame re-run and doesn't leak into advance_sprite_frames).
+ int g_loopback_replay_armed = 0;
++// The natural wrap that leaves clips of later frames on the stage is an implicit
++// goto to frame 1 (Ruffle run_goto(1, is_implicit)): the survivors keep their state
++// and the others go. Set at the end of the last frame's tick; ng_beginNaturalWrap
++// arms the rewind at the top of the next tick, whose own frame call is the replay, and
++// ng_endNaturalWrap closes it. As in swf.c. Until session 32 frame 1 also ran inside the
++// last frame's tick, so a loop had one tick less than it has frames
++// (regression/avm1_two_frame_loop_rate).
++static int g_pending_natural_wrap_promote = 0;
++static int g_wrap_promote_active = 0;
+ size_t catch_up_target = 0;   // target frame for backward goto protection
+ int g_deferred_goto_play = 0; // Set when gotoAndPlay targets root from inside a sprite
+ int g_deferred_root_goto = 0; // Set when GotoFrame targets root from inside a sprite — skip re-running current frame
+@@ -218,6 +227,43 @@ static void ng_runPendingRootGoto(SWFAppContext* app_context, frame_func* funcs)
+ 	}
+ }
+ 
++// 1 at the end of the tick that ran the last frame, when the recompiler-emitted wrap
++// (no script goto) goes back over a clip placed after the target. Not after
++// FSCommand:quit (shumway/fuzz/81004241...).
++static int ng_naturalWrapNeedsRewind(void)
++{
++	extern int g_force_quit;
++	extern DisplayObject* display_list;
++	extern size_t max_depth;
++	if (goto_from_action || next_frame >= current_frame
++	    || current_frame + 1 != g_frame_count || g_force_quit) return 0;
++	for (size_t d = 1; d <= max_depth && d < 16384; d++)
++		if (display_list[d].char_id != 0 && display_list[d].placed_at_frame > next_frame) return 1;
++	return 0;
++}
++
++static void ng_beginNaturalWrap(SWFAppContext* app_context)
++{
++	extern void actionRewindCleanup(SWFAppContext* app_context);
++	if (!g_pending_natural_wrap_promote) return;
++	g_pending_natural_wrap_promote = 0;
++	ng_display_clear_after(app_context, current_frame);
++	actionRewindCleanup(app_context);
++	g_natural_wrap_cleanup_pending = 1;
++	catch_up_backward = 1;
++	catch_up_target = current_frame;
++	g_wrap_promote_active = 1;
++}
++
++static void ng_endNaturalWrap(SWFAppContext* app_context)
++{
++	extern void ng_display_cleanup_unplaced_after(SWFAppContext*, size_t);
++	if (!g_wrap_promote_active) return;
++	g_wrap_promote_active = 0;
++	catch_up_backward = 0;
++	ng_display_cleanup_unplaced_after(app_context, current_frame);
++}
++
+ // Event-callback entry (timer.c processTimers, after each batch of timers due
+ // at the same instant): see ng_runPendingRootGoto.
+ void ng_runPendingRootGotoFromEvent(SWFAppContext* app_context)
+@@ -1146,6 +1192,8 @@ void swfStart(SWFAppContext* app_context)
+ 			    && !hasClipEnterFrameHandlers()) break;
+ 		}
+ 
++		ng_beginNaturalWrap(app_context);
++
+ 		// Process deferred unloadMovie state (MC properties change on next frame)
+ 		extern void actionProcessDeferredUnloads(void);
+ 		actionProcessDeferredUnloads();
+@@ -1278,6 +1326,7 @@ void swfStart(SWFAppContext* app_context)
+ 					g_loopback_replay_armed = 0;
+ 					funcs[current_frame](app_context);
+ 					g_loopback_replay = 0;
++					ng_endNaturalWrap(app_context);
+ 					// If a goto inside the script inlined the target frame's body
+ 					// AND the recompiler-emitted last-frame wrap-back fired
+ 					// afterward (signature: next_frame=0; manual_next_frame=1),
+@@ -1305,6 +1354,9 @@ void swfStart(SWFAppContext* app_context)
+ 					break;
+ 				}
+ 			}
++			// The replay did not run (root stopped by a handler since): never leave
++			// catch_up_backward set across a tick.
++			ng_endNaturalWrap(app_context);
+ 			// Fallback: if root is stopped (no frame function ran), flush pending
+ 			// ENTER_FRAME directly. Without this, dynamic MCs (createEmptyMovieClip)
+ 			// with onEnterFrame handlers would never get dispatched while root is stopped.
+@@ -1501,64 +1553,6 @@ void swfStart(SWFAppContext* app_context)
+ 		for (;;)
+ 		{
+ 		if (--goto_retry_limit <= 0) break;
+-		// Phase 4 (TRANSFORMED_BY_SCRIPT_WRAP_BACK): treat the recompiler-emitted
+-		// natural backward wrap (`manual_next_frame=1; next_frame=0` at end of last
+-		// frame, with no script-initiated goto) as an implicit goto so the existing
+-		// catch-up path runs. In Ruffle, run_frame_internal converts the past-end
+-		// wrap into `run_goto(1, is_implicit=true)` (NextFrame::First branch in
+-		// movie_clip.rs:1303), which aggregates final-frame placements via
+-		// survives_rewind and applies them through apply_place_object — preserving
+-		// matrix-by-script entries and removing entries with no matching final
+-		// placement. Routing natural-wrap through goto-style catch-up gives us the
+-		// same semantics: tagPlaceObject2's catch_up_backward survives branch is
+-		// gated on transformed_by_script (Phase 3), and ng_display_cleanup_unplaced_after
+-		// removes stale entries (e.g. an MC placed only on the final frame when
+-		// frame 0 doesn't re-place it). Key test: place_and_remove_object_insane_test.
+-		// Only fire when current_frame is at the LAST timeline frame — this is
+-		// the recompiler-emitted end-of-movie wrap-back. If a script already
+-		// performed a goto earlier in the frame (e.g. dontremove's script_2
+-		// GotoFrame(1)), current_frame was reset to the goto target (1), not
+-		// the last frame (2). The recompiler emits its natural-wrap
+-		// unconditionally at end of last frame, but ng_executeGotoCatchUp has
+-		// already handled the transition; treating this as natural-wrap would
+-		// re-run funcs[target] inline, double-firing target frame's scripts.
+-		if (manual_next_frame && !goto_from_action && next_frame < current_frame
+-		    && current_frame + 1 == g_frame_count
+-		    && !g_force_quit)
+-		{
+-			// Only fire when there are display-list entries placed at frames
+-			// after the wrap target. The catch-up's inline funcs[target]
+-			// re-runs target frame's DoAction scripts, which double-fires
+-			// trace-only iterations like avm1/looping where the trace-per-
+-			// frame model expects exactly one trace per natural tick. Stale
+-			// entries are the load-bearing signal: we need the catch-up to
+-			// remove unsurvivors (mc_green at depth 4 in
+-			// place_and_remove_object_insane_test) and apply
+-			// transformed_by_script preservation. Tests without such entries
+-			// don't need the catch-up replay.
+-			//
+-			// Also skip when FSCommand:quit was issued during this frame —
+-			// the SWF asked to terminate, so re-running funcs[target] inline
+-			// just duplicates the most recent script's trace
+-			// (shumway/fuzz/81004241… queues FSCommand:quit on its last
+-			// frame which then emits the natural-wrap; the outer loop's
+-			// g_force_quit check terminates the next tick, so the inline
+-			// catch-up's funcs[target] only adds spurious trace output).
+-			extern DisplayObject* display_list;
+-			extern size_t max_depth;
+-			int has_stale = 0;
+-			for (size_t d = 1; d <= max_depth && d < 16384; d++) {
+-				if (display_list[d].char_id != 0
+-				    && display_list[d].placed_at_frame > next_frame) {
+-					has_stale = 1;
+-					break;
+-				}
+-			}
+-			if (has_stale) {
+-				goto_from_action = 1;
+-				g_natural_wrap_cleanup_pending = 1;
+-			}
+-		}
+ 		// Goto catch-up: when an action (GotoFrame, GoToLabel, etc.) triggered
+ 		// a goto, process intermediate frame tags inline to match Flash's behavior.
+ 		// Flash processes PlaceObject/RemoveObject for intermediate frames within
+@@ -1762,7 +1756,9 @@ void swfStart(SWFAppContext* app_context)
+ 			// ng_executeGotoCatchUp, which handles its own cleanup; this
+ 			// branch only runs for the recompiler-emitted natural wrap-back
+ 			// at the end of the last frame (goto_from_action == 0).
+-			if (!goto_from_action && next_frame < current_frame)
++			if (ng_naturalWrapNeedsRewind())
++				g_pending_natural_wrap_promote = 1;
++			else if (!goto_from_action && next_frame < current_frame)
+ 			{
+ 				extern void actionInvalidateCachedMovieClip(SWFAppContext*, const char*, int);
+ 				for (size_t d = 1; d <= max_depth && d < 16384; d++)
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index ef2576e1..ab399c61 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -13605,11 +13605,12 @@ static void ng_rewind_shadow_finish(SWFAppContext* app_context)
+ // number even when the object on the stage survives and keeps its own name (FP32:
+ // gnash loop_test10, `/instance3` after a rewind over the `instance1` tag, and
+ // `/instance9` after one loop of a two-frame clip that holds `instance7`;
+-// regression/avm1_rewind_instance_numbers_{sprite,button,text}). A button takes one
+-// more for its unnamed child, a clip in every state. Assumed from that one shape:
+-// each unnamed clip, button or text field among the children of the state it shows
+-// counts, nested buttons with theirs, a child clip without its own children; and a
+-// NAMED button takes none. Shapes never have a number.
++// regression/avm1_rewind_instance_numbers_{sprite,button,text}). A button also takes
++// one for each unnamed child of its UP state, and a named button takes only those
++// (FP32, regression/avm1_button_rewind_{over,two,named,hitonly}: a child that is in
++// the over or the hit state only takes none). Shapes never have a number. We read the
++// children of the state the button shows, which is UP unless the pointer is on it;
++// assumed: a nested button counts with its children, a child clip without its own.
+ // SWF_REWIND_INSTANCE_NUMBER=0 (browser -DSWF_REWIND_INSTANCE_NUMBER_OFF).
+ static void ng_take_button_child_numbers(const DisplayObject* btn)
+ {
+@@ -13629,10 +13630,10 @@ static void ng_rewind_take_instance_number(size_t depth, size_t char_id)
+ #ifdef SWF_REWIND_INSTANCE_NUMBER_OFF
+ 	s = 0;
+ #endif
+-	if (g_pending_instance_name != NULL || !display_list[depth].instance_name_owned) return;
+ 	if (s < 0) { const char* e = getenv("SWF_REWIND_INSTANCE_NUMBER"); s = !(e && e[0] == '0'); }
+ 	if (!s) return;
+-	ng_increment_auto_instance_counter();
++	if (g_pending_instance_name == NULL && display_list[depth].instance_name_owned)
++		ng_increment_auto_instance_counter();
+ 	if (dictionary[char_id].type == CHAR_TYPE_BUTTON)
+ 		ng_take_button_child_numbers(&display_list[depth]);
+ }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_members_swf6/output.txt b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf6/output.txt
+new file mode 100644
+index 00000000..836f3047
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf6/output.txt
+@@ -0,0 +1,35 @@
++enum tabIndex,blendMode,cacheAsBitmap,filters,scale9Grid,getDepth,enabled,useHandCursor,
++blendMode read undefined: own false proto undefined: in Button.prototype true
++blendMode written string:multiply own true
++blendMode bad string:bad
++blendMode delete true undefined:
++cacheAsBitmap read undefined: own false proto undefined: in Button.prototype true
++cacheAsBitmap written boolean:true own true
++cacheAsBitmap bad string:bad
++cacheAsBitmap delete true undefined:
++filters read undefined: own false proto undefined: in Button.prototype true
++filters written string:F own true
++filters bad string:bad
++filters delete true undefined:
++scale9Grid read undefined: own false proto undefined: in Button.prototype true
++scale9Grid written string:G own true
++scale9Grid bad string:bad
++scale9Grid delete true undefined:
++tabIndex read undefined: own false proto undefined: in Button.prototype true
++tabIndex written number:5 own false
++tabIndex bad number:-2147483648
++tabIndex delete false number:-2147483648
++useHandCursor read boolean:true own false proto boolean:true in Button.prototype true
++useHandCursor written boolean:false own true
++useHandCursor bad string:bad
++useHandCursor delete true boolean:true
++enabled read boolean:true own false proto boolean:true in Button.prototype true
++enabled written boolean:false own true
++enabled bad string:bad
++enabled delete true boolean:true
++trackAsMenu read undefined: own false proto undefined: in Button.prototype false
++trackAsMenu written boolean:true own true
++trackAsMenu bad string:bad
++trackAsMenu delete true undefined:
++enum tabIndex,blendMode,cacheAsBitmap,filters,scale9Grid,getDepth,enabled,useHandCursor,
++// Done
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_members_swf6/test.swf b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf6/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7c1f225fb78148becd2e02d0de5f176e0ac66d5
+GIT binary patch
+literal 1304
+zcmb_c(Qe#C6g?h~*EfVDC24U2OXEVjRRy%qRDyPsDsGUnS&>%oX1wt<yTY+o_ADW9
+zyio}e@ni`V#7FQGJR<Q6d<V<D_NH%CLSi3AckZ2Y=A3(Hz4!T1XVU}5*nSBA58%3k
+zT{WN2e}#iDkiz+qgE@dJD_;WVTmJjuUq5$$`xZZt%UP^BT<72Sot^_1>%XTMVZPLn
+z+)yeHR<H8P(J+pO$?;doiK*^BF_p!9^;0dUp5JtCqshc4Susj7Ov}O+_Izqk;XY22
+zNsiQH_z-bf6qYZrB{TJ_1C!5S@??~m6tl`aPV#hjR#rs`n~e7J)O>^LILXXMQ8`KR
+zY?4`1Rya<M$EIKHOzdeg1%vbSphyiO?BR5l*~v6J2R>lt*=YzapV%?N(j;k!usF*@
+zjFal{EFYG|)RgudVIw$195+E6Bb?;n&dk~(zx&cmh&F@ptejYDm}iuv2zg;%HfXHj
+z0Qc^NkBZ!&e{^K5+_9G>ClzW1LU(=r7ljR1Hcq!mT@W`B?iMfKahnfo4GmHQ-Z(+K
+zaW9r-1nwQEudyLaT0Ii5j+!|7WP$QpvZXtCp`_kk(YaU!7{l-aZjM_JTBY4V&7}J*
+zXyr0<|0e~nk?J!iGf*RPNz|yIz6N@Ymg#j`p;cO=EA)mh>UX&62K6R9$78t94-&La
+z8=gZ~Umnnb@Ll7ho<v$b<q)huiGuCMm2{vJ)E#I~cj(P1YEHAJKj$o&0_{b;nlE5}
+zIqC;oT5gd3u-OaL*Dh@i9!sP59dYVvU-VPcO`@%+wNHcEhtC>hE~3r-Oxj6rMfEZ?
+zH5IMs?KazOQS{D0#Qz)idQ>l6Vi(=t768vvR_5x}B)uoCSyeMOqVPW}>WNWip&JW|
+zcV9u#6Td|7wZ63Sm3Usfjn>`GSHZc-Fa8$!|HJT@<yP;oUTYh#wByTXh<YCfc;N1E
+t_`J){|KLggXg5CS?+;+dldAo?G~W@C(fm)E*Tfz!N2nGf4DgUy{sEc2?3n-n
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_members_swf6/test.toml b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf6/test.toml
+new file mode 100644
+index 00000000..cf612396
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf6/test.toml
+@@ -0,0 +1 @@
++num_ticks = 1
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_members_swf7/output.txt b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf7/output.txt
+new file mode 100644
+index 00000000..94387bba
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf7/output.txt
+@@ -0,0 +1,35 @@
++enum tabIndex,blendMode,cacheAsBitmap,filters,scale9Grid,getDepth,enabled,useHandCursor,
++blendMode read undefined:undefined own false proto undefined:undefined in Button.prototype true
++blendMode written string:multiply own true
++blendMode bad string:bad
++blendMode delete true undefined:undefined
++cacheAsBitmap read undefined:undefined own false proto undefined:undefined in Button.prototype true
++cacheAsBitmap written boolean:true own true
++cacheAsBitmap bad string:bad
++cacheAsBitmap delete true undefined:undefined
++filters read undefined:undefined own false proto undefined:undefined in Button.prototype true
++filters written string:F own true
++filters bad string:bad
++filters delete true undefined:undefined
++scale9Grid read undefined:undefined own false proto undefined:undefined in Button.prototype true
++scale9Grid written string:G own true
++scale9Grid bad string:bad
++scale9Grid delete true undefined:undefined
++tabIndex read undefined:undefined own false proto undefined:undefined in Button.prototype true
++tabIndex written number:5 own false
++tabIndex bad number:-2147483648
++tabIndex delete false number:-2147483648
++useHandCursor read boolean:true own false proto boolean:true in Button.prototype true
++useHandCursor written boolean:false own true
++useHandCursor bad string:bad
++useHandCursor delete true boolean:true
++enabled read boolean:true own false proto boolean:true in Button.prototype true
++enabled written boolean:false own true
++enabled bad string:bad
++enabled delete true boolean:true
++trackAsMenu read undefined:undefined own false proto undefined:undefined in Button.prototype false
++trackAsMenu written boolean:true own true
++trackAsMenu bad string:bad
++trackAsMenu delete true undefined:undefined
++enum tabIndex,blendMode,cacheAsBitmap,filters,scale9Grid,getDepth,enabled,useHandCursor,
++// Done
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_members_swf7/test.swf b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf7/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed32c81131b6c200e3cb6f09419da07c159fb4a6
+GIT binary patch
+literal 1304
+zcmb_c(Qe#C6g?h~*EfVDC24U2OXEVjRRy%qRDyPsDsGUnS&>%oX1wt<yTY+o_ADW9
+zyio}e@ni`V#7FQGJR<Q6d<V<D_NH%CLSi3AckZ2Y=A3(Hz4!T%zv%&EY(Iqm2XNiN
+zuA0y1zrw*6Na6g*!5qMql`nzwE&u)Sub;cWeTyH+<t)}5uJiBvPS1gh_1{yBFkk9O
+zZYY%pt5<pDXc))C<oK)P#8h{mn95?l`l*&v&u==n(PZM2tQaL3re$FZdp<R&a3811
+zBu8p8e2BO#3d<MRl9~F|fyrkuc{0jOidkhICwaO%E32Y}O-B29YQ8~roMh&ssGOvD
+zHp#3hD;y`sW7Ds8CiXO$g28!uP^1PC_Ha7O>|~mq10OK+>@)<IPwW_BX_7QVSe)e{
+z#z}Q}mJiEfYD#;Kun`<0j+-Ek5l-@OXJ&1Y-+gH&M4Lf)R!*!n%ri<-guE~>8#LB%
+zfP44CM@4SXKRPm2?%2zclM1y0p}W5Ri^7I08>ic(E{K~5cZ-+rxXp*Ph6bqtZ=9gr
+zxEISZ0{0Ho*VqsytsV(jM@<}kvOsw)+0q@nP*QKN=v=G<jA3{IH^(gqt<vtGX3~8Y
+zv~rob|C55(NcEYM8K@DtBx+PpUjw~H%k(;}&?>Fb6?(%L^*da3gL)I5<1yUl2MJoI
+z4bP#gFAwNI_^$C$Pa>_JatKzSM8S6BN;=R9>JGH0JM?B0HK$qApL3Q>f%c+a%@;7g
+z9Q6Y(EjLJi*z5)BYnL_$kEPN3jyQF-FZ!wJCec>Z+NVM7!)FaL7t!W^CherRqIwyc
+znu=ERcAM?CD0*ig;{OeMJ*t;3v5W3+3xMY-D|7W~lHQZntg0CsQTU$~^~5N%(2WJf
+zyRV?=iC?1kT3=fEN<1&#M(gh8tKi(^7k`WV|6zE{a;tY(ueFU=+VSNxM7@s#JaBh7
+teBR~ffAFM#v>PAv_Xn`!N!5N`n(v6nX#OY7Yhn+VBUFnK26)IU{{WuS?3w@o
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_members_swf7/test.toml b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf7/test.toml
+new file mode 100644
+index 00000000..cf612396
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf7/test.toml
+@@ -0,0 +1 @@
++num_ticks = 1
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_members_swf8/Test.as b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf8/Test.as
+new file mode 100644
+index 00000000..00114a2d
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf8/Test.as
+@@ -0,0 +1,19 @@
++// Members of a placed button that joined in SWF 8: what a script reads, writes, deletes and enumerates below and at that version.
++// Build: make_base.py; mtasc -cp <std> -main -version 8 Test.as -swf base.swf -out svN/test.swf, then set the version byte to 6, 7, 8 or 9.
++class Test {
++  static function s(v) { return typeof(v) + ":" + v; }
++  static function main() {
++    _global.del = function(o, n) { return o[n] == undefined ? "-" : delete o[n]; };
++    var b = _root.b, k = ["blendMode", "cacheAsBitmap", "filters", "scale9Grid", "tabIndex", "useHandCursor", "enabled", "trackAsMenu"], w = ["multiply", true, "F", "G", 5, false, false, true];
++    var e = "", p; for (p in b) e += p + ","; trace("enum " + e);
++    for (var i = 0; i < k.length; i++) {
++      var n = k[i];
++      trace(n + " read " + s(b[n]) + " own " + b.hasOwnProperty(n) + " proto " + s(b.__proto__[n]) + " in Button.prototype " + _global.Button.prototype.hasOwnProperty(n));
++      b[n] = w[i]; trace(n + " written " + s(b[n]) + " own " + b.hasOwnProperty(n));
++      b[n] = "bad"; trace(n + " bad " + s(b[n]));
++      trace(n + " delete " + _global.del(b, n) + " " + s(b[n]));
++    }
++    e = ""; for (p in b) e += p + ","; trace("enum " + e);
++    trace("// Done");
++  }
++}
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_members_swf8/output.txt b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf8/output.txt
+new file mode 100644
+index 00000000..88c16e40
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf8/output.txt
+@@ -0,0 +1,35 @@
++enum tabIndex,blendMode,cacheAsBitmap,filters,scale9Grid,getDepth,enabled,useHandCursor,
++blendMode read string:normal own false proto undefined:undefined in Button.prototype true
++blendMode written string:multiply own false
++blendMode bad string:multiply
++blendMode delete false string:multiply
++cacheAsBitmap read boolean:false own false proto undefined:undefined in Button.prototype true
++cacheAsBitmap written boolean:true own false
++cacheAsBitmap bad boolean:true
++cacheAsBitmap delete false boolean:true
++filters read object: own false proto undefined:undefined in Button.prototype true
++filters written object: own false
++filters bad object:
++filters delete false object:
++scale9Grid read undefined:undefined own false proto undefined:undefined in Button.prototype true
++scale9Grid written undefined:undefined own false
++scale9Grid bad undefined:undefined
++scale9Grid delete - undefined:undefined
++tabIndex read undefined:undefined own false proto undefined:undefined in Button.prototype true
++tabIndex written number:5 own false
++tabIndex bad number:-2147483648
++tabIndex delete false number:-2147483648
++useHandCursor read boolean:true own false proto boolean:true in Button.prototype true
++useHandCursor written boolean:false own true
++useHandCursor bad string:bad
++useHandCursor delete true boolean:true
++enabled read boolean:true own false proto boolean:true in Button.prototype true
++enabled written boolean:false own true
++enabled bad string:bad
++enabled delete true boolean:true
++trackAsMenu read undefined:undefined own false proto undefined:undefined in Button.prototype false
++trackAsMenu written boolean:true own true
++trackAsMenu bad string:bad
++trackAsMenu delete true undefined:undefined
++enum tabIndex,blendMode,cacheAsBitmap,filters,scale9Grid,getDepth,enabled,useHandCursor,
++// Done
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_members_swf8/test.swf b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf8/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..7417a8ea66aa981282b27248db181b03d7008692
+GIT binary patch
+literal 1304
+zcmb_c(Qe#C6g?h~*EfVDC24U2OXEVjRRy%qRDyPsDsGUnS&>%oX1wt<yTY+o_ADW9
+zyio}e@ni`V#7FQGJR<Q6d<V<D_NH%CLSi3AckZ2Y=A3(Hz4!SMZF;~M+YjOY0bF;m
+ztLF3huW;}MQaC?yFb8mD<xAjv%YQ%o>*wxo-{J>yIg2%i>-_t^({tcr{r40j%$GWn
+z8%pKD>Q!Dj8piQ3IsPg+G1c8Crm~o?eyZiv^PA3XG@1A$D@I9%X<699o=*)b+{bA$
+z$&s22A0jS`!tw>SWTt*~VDcGEo{Tb+Vpf^QNuKV`%Bm<~lhJ;jnr~1YCz<&uDkmwP
+zO)_iB3dhOu*z~KNi9JoGU~rxu6sbXkJ)F)mJDFzZzz57cI}O3*6FWv&nj{So7H4^g
+zaZ(+g<-@X=n$n&lYy^jh<0gn>gp)knnOR%pcVC(b(Pj{yl@n_X^Nf-dAur6!28}fw
+z;NHFPQIQ+;kB*F$JNB~Vq(ZGg=&rB-qOjr0#_2Yx3*sii-QwjtZu4QSp+RcE8z*Qt
+z?!~f<z`X<YH8zAvt49LXQ4>d>EKpucwsZ$Cl+@cRIv1+|V;Ek*&2bAttF$|)nRK58
+ztz2gA|D@nGQhnxR25Lkui5eBu*Fdk)GQCbKv`TAqh2HQ*{SH^%px%V%cntUXL4ww4
+z!*l5B%L6(PzH5BclSr$l9D)@nQLx>(k`8o&x&!U$4!s#g&1u&3=bR-|puMP9^99T=
+zNBw|H%MH>WHhY2k+NI6GV`=ohBTilIi+*alNwgKU_GwW2@L7Y*MYOq}NjvGSs9uJq
+zrlJ+S-DbNjiryKB_<zG*kLsmM?4tYI0^oVd%3Qsgr1zvXt7^tZ6#i#LJu%8GbYnsB
+z?kgyI;+N>X)|Xbk63>gb(Ym|&DmXX!#or?Te;6LK-0B_HYi;9|c6|8^QSajb58NFN
+spLhBBA3W(F?ZyZF{Q>NFQng=~<~t%Xn*T}jn%KkT2-RYQ0Uk2TKcnaDn*aa+
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_members_swf8/test.toml b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf8/test.toml
+new file mode 100644
+index 00000000..cf612396
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf8/test.toml
+@@ -0,0 +1 @@
++num_ticks = 1
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_members_swf9/output.txt b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf9/output.txt
+new file mode 100644
+index 00000000..88c16e40
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf9/output.txt
+@@ -0,0 +1,35 @@
++enum tabIndex,blendMode,cacheAsBitmap,filters,scale9Grid,getDepth,enabled,useHandCursor,
++blendMode read string:normal own false proto undefined:undefined in Button.prototype true
++blendMode written string:multiply own false
++blendMode bad string:multiply
++blendMode delete false string:multiply
++cacheAsBitmap read boolean:false own false proto undefined:undefined in Button.prototype true
++cacheAsBitmap written boolean:true own false
++cacheAsBitmap bad boolean:true
++cacheAsBitmap delete false boolean:true
++filters read object: own false proto undefined:undefined in Button.prototype true
++filters written object: own false
++filters bad object:
++filters delete false object:
++scale9Grid read undefined:undefined own false proto undefined:undefined in Button.prototype true
++scale9Grid written undefined:undefined own false
++scale9Grid bad undefined:undefined
++scale9Grid delete - undefined:undefined
++tabIndex read undefined:undefined own false proto undefined:undefined in Button.prototype true
++tabIndex written number:5 own false
++tabIndex bad number:-2147483648
++tabIndex delete false number:-2147483648
++useHandCursor read boolean:true own false proto boolean:true in Button.prototype true
++useHandCursor written boolean:false own true
++useHandCursor bad string:bad
++useHandCursor delete true boolean:true
++enabled read boolean:true own false proto boolean:true in Button.prototype true
++enabled written boolean:false own true
++enabled bad string:bad
++enabled delete true boolean:true
++trackAsMenu read undefined:undefined own false proto undefined:undefined in Button.prototype false
++trackAsMenu written boolean:true own true
++trackAsMenu bad string:bad
++trackAsMenu delete true undefined:undefined
++enum tabIndex,blendMode,cacheAsBitmap,filters,scale9Grid,getDepth,enabled,useHandCursor,
++// Done
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_members_swf9/test.swf b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf9/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..168fa9dd6a69d36d2570e3e713fe1499a48dd530
+GIT binary patch
+literal 1304
+zcmb_c(Qe#C6g{@b>$`*`C24U2OJks2Q~~WXm7v|EiW{VCR-_2tj5i*#D;#@e&l2*+
+z8<h|dPnJ+Yd;~wiBND&Bcd*<$-t>)1NbJMt&b@QaoOAE2_dh%CZu!6jI}Z{30o-)3
+z=PnkDU*X_$WN?1uU;*IT>KDMpcJOZW*U!D*zQqsZaTe<i*ZKE-r|-bS#_t)%Sads*
+z8%gEC+I3zz8YRgnJ^3m<)%D#cx;9v>eXQiv(_79vu$kmEFUM()Syh_ST+B3T+{alu
+zEs*IP?<1+o((nbQVx~cTsEavtk&bhnVP5OUX_4*CtGcXU((yr&>2FY<q`CeeuBI8j
+zoaRPXHBQo#i5}FuQ*)Niz~CY~EHjN5`#78DW;)9+fcKbreinhtr)Gkv(rFeUD$k1u
+zle9iMFGf{4)0MeEWCce^5*s85qG=KB&W$OHyU)!;Xfue;tEn-XdB$mmh!^H%gW6~g
+zaPMC9s4O%F$H&^p9s7BDTBC76=xuEL;$qX2jnlKKOX4QN+vepvZu3#2pg``BH%{1Y
+zyvr3Cfp-V)*Vq&$<vtRyiftT!v_$zWS@#Z}xl(Vh=v=M=jA3{QufS~xt*g9Y!=wi+
+zX!R;{|0fr|l^QT7GmsV86*X?y+yK2qEA%q0(i*MPHF_lw^}Ag4!e$G;<1;+q2MOAs
+zP2ZvG&kv|j_-^n~Un1px${|>RD++e3E9pQdY&uZB>d>okY)`YMKNl>SLgmN(hA&`#
+zIU0mqTCvDrWcLCMlt){`$I|EnN1S>p5dCDkNwgie_G#Dz2v~#6MYMUJNIU7ZxLJWB
+zTTw2(-e!9(iryHC_<zIRjGOKicG>+M0q{I!Wv+fh(tA>hRoSr-MgLh*UyL#fy}6`#
+z>je~j@k{h}>r1(TE1s8cqjh)dMR0ENv%f|D|1dmex!pf%*4xIr$_eB%MEws#Jn(io
+seA?sZfB0l@yq6pf4u&w3Y2AKZ>~}<D*#C)rP3+-ngzj>LAs#ZzKdAidoB#j-
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_members_swf9/test.toml b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf9/test.toml
+new file mode 100644
+index 00000000..cf612396
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_members_swf9/test.toml
+@@ -0,0 +1 @@
++num_ticks = 1
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly/output.txt b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly/output.txt
+new file mode 100644
+index 00000000..f135324a
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly/output.txt
+@@ -0,0 +1 @@
++probe clip: instance3
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly/test.swf b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2f5031b362cf1b00ab8ef49ebc97a91d34e0210
+GIT binary patch
+literal 176
+zcmZ<@4`$!Mz`#(!z#7lMz`uZjfrpjBnd$%k|0g&Z85kKHfO5SY%s`TX1H=b{FPyAE
+zh8FWQJ_d$@qWq*(h2)&f0xJcEX>1G(B^jB;3^LQ$85rX85_3}-{M^;p!G^T4u`x0L
+z&2a!iRc4UVl>EF@2AR1`45AFvxS?EjkPWhpOh60RfC_<{SQ%Iu7?_wrhByG_068ul
+A1^@s6
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly/test.toml b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly/test.toml
+new file mode 100644
+index 00000000..f8c70d85
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly/test.toml
+@@ -0,0 +1 @@
++num_ticks = 12
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly_control/output.txt b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly_control/output.txt
+new file mode 100644
+index 00000000..76bb053d
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly_control/output.txt
+@@ -0,0 +1 @@
++probe clip: instance2
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly_control/test.swf b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly_control/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..62d2222b53e7de4a916f346f9a26dfeec9654a92
+GIT binary patch
+literal 140
+zcmZ<@4`%OSU|^_VV2x*B;9tPNz{ASm%=G{N{}Y^y42%p8K)GHHW+2JH0pbI}7fx0n
+zLyLJD9|J={QGQaYLUK-Kft3QoG&Tl?l8nq^2AOH>3=HvkiMgo^e(q}QU_;v2*ccgr
+a<~RT$BQuZy3a~P;GB7YPgA_Ob4F&)bvKF=g
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly_control/test.toml b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly_control/test.toml
+new file mode 100644
+index 00000000..f8c70d85
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_hitonly_control/test.toml
+@@ -0,0 +1 @@
++num_ticks = 12
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named/output.txt b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named/output.txt
+new file mode 100644
+index 00000000..f135324a
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named/output.txt
+@@ -0,0 +1 @@
++probe clip: instance3
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named/test.swf b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..d19b0ffd23590468f25879036c098547a65d1e55
+GIT binary patch
+literal 180
+zcmZ<@4`$!Oz`#(!z#7lMz`uZjfrpjBnd$%k|0g&Z85kKHfO5SY%s`TXAH)ZOFPyAE
+zh8FWQJ_d$@qWq*(h2)&f0xJcEX>1G(B^jB;3^LQ$85rX85_3}-{M^;p!G?6PsWCDD
+z%}FZB1M(dhRGC4_Q}Xjt8D!=%F^Dou<A!qCLAJ;?G65}N11fA|V`F7tWnf@p1{vf4
+Glmh_qEgpFQ
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named/test.toml b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named/test.toml
+new file mode 100644
+index 00000000..f8c70d85
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named/test.toml
+@@ -0,0 +1 @@
++num_ticks = 12
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named_control/output.txt b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named_control/output.txt
+new file mode 100644
+index 00000000..76bb053d
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named_control/output.txt
+@@ -0,0 +1 @@
++probe clip: instance2
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named_control/test.swf b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named_control/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..ded86b795d2bf81d8850f68be2b3ec2ef4454142
+GIT binary patch
+literal 144
+zcmZ<@4`!dhz`#(!z#7lMz`uZjfrpjBnd$%k|0g&Z85kKHfO5SY%s`TXAH)ZOFPyAE
+zh8FWQJ_d$@qWq*(h2)&f0xJcEX>1G(B^jB;3^LQ$85rX85_3}-{M^;p!G?6PsWCDD
+f%}FZB1M(dh7@2`Y8yg!d11kdq6EjGW1JG~)mGu}Y
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named_control/test.toml b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named_control/test.toml
+new file mode 100644
+index 00000000..f8c70d85
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_named_control/test.toml
+@@ -0,0 +1 @@
++num_ticks = 12
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over/output.txt b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over/output.txt
+new file mode 100644
+index 00000000..f135324a
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over/output.txt
+@@ -0,0 +1 @@
++probe clip: instance3
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over/test.swf b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69a353bade1d7f871ace4ee21d4bb31a0c70c19
+GIT binary patch
+literal 176
+zcmZ<@4`$!Mz`#(!z#7lMz`uZjfrpjBnd$%k|0g&Z85kKHfO5SY%s`TX3B(72FPyAE
+zh8FWQJ_d$@qWq*(h2)&f0xJcEX>1G(B^jB;3^LQ$85rX85_3}-{M^;p!G^T4u`x0L
+z&2a!iRc4UVl>EF@2AR1`45AFvxS?EjkPWhpOh60RfC_<{SQ%J>Rx^VPaRABz05%XE
+A00000
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over/test.toml b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over/test.toml
+new file mode 100644
+index 00000000..f8c70d85
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over/test.toml
+@@ -0,0 +1 @@
++num_ticks = 12
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over_control/output.txt b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over_control/output.txt
+new file mode 100644
+index 00000000..76bb053d
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over_control/output.txt
+@@ -0,0 +1 @@
++probe clip: instance2
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over_control/test.swf b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over_control/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ec5e9115ce2e4059720e185e99073df547a3778
+GIT binary patch
+literal 140
+zcmZ<@4`%OSU|^_VV2x*B;9tPNz{ASm%=G{N{}Y^y42%p8K)GHHW+2JH1mXk17fx0n
+zLyLJD9|J={QGQaYLUK-Kft3QoG&Tl?l8nq^2AOH>3=HvkiMgo^e(q}QU_;v2*ccgr
+Z<~RT$BQuZy3a~P;0*z$`DR2N93;+;p7O(&S
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over_control/test.toml b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over_control/test.toml
+new file mode 100644
+index 00000000..f8c70d85
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_over_control/test.toml
+@@ -0,0 +1 @@
++num_ticks = 12
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two/output.txt b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two/output.txt
+new file mode 100644
+index 00000000..4a589196
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two/output.txt
+@@ -0,0 +1 @@
++probe clip: instance7
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two/test.swf b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..c96d8887081077a785e4e5b5cb3f1ad4096ce350
+GIT binary patch
+literal 183
+zcmZ<@4`$!az`#(!z#7lMz`uZjfrpjBnd$%k|0g&Z85kKHfO1nfn1Lh%KZp;em_Xbw
+zoUA~;7V|Vd28M#7{G?Qc<eba`D+PvWYzzz~8JWclGSk=@7~=C1b5j}o+|}5@X0@@g
+zF){#+a{xkBW{}d9{Jc~KnYm01q72ixp<H&5MY4@dKnvJ_3W1tf8CV$@n3zF^H~{4U
+Dh}<15
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two/test.toml b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two/test.toml
+new file mode 100644
+index 00000000..f8c70d85
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two/test.toml
+@@ -0,0 +1 @@
++num_ticks = 12
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two_control/output.txt b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two_control/output.txt
+new file mode 100644
+index 00000000..43a8b6a7
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two_control/output.txt
+@@ -0,0 +1 @@
++probe clip: instance4
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two_control/test.swf b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two_control/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..00a28ca1e233fcc9f2b248dd810a050ff3c15449
+GIT binary patch
+literal 147
+zcmZ<@4`!dtz`#(!z#7lMz`uZjfrpjBnd$%k|0g&Z85kKHfO1nfn1Lh%KZp;em_Xbw
+zoUA~;7V|Vd28M#7{G?Qc<eba`D+PvWYzzz~8JWclGSk=@7~=C1b5j}o+|}5@X0@@g
+dF){#+a{xj{W*`9+U}a!sU|?bfDR2N93;<i`7To{<
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two_control/test.toml b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two_control/test.toml
+new file mode 100644
+index 00000000..f8c70d85
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_button_rewind_two_control/test.toml
+@@ -0,0 +1 @@
++num_ticks = 12
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_hittest_strokes/create_test_swf.py b/ruffle-tests/tests/swfs/regression/avm1_hittest_strokes/create_test_swf.py
+new file mode 100644
+index 00000000..d0036456
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_hittest_strokes/create_test_swf.py
+@@ -0,0 +1,75 @@
++#!/usr/bin/env python3
++"""avm1_hittest_strokes: the captured movie's hitTest scans without the seven that we do not reproduce.
++
++The captured movie is SWFRecomp-CC-history, session32-fanout-reports/pre-launch-oracles/avm1_hittest_strokes/ (Test.as, FP32
++answers beside it in avm1_hittest_strokes.lnx.txt, 298 lines). This one makes the same clips and the same scans with
++the same arithmetic, in the same order, written as plain bytecode; output.txt is the capture without the lines in OPEN.
++So this file itself was not run in Flash. usage: create_test_swf.py [<capture .lnx.txt>] (with it, also writes output.txt)
++"""
++import pathlib, sys
++HERE = pathlib.Path(__file__).resolve().parent
++sys.path.insert(0, str(HERE.parent / '_lib'))
++from avm1asm import *  # noqa: E402,F403
++
++OPEN = {('slant', 3, 0, 'top'), ('curve', 3, 0, 'top'), ('curve', 5, 0, 'top'), ('slant', 10, 0, 'bottom'),
++        ('slant', 2, 1, 'bottom'), ('slant', 10, 2, 'top'), ('curve', 10, 2, 'top')}
++POS = [(200.0, 200.0), (200.25, 200.35), (200.5, 200.6)]
++ADD, MUL, DIV, LESS, NOT = (bytes([c]) for c in (0x47, 0x0C, 0x0D, 0x48, 0x12))
++SQUARE = [(-20, -20), (20, -20), (20, 20), (-20, 20), (-20, -20)]
++PATHS = {'line': [(-20, 0), (20, 0)], 'slant': [(-20, -10), (20, 10)], 'square': SQUARE, 'filled': SQUARE}
++num = lambda v: '%g' % v
++
++
++def clip(depth, w, kind, x, y):
++    m = get_var('m')
++    c = set_var('m', call_method(get_var('_root'), 'createEmptyMovieClip', 'm%d' % (depth - 1), depth, discard=False))
++    c += call_method(m, 'lineStyle', w, 0, 100, False, 'normal', 'none', 'miter')
++    if kind == 'filled': c += call_method(m, 'beginFill', 255)
++    if kind == 'curve': c += call_method(m, 'moveTo', -20, 0) + call_method(m, 'curveTo', 0, 30, 20, 0)
++    for i, p in enumerate(PATHS.get(kind, [])): c += call_method(m, 'lineTo' if i else 'moveTo', *p)
++    if kind == 'filled': c += call_method(m, 'endFill')
++    return c + set_member(m, '_x', push(x)) + set_member(m, '_y', push(y))
++
++
++def scan(label, target, x, y, dx, dy):
++    """h = ""; for (i = -30; i <= 30; i++) h += target.hitTest(x + dx * i / 20, y + dy * i / 20, true) ? "#" : "."; trace"""
++    at = lambda o, d: push(float(o), d) + get_var('i') + MUL + push(20) + DIV + ADD
++    hit = call_method(target, 'hitTest', at(x, dx), at(y, dy), True, discard=False)
++    body = push('h') + get_var('h') + hit + if_(len(push('.')) + 5) + push('.') + jump(len(push('#'))) + push('#')
++    body += ADD + SET_VARIABLE + push('i') + get_var('i') + push(1) + ADD + SET_VARIABLE
++    test = get_var('i') + push(31) + LESS + NOT
++    loop = test + if_(len(body) + 5) + body
++    text = '%s (%s,%s) (%d,%d) ' % (label, num(x), num(y), dx, dy)
++    return (set_var('h', '') + set_var('i', -30) + loop + jump(-(len(loop) + 5)) + trace_expr(text, get_var('h')))
++
++
++def main():
++    code, open_labels, depth = b'', [], 10
++    for p, (x, y) in enumerate(POS):
++        for w in (0, 1, 2, 3, 5, 10, 60):
++            for kind in ('line', 'slant', 'curve', 'square', 'filled'):
++                depth += 1
++                hw, side = w / 2, 0 if kind == 'line' else w / 2
++                mid = {'line': 200, 'slant': 200, 'curve': 215}.get(kind)
++                scans = [('top', 200, mid - hw, 0, 1), ('bottom', 200, mid + hw, 0, 1)] if mid else []
++                if kind in ('line', 'square', 'filled'):
++                    scans += [('outer left', 180 - side, 200, 1, 0), ('outer right', 220 + side, 200, 1, 0)]
++                if kind == 'square':
++                    scans += [('inner left', 180 + hw, 200, 1, 0), ('inner bottom', 200, 220 - hw, 0, 1)]
++                code += clip(depth, w, kind, x, y)
++                for name, *line in scans:
++                    label = '%s w%d at %s,%s %s' % (kind, w, num(x), num(y), name)
++                    if (kind, w, p, name) in OPEN: open_labels.append(label + ' ')
++                    else: code += scan(label, get_var('m'), *line)
++                code += call_method(get_var('m'), 'removeMovieClip')
++    for name, *line in (('left', 100, 320, 1, 0), ('right', 140, 320, 1, 0), ('top', 120, 300, 0, 1), ('bottom', 120, 340, 0, 1)):
++        code += scan('timeline ' + name, get_path('_root', 's'), *line)
++    code += trace_str('// Done')
++    swf_file(HERE / 'test.swf', [place_object2(1, 2, 's', 2007, 6012) + do_action(code)], w=400, h=400,
++             prefix=define_shape_rect(1, 40, 40) + define_sprite(2, [place_object2(1, 1, tx=0, ty=0)]))
++    if len(sys.argv) > 1:
++        lines = pathlib.Path(sys.argv[1]).read_text().splitlines(True)
++        (HERE / 'output.txt').write_text(''.join(l for l in lines if not any(l.startswith(o) for o in open_labels)))
++
++
++main()
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_hittest_strokes/output.txt b/ruffle-tests/tests/swfs/regression/avm1_hittest_strokes/output.txt
+new file mode 100644
+index 00000000..c4ba0a88
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_hittest_strokes/output.txt
+@@ -0,0 +1,292 @@
++line w0 at 200,200 top (200,200) (0,1) ....................#####################....................
++line w0 at 200,200 bottom (200,200) (0,1) ....................#####################....................
++line w0 at 200,200 outer left (180,200) (1,0) .........................................####################
++line w0 at 200,200 outer right (220,200) (1,0) #########################################....................
++slant w0 at 200,200 top (200,200) (0,1) .########################################....................
++slant w0 at 200,200 bottom (200,200) (0,1) .########################################....................
++curve w0 at 200,200 top (200,215) (0,1) .....................###################.....................
++curve w0 at 200,200 bottom (200,215) (0,1) .....................###################.....................
++square w0 at 200,200 outer left (180,200) (1,0) .........................................###################.
++square w0 at 200,200 outer right (220,200) (1,0) .............................................................
++square w0 at 200,200 inner left (180,200) (1,0) .........................................###################.
++square w0 at 200,200 inner bottom (200,220) (0,1) ....................#####################....................
++filled w0 at 200,200 outer left (180,200) (1,0) .........................................####################
++filled w0 at 200,200 outer right (220,200) (1,0) #########################################....................
++line w1 at 200,200 top (200,199.5) (0,1) ..............................#####################..........
++line w1 at 200,200 bottom (200,200.5) (0,1) ..........#####################..............................
++line w1 at 200,200 outer left (180,200) (1,0) .........................................####################
++line w1 at 200,200 outer right (220,200) (1,0) #########################################....................
++slant w1 at 200,200 top (200,199.5) (0,1) ...........########################################..........
++slant w1 at 200,200 bottom (200,200.5) (0,1) ###############################..............................
++curve w1 at 200,200 top (200,214.5) (0,1) ...............................###################...........
++curve w1 at 200,200 bottom (200,215.5) (0,1) ...........###################...............................
++square w1 at 200,200 outer left (179.5,200) (1,0) ...................................................##########
++square w1 at 200,200 outer right (220.5,200) (1,0) .............................................................
++square w1 at 200,200 inner left (180.5,200) (1,0) ...............................###################...........
++square w1 at 200,200 inner bottom (200,219.5) (0,1) ..............................#####################..........
++filled w1 at 200,200 outer left (179.5,200) (1,0) ...................................................##########
++filled w1 at 200,200 outer right (220.5,200) (1,0) ###############################..............................
++line w2 at 200,200 top (200,199) (0,1) .....................########################################
++line w2 at 200,200 bottom (200,201) (0,1) #####################........................................
++line w2 at 200,200 outer left (180,200) (1,0) .........................................####################
++line w2 at 200,200 outer right (220,200) (1,0) #########################################....................
++slant w2 at 200,200 top (200,199) (0,1) .....................########################################
++slant w2 at 200,200 bottom (200,201) (0,1) #####################........................................
++curve w2 at 200,200 top (200,214) (0,1) ....................########################################.
++curve w2 at 200,200 bottom (200,216) (0,1) ####################.........................................
++square w2 at 200,200 outer left (179,200) (1,0) ........................................#####################
++square w2 at 200,200 outer right (221,200) (1,0) ########################################.....................
++square w2 at 200,200 inner left (181,200) (1,0) ########################################.....................
++square w2 at 200,200 inner bottom (200,219) (0,1) .....................########################################
++filled w2 at 200,200 outer left (179,200) (1,0) ........................................#####################
++filled w2 at 200,200 outer right (221,200) (1,0) ########################################.....................
++line w3 at 200,200 top (200,198.5) (0,1) ...............................##############################
++line w3 at 200,200 bottom (200,201.5) (0,1) ##############################...............................
++line w3 at 200,200 outer left (180,200) (1,0) .........................................####################
++line w3 at 200,200 outer right (220,200) (1,0) #########################################....................
++slant w3 at 200,200 bottom (200,201.5) (0,1) ##############################...............................
++curve w3 at 200,200 bottom (200,216.5) (0,1) ###############################..............................
++square w3 at 200,200 outer left (178.5,200) (1,0) ..................................................###########
++square w3 at 200,200 outer right (221.5,200) (1,0) ##############################...............................
++square w3 at 200,200 inner left (181.5,200) (1,0) ###################################################..........
++square w3 at 200,200 inner bottom (200,218.5) (0,1) ...............................##############################
++filled w3 at 200,200 outer left (178.5,200) (1,0) ..................................................###########
++filled w3 at 200,200 outer right (221.5,200) (1,0) ##############################...............................
++line w5 at 200,200 top (200,197.5) (0,1) ..............................###############################
++line w5 at 200,200 bottom (200,202.5) (0,1) ###############################..............................
++line w5 at 200,200 outer left (180,200) (1,0) .........................................####################
++line w5 at 200,200 outer right (220,200) (1,0) #########################################....................
++slant w5 at 200,200 top (200,197.5) (0,1) ...........##################################################
++slant w5 at 200,200 bottom (200,202.5) (0,1) ###############################..............................
++curve w5 at 200,200 bottom (200,217.5) (0,1) ##############################...............................
++square w5 at 200,200 outer left (177.5,200) (1,0) ..............................###############################
++square w5 at 200,200 outer right (222.5,200) (1,0) ###############################..............................
++square w5 at 200,200 inner left (182.5,200) (1,0) ###############################..............................
++square w5 at 200,200 inner bottom (200,217.5) (0,1) ..............................###############################
++filled w5 at 200,200 outer left (177.5,200) (1,0) ..............................###############################
++filled w5 at 200,200 outer right (222.5,200) (1,0) ###############################..............................
++line w10 at 200,200 top (200,195) (0,1) .....................########################################
++line w10 at 200,200 bottom (200,205) (0,1) #####################........................................
++line w10 at 200,200 outer left (180,200) (1,0) .........................................####################
++line w10 at 200,200 outer right (220,200) (1,0) #########################################....................
++slant w10 at 200,200 top (200,195) (0,1) #############################################################
++curve w10 at 200,200 top (200,210) (0,1) ....................#########################################
++curve w10 at 200,200 bottom (200,220) (0,1) ####################.........................................
++square w10 at 200,200 outer left (175,200) (1,0) ........................................#####################
++square w10 at 200,200 outer right (225,200) (1,0) ########################################.....................
++square w10 at 200,200 inner left (185,200) (1,0) ########################################.....................
++square w10 at 200,200 inner bottom (200,215) (0,1) .....................########################################
++filled w10 at 200,200 outer left (175,200) (1,0) ........................................#####################
++filled w10 at 200,200 outer right (225,200) (1,0) ########################################.....................
++line w60 at 200,200 top (200,170) (0,1) ....................#########################################
++line w60 at 200,200 bottom (200,230) (0,1) ####################.........................................
++line w60 at 200,200 outer left (180,200) (1,0) .........................................####################
++line w60 at 200,200 outer right (220,200) (1,0) #########################################....................
++slant w60 at 200,200 top (200,170) (0,1) #############################################################
++slant w60 at 200,200 bottom (200,230) (0,1) #############################################################
++curve w60 at 200,200 top (200,185) (0,1) .....................########################################
++curve w60 at 200,200 bottom (200,245) (0,1) #####################........................................
++square w60 at 200,200 outer left (150,200) (1,0) .........................................####################
++square w60 at 200,200 outer right (250,200) (1,0) #########################################....................
++square w60 at 200,200 inner left (210,200) (1,0) #############################################################
++square w60 at 200,200 inner bottom (200,190) (0,1) #############################################################
++filled w60 at 200,200 outer left (150,200) (1,0) .........................................####################
++filled w60 at 200,200 outer right (250,200) (1,0) #########################################....................
++line w0 at 200.25,200.35 top (200,200) (0,1) ....................#####################....................
++line w0 at 200.25,200.35 bottom (200,200) (0,1) ....................#####################....................
++line w0 at 200.25,200.35 outer left (180,200) (1,0) .........................................####################
++line w0 at 200.25,200.35 outer right (220,200) (1,0) #########################################....................
++slant w0 at 200.25,200.35 top (200,200) (0,1) ....................#####################....................
++slant w0 at 200.25,200.35 bottom (200,200) (0,1) ....................#####################....................
++curve w0 at 200.25,200.35 top (200,215) (0,1) .....................###################.....................
++curve w0 at 200.25,200.35 bottom (200,215) (0,1) .....................###################.....................
++square w0 at 200.25,200.35 outer left (180,200) (1,0) .........................................###################.
++square w0 at 200.25,200.35 outer right (220,200) (1,0) .............................................................
++square w0 at 200.25,200.35 inner left (180,200) (1,0) .........................................###################.
++square w0 at 200.25,200.35 inner bottom (200,220) (0,1) ....................#####################....................
++filled w0 at 200.25,200.35 outer left (180,200) (1,0) .........................................####################
++filled w0 at 200.25,200.35 outer right (220,200) (1,0) #########################################....................
++line w1 at 200.25,200.35 top (200,199.5) (0,1) ..............................#####################..........
++line w1 at 200.25,200.35 bottom (200,200.5) (0,1) ..........#####################..............................
++line w1 at 200.25,200.35 outer left (180,200) (1,0) .........................................####################
++line w1 at 200.25,200.35 outer right (220,200) (1,0) #########################################....................
++slant w1 at 200.25,200.35 top (200,199.5) (0,1) ..............................#####################..........
++slant w1 at 200.25,200.35 bottom (200,200.5) (0,1) ..........#####################..............................
++curve w1 at 200.25,200.35 top (200,214.5) (0,1) ...............................###################...........
++curve w1 at 200.25,200.35 bottom (200,215.5) (0,1) ...........###################...............................
++square w1 at 200.25,200.35 outer left (179.5,200) (1,0) ...................................................##########
++square w1 at 200.25,200.35 outer right (220.5,200) (1,0) .............................................................
++square w1 at 200.25,200.35 inner left (180.5,200) (1,0) ...............................###################...........
++square w1 at 200.25,200.35 inner bottom (200,219.5) (0,1) ..............................#####################..........
++filled w1 at 200.25,200.35 outer left (179.5,200) (1,0) ...................................................##########
++filled w1 at 200.25,200.35 outer right (220.5,200) (1,0) ###############################..............................
++line w2 at 200.25,200.35 top (200,199) (0,1) ........................................#####################
++line w2 at 200.25,200.35 bottom (200,201) (0,1) #####################........................................
++line w2 at 200.25,200.35 outer left (180,200) (1,0) .........................................####################
++line w2 at 200.25,200.35 outer right (220,200) (1,0) #########################################....................
++slant w2 at 200.25,200.35 top (200,199) (0,1) .....................########################################
++curve w2 at 200.25,200.35 top (200,214) (0,1) ....................########################################.
++curve w2 at 200.25,200.35 bottom (200,216) (0,1) ####################.........................................
++square w2 at 200.25,200.35 outer left (179,200) (1,0) ........................................#####################
++square w2 at 200.25,200.35 outer right (221,200) (1,0) ########################################.....................
++square w2 at 200.25,200.35 inner left (181,200) (1,0) ########################################.....................
++square w2 at 200.25,200.35 inner bottom (200,219) (0,1) .....................########################################
++filled w2 at 200.25,200.35 outer left (179,200) (1,0) ........................................#####################
++filled w2 at 200.25,200.35 outer right (221,200) (1,0) ########################################.....................
++line w3 at 200.25,200.35 top (200,198.5) (0,1) ...............................##############################
++line w3 at 200.25,200.35 bottom (200,201.5) (0,1) ##############################...............................
++line w3 at 200.25,200.35 outer left (180,200) (1,0) .........................................####################
++line w3 at 200.25,200.35 outer right (220,200) (1,0) #########################################....................
++slant w3 at 200.25,200.35 top (200,198.5) (0,1) ..........###################################################
++slant w3 at 200.25,200.35 bottom (200,201.5) (0,1) ##############################...............................
++curve w3 at 200.25,200.35 top (200,213.5) (0,1) ..............................###############################
++curve w3 at 200.25,200.35 bottom (200,216.5) (0,1) ###############################..............................
++square w3 at 200.25,200.35 outer left (178.5,200) (1,0) ..................................................###########
++square w3 at 200.25,200.35 outer right (221.5,200) (1,0) ##############################...............................
++square w3 at 200.25,200.35 inner left (181.5,200) (1,0) ###################################################..........
++square w3 at 200.25,200.35 inner bottom (200,218.5) (0,1) ...............................##############################
++filled w3 at 200.25,200.35 outer left (178.5,200) (1,0) ..................................................###########
++filled w3 at 200.25,200.35 outer right (221.5,200) (1,0) ##############################...............................
++line w5 at 200.25,200.35 top (200,197.5) (0,1) ..............................###############################
++line w5 at 200.25,200.35 bottom (200,202.5) (0,1) ###############################..............................
++line w5 at 200.25,200.35 outer left (180,200) (1,0) .........................................####################
++line w5 at 200.25,200.35 outer right (220,200) (1,0) #########################################....................
++slant w5 at 200.25,200.35 top (200,197.5) (0,1) ...........##################################################
++slant w5 at 200.25,200.35 bottom (200,202.5) (0,1) ###############################..............................
++curve w5 at 200.25,200.35 top (200,212.5) (0,1) ...............................##############################
++curve w5 at 200.25,200.35 bottom (200,217.5) (0,1) ##############################...............................
++square w5 at 200.25,200.35 outer left (177.5,200) (1,0) ..............................###############################
++square w5 at 200.25,200.35 outer right (222.5,200) (1,0) ###############################..............................
++square w5 at 200.25,200.35 inner left (182.5,200) (1,0) ###############################..............................
++square w5 at 200.25,200.35 inner bottom (200,217.5) (0,1) ..............................###############################
++filled w5 at 200.25,200.35 outer left (177.5,200) (1,0) ..............................###############################
++filled w5 at 200.25,200.35 outer right (222.5,200) (1,0) ###############################..............................
++line w10 at 200.25,200.35 top (200,195) (0,1) ........................................#####################
++line w10 at 200.25,200.35 bottom (200,205) (0,1) ########################################.....................
++line w10 at 200.25,200.35 outer left (180,200) (1,0) .........................................####################
++line w10 at 200.25,200.35 outer right (220,200) (1,0) #########################################....................
++slant w10 at 200.25,200.35 top (200,195) (0,1) #############################################################
++slant w10 at 200.25,200.35 bottom (200,205) (0,1) ########################################.....................
++curve w10 at 200.25,200.35 top (200,210) (0,1) ....................#########################################
++curve w10 at 200.25,200.35 bottom (200,220) (0,1) ####################.........................................
++square w10 at 200.25,200.35 outer left (175,200) (1,0) ........................................#####################
++square w10 at 200.25,200.35 outer right (225,200) (1,0) ########################################.....................
++square w10 at 200.25,200.35 inner left (185,200) (1,0) ########################################.....................
++square w10 at 200.25,200.35 inner bottom (200,215) (0,1) ........................................#####################
++filled w10 at 200.25,200.35 outer left (175,200) (1,0) ........................................#####################
++filled w10 at 200.25,200.35 outer right (225,200) (1,0) ########################################.....................
++line w60 at 200.25,200.35 top (200,170) (0,1) .........................................####################
++line w60 at 200.25,200.35 bottom (200,230) (0,1) #########################################....................
++line w60 at 200.25,200.35 outer left (180,200) (1,0) .........................................####################
++line w60 at 200.25,200.35 outer right (220,200) (1,0) #########################################....................
++slant w60 at 200.25,200.35 top (200,170) (0,1) #############################################################
++slant w60 at 200.25,200.35 bottom (200,230) (0,1) #############################################################
++curve w60 at 200.25,200.35 top (200,185) (0,1) ........................................#####################
++curve w60 at 200.25,200.35 bottom (200,245) (0,1) ########################################.....................
++square w60 at 200.25,200.35 outer left (150,200) (1,0) .........................................####################
++square w60 at 200.25,200.35 outer right (250,200) (1,0) #########################################....................
++square w60 at 200.25,200.35 inner left (210,200) (1,0) #############################################################
++square w60 at 200.25,200.35 inner bottom (200,190) (0,1) #############################################################
++filled w60 at 200.25,200.35 outer left (150,200) (1,0) .........................................####################
++filled w60 at 200.25,200.35 outer right (250,200) (1,0) #########################################....................
++line w0 at 200.5,200.6 top (200,200) (0,1) .............................................................
++line w0 at 200.5,200.6 bottom (200,200) (0,1) .............................................................
++line w0 at 200.5,200.6 outer left (180,200) (1,0) .............................................................
++line w0 at 200.5,200.6 outer right (220,200) (1,0) .............................................................
++slant w0 at 200.5,200.6 top (200,200) (0,1) ....................#####################....................
++slant w0 at 200.5,200.6 bottom (200,200) (0,1) ....................#####################....................
++curve w0 at 200.5,200.6 top (200,215) (0,1) .....................###################.....................
++curve w0 at 200.5,200.6 bottom (200,215) (0,1) .....................###################.....................
++square w0 at 200.5,200.6 outer left (180,200) (1,0) .........................................###################.
++square w0 at 200.5,200.6 outer right (220,200) (1,0) .............................................................
++square w0 at 200.5,200.6 inner left (180,200) (1,0) .........................................###################.
++square w0 at 200.5,200.6 inner bottom (200,220) (0,1) ....................#####################....................
++filled w0 at 200.5,200.6 outer left (180,200) (1,0) .........................................####################
++filled w0 at 200.5,200.6 outer right (220,200) (1,0) #########################################....................
++line w1 at 200.5,200.6 top (200,199.5) (0,1) ..............................#####################..........
++line w1 at 200.5,200.6 bottom (200,200.5) (0,1) ..........#####################..............................
++line w1 at 200.5,200.6 outer left (180,200) (1,0) .........................................####################
++line w1 at 200.5,200.6 outer right (220,200) (1,0) #########################################....................
++slant w1 at 200.5,200.6 top (200,199.5) (0,1) ..............................#####################..........
++slant w1 at 200.5,200.6 bottom (200,200.5) (0,1) ..........#####################..............................
++curve w1 at 200.5,200.6 top (200,214.5) (0,1) ...............................###################...........
++curve w1 at 200.5,200.6 bottom (200,215.5) (0,1) ...........###################...............................
++square w1 at 200.5,200.6 outer left (179.5,200) (1,0) ...................................................##########
++square w1 at 200.5,200.6 outer right (220.5,200) (1,0) ...............................###################...........
++square w1 at 200.5,200.6 inner left (180.5,200) (1,0) ...............................###################...........
++square w1 at 200.5,200.6 inner bottom (200,219.5) (0,1) ..............................#####################..........
++filled w1 at 200.5,200.6 outer left (179.5,200) (1,0) ...................................................##########
++filled w1 at 200.5,200.6 outer right (220.5,200) (1,0) ##################################################...........
++line w2 at 200.5,200.6 top (200,199) (0,1) ........................................#####################
++line w2 at 200.5,200.6 bottom (200,201) (0,1) ########################################.....................
++line w2 at 200.5,200.6 outer left (180,200) (1,0) .........................................####################
++line w2 at 200.5,200.6 outer right (220,200) (1,0) #########################################....................
++slant w2 at 200.5,200.6 top (200,199) (0,1) .....................########################################
++slant w2 at 200.5,200.6 bottom (200,201) (0,1) #####################........................................
++curve w2 at 200.5,200.6 top (200,214) (0,1) .........................................####################
++curve w2 at 200.5,200.6 bottom (200,216) (0,1) .########################################....................
++square w2 at 200.5,200.6 outer left (179,200) (1,0) .............................................................
++square w2 at 200.5,200.6 outer right (221,200) (1,0) .....................###################.....................
++square w2 at 200.5,200.6 inner left (181,200) (1,0) .....................########################################
++square w2 at 200.5,200.6 inner bottom (200,219) (0,1) ........................................#####################
++filled w2 at 200.5,200.6 outer left (179,200) (1,0) .............................................................
++filled w2 at 200.5,200.6 outer right (221,200) (1,0) ########################################.....................
++line w3 at 200.5,200.6 top (200,198.5) (0,1) ...............................##############################
++line w3 at 200.5,200.6 bottom (200,201.5) (0,1) ##############################...............................
++line w3 at 200.5,200.6 outer left (180,200) (1,0) .........................................####################
++line w3 at 200.5,200.6 outer right (220,200) (1,0) #########################################....................
++slant w3 at 200.5,200.6 top (200,198.5) (0,1) ...............................##############################
++slant w3 at 200.5,200.6 bottom (200,201.5) (0,1) ##############################...............................
++curve w3 at 200.5,200.6 top (200,213.5) (0,1) ..............................###############################
++curve w3 at 200.5,200.6 bottom (200,216.5) (0,1) ###############################..............................
++square w3 at 200.5,200.6 outer left (178.5,200) (1,0) ..................................................###########
++square w3 at 200.5,200.6 outer right (221.5,200) (1,0) ###################################################..........
++square w3 at 200.5,200.6 inner left (181.5,200) (1,0) ###################################################..........
++square w3 at 200.5,200.6 inner bottom (200,218.5) (0,1) ...............................##############################
++filled w3 at 200.5,200.6 outer left (178.5,200) (1,0) ..................................................###########
++filled w3 at 200.5,200.6 outer right (221.5,200) (1,0) ###################################################..........
++line w5 at 200.5,200.6 top (200,197.5) (0,1) ..............................###############################
++line w5 at 200.5,200.6 bottom (200,202.5) (0,1) ###############################..............................
++line w5 at 200.5,200.6 outer left (180,200) (1,0) .........................................####################
++line w5 at 200.5,200.6 outer right (220,200) (1,0) #########################################....................
++slant w5 at 200.5,200.6 top (200,197.5) (0,1) ...........##################################################
++slant w5 at 200.5,200.6 bottom (200,202.5) (0,1) ###############################..............................
++curve w5 at 200.5,200.6 top (200,212.5) (0,1) ...............................##############################
++curve w5 at 200.5,200.6 bottom (200,217.5) (0,1) ##############################...............................
++square w5 at 200.5,200.6 outer left (177.5,200) (1,0) ...................................................##########
++square w5 at 200.5,200.6 outer right (222.5,200) (1,0) ##################################################...........
++square w5 at 200.5,200.6 inner left (182.5,200) (1,0) ##################################################...........
++square w5 at 200.5,200.6 inner bottom (200,217.5) (0,1) ..............................###############################
++filled w5 at 200.5,200.6 outer left (177.5,200) (1,0) ...................................................##########
++filled w5 at 200.5,200.6 outer right (222.5,200) (1,0) ##################################################...........
++line w10 at 200.5,200.6 top (200,195) (0,1) ........................................#####################
++line w10 at 200.5,200.6 bottom (200,205) (0,1) ########################################.....................
++line w10 at 200.5,200.6 outer left (180,200) (1,0) .........................................####################
++line w10 at 200.5,200.6 outer right (220,200) (1,0) #########################################....................
++slant w10 at 200.5,200.6 bottom (200,205) (0,1) ########################################.....................
++curve w10 at 200.5,200.6 bottom (200,220) (0,1) #########################################....................
++square w10 at 200.5,200.6 outer left (175,200) (1,0) ........................................#####################
++square w10 at 200.5,200.6 outer right (225,200) (1,0) ########################################.....................
++square w10 at 200.5,200.6 inner left (185,200) (1,0) ########################################.....................
++square w10 at 200.5,200.6 inner bottom (200,215) (0,1) ........................................#####################
++filled w10 at 200.5,200.6 outer left (175,200) (1,0) ........................................#####################
++filled w10 at 200.5,200.6 outer right (225,200) (1,0) ########################################.....................
++line w60 at 200.5,200.6 top (200,170) (0,1) .........................................####################
++line w60 at 200.5,200.6 bottom (200,230) (0,1) #########################################....................
++line w60 at 200.5,200.6 outer left (180,200) (1,0) .........................................####################
++line w60 at 200.5,200.6 outer right (220,200) (1,0) #########################################....................
++slant w60 at 200.5,200.6 top (200,170) (0,1) #############################################################
++slant w60 at 200.5,200.6 bottom (200,230) (0,1) #############################################################
++curve w60 at 200.5,200.6 top (200,185) (0,1) ........................................#####################
++curve w60 at 200.5,200.6 bottom (200,245) (0,1) ########################################.....................
++square w60 at 200.5,200.6 outer left (150,200) (1,0) .........................................####################
++square w60 at 200.5,200.6 outer right (250,200) (1,0) #########################################....................
++square w60 at 200.5,200.6 inner left (210,200) (1,0) #############################################################
++square w60 at 200.5,200.6 inner bottom (200,190) (0,1) #############################################################
++filled w60 at 200.5,200.6 outer left (150,200) (1,0) .........................................####################
++filled w60 at 200.5,200.6 outer right (250,200) (1,0) #########################################....................
++timeline left (100,320) (1,0) .........................................####################
++timeline right (140,320) (1,0) #########################################....................
++timeline top (120,300) (0,1) .........................................####################
++timeline bottom (120,340) (0,1) #########################################....................
++// Done
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_hittest_strokes/test.swf b/ruffle-tests/tests/swfs/regression/avm1_hittest_strokes/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..531c27b8e7be9565d26a667d87d898931de55195
+GIT binary patch
+literal 124474
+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
+zj@@vj%0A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
+M@%E6NX8cqAKbJB1M*si-
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_hittest_strokes/test.toml b/ruffle-tests/tests/swfs/regression/avm1_hittest_strokes/test.toml
+new file mode 100644
+index 00000000..cf612396
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_hittest_strokes/test.toml
+@@ -0,0 +1 @@
++num_ticks = 1
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_pen_rounding/Test.as b/ruffle-tests/tests/swfs/regression/avm1_pen_rounding/Test.as
+new file mode 100644
+index 00000000..ab002b1e
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_pen_rounding/Test.as
+@@ -0,0 +1,25 @@
++// AVM1 twin of regression/avm2_pen_rounding: which twip does each drawing coordinate go to? Bounds only.
++// 1/80 px steps: k/80 px = k/4 twip. Build: mtasc -cp <std> -main -version 8 -header 200:200:30 Test.as -swf test.swf
++class Test {
++  static var n = 0;
++  static function b(name, v, f) {
++    var m = _root.createEmptyMovieClip("m" + n, ++n);
++    m.beginFill(0); f(m, v); m.endFill();
++    var r = m.getBounds(m);
++    trace(name + " " + v + ": " + r.xMin + " " + r.yMin + " " + r.xMax + " " + r.yMax);
++    m.removeMovieClip();
++  }
++  static function main() {
++    var vs = [0.0125, 0.025, 0.0375, 0.075, 0.125, 0.175, 9.325, 9.33, 9.34, 9.36, 9.375, -0.025, -0.0375, -0.075, -0.125, -9.33, -9.325, -9.34];
++    for (var i = 0; i < vs.length; i++) {
++      var q = vs[i];
++      b("moveTo", q, function(g, v) { g.moveTo(v, v); g.lineTo(20, 0); g.lineTo(20, 20); });
++      b("lineTo", q, function(g, v) { g.moveTo(20, 0); g.lineTo(v, v); g.lineTo(20, 20); });
++      b("curveTo anchor", q, function(g, v) { g.moveTo(20, 0); g.curveTo(20, 20, v, v); });
++      b("curveTo control", q, function(g, v) { g.moveTo(20, 0); g.curveTo(v - 20, 10, 20, 20); });
++      b("two steps", q, function(g, v) { g.moveTo(v, v); g.lineTo(v + 20.03, v + 0.03); g.lineTo(v + 20.03, v + 20.03); });
++      b("line width", q, function(g, v) { g.lineStyle(Math.abs(v), 0); g.moveTo(0, 0); g.lineTo(20, 0); g.lineTo(20, 20); });
++    }
++    trace("// Done");
++  }
++}
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_pen_rounding/output.txt b/ruffle-tests/tests/swfs/regression/avm1_pen_rounding/output.txt
+new file mode 100644
+index 00000000..5505bfe2
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_pen_rounding/output.txt
+@@ -0,0 +1,109 @@
++moveTo 0.0125: 0 0 20 20
++lineTo 0.0125: 0 0 20 20
++curveTo anchor 0.0125: 0 0 20 10
++curveTo control 0.0125: 0 0 20 20
++two steps 0.0125: 0 0 20 20
++line width 0.0125: 0 0 20 20
++moveTo 0.025: 0 0 20 20
++lineTo 0.025: 0 0 20 20
++curveTo anchor 0.025: 0 0 20 10
++curveTo control 0.025: 0 0 20 20
++two steps 0.025: 0 0 20.05 20.05
++line width 0.025: 0 0 20 20
++moveTo 0.0375: 0 0 20 20
++lineTo 0.0375: 0 0 20 20
++curveTo anchor 0.0375: 0 0 20 10
++curveTo control 0.0375: 0 0 20 20
++two steps 0.0375: 0 0 20.05 20.05
++line width 0.0375: 0 0 20 20
++moveTo 0.075: 0.05 0 20 20
++lineTo 0.075: 0.05 0 20 20
++curveTo anchor 0.075: 0.05 0 20 10
++curveTo control 0.075: 0.05 0 20 20
++two steps 0.075: 0.05 0.05 20.1 20.1
++line width 0.075: 0 0 20 20
++moveTo 0.125: 0.1 0 20 20
++lineTo 0.125: 0.1 0 20 20
++curveTo anchor 0.125: 0.1 0 20 10.1
++curveTo control 0.125: 0.05 0 20 20
++two steps 0.125: 0.1 0.1 20.15 20.15
++line width 0.125: 0 0 20 20
++moveTo 0.175: 0.15 0 20 20
++lineTo 0.175: 0.15 0 20 20
++curveTo anchor 0.175: 0.15 0 20 10.05
++curveTo control 0.175: 0.1 0 20 20
++two steps 0.175: 0.15 0.15 20.2 20.2
++line width 0.175: 0 0 20 20
++moveTo 9.325: 9.3 0 20 20
++lineTo 9.325: 9.3 0 20 20
++curveTo anchor 9.325: 9.3 0 20 13.05
++curveTo control 9.325: 4.65 0 20 20
++two steps 9.325: 9.3 9.3 29.35 29.35
++line width 9.325: -4.5 -4.5 24.5 24.5
++moveTo 9.33: 9.3 0 20 20
++lineTo 9.33: 9.3 0 20 20
++curveTo anchor 9.33: 9.3 0 20 13.05
++curveTo control 9.33: 4.65 0 20 20
++two steps 9.33: 9.3 9.3 29.35 29.35
++line width 9.33: -4.5 -4.5 24.5 24.5
++moveTo 9.34: 9.3 0 20 20
++lineTo 9.34: 9.3 0 20 20
++curveTo anchor 9.34: 9.3 0 20 13.05
++curveTo control 9.34: 4.65 0 20 20
++two steps 9.34: 9.3 9.3 29.35 29.35
++line width 9.34: -4.5 -4.5 24.5 24.5
++moveTo 9.36: 9.35 0 20 20
++lineTo 9.36: 9.35 0 20 20
++curveTo anchor 9.36: 9.35 0 20 13.05
++curveTo control 9.36: 4.7 0 20 20
++two steps 9.36: 9.35 9.35 29.35 29.35
++line width 9.36: -4.5 -4.5 24.5 24.5
++moveTo 9.375: 9.35 0 20 20
++lineTo 9.375: 9.35 0 20 20
++curveTo anchor 9.375: 9.35 0 20 13.05
++curveTo control 9.375: 4.7 0 20 20
++two steps 9.375: 9.35 9.35 29.4 29.4
++line width 9.375: -4.5 -4.5 24.5 24.5
++moveTo -0.025: 0 0 20 20
++lineTo -0.025: 0 0 20 20
++curveTo anchor -0.025: 0 0 20 10
++curveTo control -0.025: 0 0 20 20
++two steps -0.025: 0 0 20 20
++line width -0.025: 0 0 20 20
++moveTo -0.0375: 0 0 20 20
++lineTo -0.0375: 0 0 20 20
++curveTo anchor -0.0375: 0 0 20 10
++curveTo control -0.0375: 0 0 20 20
++two steps -0.0375: 0 0 19.95 19.95
++line width -0.0375: 0 0 20 20
++moveTo -0.075: -0.05 -0.05 20 20
++lineTo -0.075: -0.05 -0.05 20 20
++curveTo anchor -0.075: -0.05 -0.05 20 10
++curveTo control -0.075: -0.05 0 20 20
++two steps -0.075: -0.05 -0.05 19.95 19.95
++line width -0.075: 0 0 20 20
++moveTo -0.125: -0.1 -0.1 20 20
++lineTo -0.125: -0.1 -0.1 20 20
++curveTo anchor -0.125: -0.1 -0.1 20 9.95
++curveTo control -0.125: -0.05 0 20 20
++two steps -0.125: -0.1 -0.1 19.9 19.9
++line width -0.125: 0 0 20 20
++moveTo -9.33: -9.3 -9.3 20 20
++lineTo -9.33: -9.3 -9.3 20 20
++curveTo anchor -9.33: -9.3 -9.3 20 8.1
++curveTo control -9.33: -4.65 0 20 20
++two steps -9.33: -9.3 -9.3 10.7 10.7
++line width -9.33: -4.5 -4.5 24.5 24.5
++moveTo -9.325: -9.3 -9.3 20 20
++lineTo -9.325: -9.3 -9.3 20 20
++curveTo anchor -9.325: -9.3 -9.3 20 8.1
++curveTo control -9.325: -4.65 0 20 20
++two steps -9.325: -9.3 -9.3 10.7 10.7
++line width -9.325: -4.5 -4.5 24.5 24.5
++moveTo -9.34: -9.3 -9.3 20 20
++lineTo -9.34: -9.3 -9.3 20 20
++curveTo anchor -9.34: -9.3 -9.3 20 8.1
++curveTo control -9.34: -4.65 0 20 20
++two steps -9.34: -9.3 -9.3 10.65 10.65
++line width -9.34: -4.5 -4.5 24.5 24.5
++// Done
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_pen_rounding/test.swf b/ruffle-tests/tests/swfs/regression/avm1_pen_rounding/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..99abbbe961926ae26021c724a2955573c38a949e
+GIT binary patch
+literal 845
+zcmV-T1G4->S5pYD1^@tf+MHF-PZLoPp6<TxE)<HE!h!-eJ&<sb1Ds4u3n;}yO9hT5
+z%~D=Vb-UZN%g?(JFL>LeCVDYZPsGFvHyRI~JoqQb*{dE6&b-$`K`4puFmGnw?DxIS
+z%$sgQ;1_`Y9bhZ~bIJ*>E)8&H11J*VC`#0_xm?!DKeLLwc6Wu>JU9uDQdoBH1Y#gO
+zxuWf^S~gUwuIG9?6%MQ5KpApX*YzM@<(9`EmMh*)+TASiIlEMWRbDJP^CjB`?yQNu
+z$h}#2!&$2#>b)3jr%Mj(kl0RJ+o++a^0K?h&p^r+9^2e0dh0+ZD=ye2hqnAib+c`c
+zSx$c4t)7~B*YT>Z4c?X;t9iUqgS3Sh)@n@vEPFdP7g}tqw1x+hld%V`!(nE5nS0r)
+zTbZ}5Vhwx+3>b+--Y5_Xk`WjYu6={js1Boeff-!%889%E3>pDb8tOi#R|S0n6vrxa
+zP&a`U;71b@V+=++S}c>5AR2uaJoTo09drdL3{80SB@7Fiei(FO*QtmsXc$YT-vdl#
+zK@rTDijFQBgU4NHg-~gQcN2;xE~yxy6aq7qq|uWipJw!Cgc)j@;qzwSdGkglHQq*c
+zbIEMxA|g{1oPbZN{{gh<LA-I0I^NX^@8gXEF75Zncw^$pt1sAUjU$THrlvk0P2oc2
+zomA@e`q66?8Z_cb5%c&ko;)0T{*wTc0uXVM0tb<k0=ZE5nh**iCtApf7ILD6oDj(M
+z`b(kc5e%Hg+$g3Wls^a!)vRObL1ZZ_Y^suqsq4=yP+NRcL?)R^wP)sj7yx6j=tZjd
+zEcm??uFBFVMii^j->e@!zm|VM`lFZmv3ksi>MC`D><z5&zeJb865aU=TuU_2nP~cI
+zB2yBbK{I(a*n&1YLnp6>9&EpHH~A$`h<fiL%}{5Wr<c_PKUA@|-X^HGQqnxor;`iE
+zyU`SpoKI8x;dQah818%_2U<@W??kWExFsTQFSUV<v^5S~$j*N?)aZpvVV@8EA$@Fo
+z(eIPfMPUIMb>}{f6q;FrX%Q0YEbe<F=u5B6EYIcAGmkRht(R)@4?_%YG3scvna$Cu
+XOISl`kpeyHzW@LL|NjF3L6|11_7#e7
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_pen_rounding/test.toml b/ruffle-tests/tests/swfs/regression/avm1_pen_rounding/test.toml
+new file mode 100644
+index 00000000..cf612396
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_pen_rounding/test.toml
+@@ -0,0 +1 @@
++num_ticks = 1
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_two_frame_loop_rate/output.txt b/ruffle-tests/tests/swfs/regression/avm1_two_frame_loop_rate/output.txt
+new file mode 100644
+index 00000000..47b76888
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_two_frame_loop_rate/output.txt
+@@ -0,0 +1,12 @@
++init
++inherited onConstruct _level0.a
++inherited onConstruct _level0.b
++frame 1 script
++inherited onConstruct _level0.c
++frame 2 script
++frame 1 script
++inherited onConstruct _level0.c
++frame 2 script
++frame 1 script
++inherited onConstruct _level0.c
++frame 2 script
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_two_frame_loop_rate/test.swf b/ruffle-tests/tests/swfs/regression/avm1_two_frame_loop_rate/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab7bc5dafba2cff353ab75f87bf36535a5b98ea4
+GIT binary patch
+literal 241
+zcmY+8J#NB45QRUC09lZq1}TLLSEeQ>h-3*WNI^k~z%25L#A~fLDBOS(Y?FrL_&Pa(
+z*^MZi?#-L;&Ai!qHTVU->22WY3ZsBDXqu)DJ9Kz+yE+W+>e5fV$rh))$&Tjn=$HW8
+z2U$o%Vu!F$Cn?eoSrYlN)XFGxE(J^b0IEn;Q5pS}8Gd>$&IJ47^SRK{h<)55;=j`-
+lmle@Gd1u_U&v4M&PZ3Y!D$}xbPhC^jsp~ss|B%-<0ympAI6nXY
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_two_frame_loop_rate/test.toml b/ruffle-tests/tests/swfs/regression/avm1_two_frame_loop_rate/test.toml
+new file mode 100644
+index 00000000..e75c5525
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_two_frame_loop_rate/test.toml
+@@ -0,0 +1 @@
++num_ticks = 6

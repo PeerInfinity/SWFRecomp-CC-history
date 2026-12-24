@@ -5,11 +5,11 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 | slot | state | trace | images | notes |
 |---|---|---|---|---|
 | seven LOW goldens (`62e00abbc`) | landed | none | 0 moves, all seven stay failing | counts change: graded against Flash now |
-| w1-device-text | HELD for its four Flash captures | +3 (`device_font_no_ink`, `edittext_device_transform_metrics`, `_negative`) | +1 (`avm2/bitmapdata_draw`) | `visual/fonts/device-font` already fails, 711 to 3720 against Ruffle's own picture. Rounding is up on Linux; which way Windows rounds is open. Needs `categories=full` |
+| w1-device-text | landed `9a7b3b751`, after interim 1 started: graded by interim 2 | +3 (`device_font_no_ink`, `edittext_device_transform_metrics`, `_negative`) | +1 (`avm2/bitmapdata_draw`) | `visual/fonts/device-font` still fails, further from Ruffle's render and closer to Flash (3,532 to 3,326 px). Needs `categories=full` |
 | w1-global-builders | HELD: the worker's regression check was still running when its report arrived | +1 pass (`global_proto_decls`), `global_proto_decls_delete` mismatch to `ruffle_matched` | none | gnash `argstest-v6/v7/v8` still fail, with far fewer lines. Ordinary movies start 2% slower in instructions (6.147 M to 6.270 M). `trace` called through a variable now prints nothing: check rows for lost lines. No graphics run yet |
 | w1-gnash-core | HELD: its checks were still running at delivery | +2 by code (`avm1/date`, gnash `XML-v8`); +5 with test settings and golden fixes (`Date-v5` to `-v8`, `NetStream-SquareTest`); +1 new regression row | none expected | touches `swf_core.c`: also run no-graphics. `loadMovieTest` (+1) stays OUT: its golden fix has no Flash capture, and our rule asks for one |
 | w1-platform-rows | landed `7cc335fb4`, `categories=full` | +3: gnash `MovieClipLoader-v7`, `-v8`, `avm2/uncaught_errors_stringified` | none expected | 58 single tests run by the worker, none worse. The maintainer ruled on its two questions the same day: next row |
-| w1-avm2-loaders step 1 | HELD: its checks were still running at delivery | +3: `LoaderTest`, `avm2/loader_events_2`, shumway `loader-events` | not measured | `categories=full`. Extends test runs by a tick while a load is on its way (harness choice to review at landing). Step 2 (+2, and 3 passes lost) waits for captures |
+| w1-avm2-loaders step 1 | landed `3b6a705a8`, after interim 1 started: graded by interim 2 | +3: `LoaderTest`, `avm2/loader_events_2`, shumway `loader-events` | none (7 rows compared) | `categories=full`. Step 2 (`w1-avm2-loaders-step2.patch`, +2 and 3 lost) stays OUT: see `wave-1-captures/README.md` #11 |
 | w1-lowq-caps | landed `8779dea5e` | +1 new row (`regression/lowq_cap_probe`) | +1 (`visual/simple_shapes/layers`), +1 new row, no loss | 380 LOW images compared by the worker: 7 changed. 187 HIGH images identical. Budgets of `lowq_{cap,join,stroke,tsnap_tie}_probe` are exact: measure them again after w1-lowq-curves and w1-lowq-scenes land |
 | host batch | landed `6d130077c` (ruling of the maintainer, 2026-12-24) | +17: gnash `Camera-v6..8`, `Microphone-v6..8`, `Math-v5..8`, `ASnative-v5..8`, avmplus `Number/cos`, `avm2/error_1034_debug_string`, `avm2/soundchannel_soundcomplete` | none | the sound row can pass in graphics mode only |
 
@@ -22,8 +22,14 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 | w1-gnash-textfield | landed `b91f8341e` | +6: gnash `TextField-v6`, `-v7`, `-v8` and their `__fp13` rows | none | the other 9 variant rows record older players. The caret width is fitted to two values: capture 16 tests it |
 | w1-bitmap-edges | landed `2e76e750f` | +6 new rows (`avm1_loaded_image_{high,low}`, `avm2_turned_bitmap_{high,low}`, `avm1_bitmap_keep`, `avm2_bitmap_keep`) | +1 (`acid-image`), +6 new rows, no loss | needs `images=true`, `full`, AND no-graphics (`verify_output.py` now passes the LOW quality to those builds). The two `bitmap_keep` pictures are computed, not captured: captures 17 and 18 |
 | w1-avm1-target-paths | landed `a3b285c0c` | +3: `avm1/target_paths/swf5`, `swf6`, `avm1/set_property_values/swf4` | none (80 renders identical) | watch for one extra line `Parameters of primitive types...` in rows the worker did not run |
+| w1-lowq-curves | landed `78f2c0adc` | +3 new rows | +12: `heavy_tesselation`, `overlaps`, `masks`, `masks_equal_clipdepth`, `acid-shapes-testing`, `acid-gradient-2`, `MaskTest`, `doubleAndRegister`, `displayobject_opaque_background`, `loader_loadbytes_events`, `mouse_pick_dobj_mask`, `mouse_pick_non_interactive_dobj_mask`; +3 new rows; no loss | `lowq_{cap,curve,join,stroke}_probe` budgets are 0 now |
+| w1-avm1-captured-rules | landed `b66ec1fbf` | +15 new rows, no existing row moves | none | `swf_core.c`: also run no-graphics. If that leg moves a looping movie, suspect the loop change |
+| w1-3d-objects | landed `b1cb496b7` | +3 new rows | +2 new rows, and `avm2/graphics_draw_path` passes locally together with w1-lowq-curves | `categories=full`. CI budgets may need a few channels more |
 
-## Flash captures waiting for the machine (quiet window until about 13:00 on 2026-12-24)
+## Flash captures
+
+**Done 2026-12-24, results in `wave-1-captures/README.md`:** 1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 16 (traces only), 21, 22. **Not done:** 4, 13, 14, 15, 16 (picture), 17, 18, 19, 20, and
+the requests at the end of the w1-avm1-captured-rules, w1-lowq-curves and w1-3d-objects reports. 9 needs mouse clicks.
 
 1. w1-device-text 1: `device_metrics`, Linux and Windows (compile `Test.as` first; install the two fonts of its `test.toml`).
 2. w1-device-text 2: gnash `TextFieldTest`, Linux, with the test's `fonts.conf`.
@@ -70,3 +76,5 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 - AVM1 `applyFilter` with `BlurFilter(0, 0)`; `loadBitmap` of a lossless image without alpha probably should answer `transparent == false`. Both need captures.
 - `actionSetProperty` resolves its target with older helpers than `getProperty`: `a/child` and `a:child` probably do not reach a clip (not measured).
 - FP32 prints the debug line for primitives on `eval` paths too; four passing rows (`getvariable-v6..8`, `path_format_test`) have goldens without it. Golden fixes plus one call, no status gain.
+- `LoadVars` at SWF 8: only the last of two overlapping loads arrives, as for `XML` (capture 7). w1-gnash-core does it for `XML`; check whether it does it for `LoadVars`.
+- w1-avm2-loaders step 2 with a LocalConnection rule that keeps `_v9` and `_v10` (goldens = Windows Flash). `avm2_loads_avm1`: the golden's order is not Flash's; a full Flash golden needs a click.

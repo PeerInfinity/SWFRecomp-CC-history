@@ -24,7 +24,7 @@ and `_v10`, whose origin is unknown (§3).
 | `mixed_avm/avm1_loads_avm2` | fail | fail | fail | **HOLD**, M to L. Completion mechanism: the host switch of §4 |
 | `avm2/avm1_root` | fail | fail | fail | not explained by the model (§5). No gate built |
 
-- **Step 1 is worth +3 rm -> pass.** The full gate is still running; this is an interim version of the report.
+- **Step 1 is worth +3 rm -> pass.** Gate: 132 rows in both modes, 0 losses, images unchanged. **GO, land-ready.**
 - **Step 2 is worth +2 rm -> pass and costs 3 pass -> fail**: `mixed_avm/avm2_loads_avm1`, `_v9`, `_v10`.
   Do not land it before the captures of §3 exist.
 - This is an AVM2 change: grade it with `categories=full`.
@@ -149,7 +149,19 @@ as AVM1 clips (`_level0.as3Loader`). The row stays a mismatch and the register's
 
 ## 7. Checks
 
-Interim: the gate is running. The headline rows above were run in no-graphics mode.
+"Before" is the committed CI result of each suite (graphics), which was graded on this same source. "After" was run here.
+
+| patch | mode | rows | moved |
+|---|---|---|---|
+| step 1 | no-graphics | 132 | `LoaderTest`, `loader_events_2`, `loader-events` rm -> pass; nothing else |
+| step 1 | graphics | 132 | the same three; nothing else |
+| step 1 | graphics, `--images` | 7 | none: every row with an image comparison has the same verdict and outlier count (`loader_events` 196 and `loader_loadbytes_events` 16 outliers fail before and after) |
+| step 1 + 2 | no-graphics | 65 | also `avm1movie`, `avm2_loads_avm1_events` rm -> pass; `avm2_loads_avm1`, `_v9`, `_v10` pass -> fail |
+| step 1 + 2 | graphics | 7 | `loader_events_2` and the same five moves |
+
+The 132 rows are the brief's gate (70 avm2, 16 from_shumway, 12 mixed_avm, 3 import_assets, 31 regression), including
+the other avm2 rows that use a Loader. Failing before and after step 1: `avm1_root`, `loader_load`, `avm1_loads_avm2`.
+Step 2 was run on the 65 rows that load an AVM1 movie or have one in their name, not on all 132.
 
 Not checked: the browser (wasm) build, and any suite outside the gate.
 

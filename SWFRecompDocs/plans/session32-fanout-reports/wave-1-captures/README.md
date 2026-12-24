@@ -1,0 +1,24 @@
+# Flash Player 32 captures for wave 1 (2026-12-24)
+
+`*.lnx.txt` / `*.win.txt` are traces from the Linux / Windows projector; `.r1` to `.r4` are repeats; `*.err` files were not kept.
+Numbers are those of the capture list in `../INTERIM_1_LEDGER.md`.
+
+| # | file | what it shows |
+|---|---|---|
+| 1 | `dm.lnx.txt` | Noto Sans and Tinos, 1 to 30 px: ascent and descent round UP in 120 of 120 cases (nearest: 59) |
+| 1 | `dmwin.win.txt` | Arial and Times New Roman on Windows: neither rule fits (up 72 of 120, nearest 74). Other fonts than on Linux, so this is not a like-for-like comparison |
+| 2 | `mtasc_TextFieldTest.lnx.txt` | field height 17; the golden says 17.05. Run with `run_trace.py --fonts-conf` |
+| 3 | `device-font.{low,wrap}.lnx.png` | 3,532 differing pixels to our render before w1-device-text, 3,326 after: closer |
+| 5 | `gb_*.lnx.txt` | against `ours.txt` of each fixture: dates differ by time zone only. In a child of the other version group: `t instanceof TextField` is true at SWF 8 root (ours false), `NetStream.time` is 0 (ours undefined), `extTextField` is found (ours undefined), `System.Product` is NOT the root's object (ours is) |
+| 6 | `proto_decls_delete.lnx.txt` | equals the golden except that `System.capabilities.manufacturer` comes three lines earlier |
+| 7 | `two_loads_swf{6,7,8}.lnx.txt` | SWF 6 and 7: both loads arrive, for `XML` and `LoadVars`. SWF 8: only the last one arrives, for BOTH classes |
+| 8 | `ns_seek.lnx.txt` | `seek()` while playing or paused; not analysed |
+| 10 | `SharedObject.win.txt` | Windows prints 50 as Linux does; the golden says 24, so the golden is wrong |
+| 11 | `avm2_loads_avm1.*` | Linux (4 runs) and Windows (3 runs) agree: `Load complete!` and the four lines around it come BEFORE `hello from avm1!`. The golden has the other order, and a last line that needs a mouse click, which the oracle cannot send |
+| 11 | `avm2_loads_avm1_v9.*` | Windows, 3 runs: equals the golden. Linux: two runs print line 8 twice, two not at all |
+| 11 | `avm2_loads_avm1_v10.*` | Windows, 3 runs: equals the golden. Linux, 4 runs: never prints line 8 |
+| 12 | `fps_*.lnx.txt` | `loader_events_2` and `avm2_loads_avm1_events` at 2, 12, 60 and 120 fps all equal their goldens: the delay is counted in ticks, not in time |
+| 12 | `order.lnx.txt` | cut at the time limit; not analysed |
+| 16 | `tf_v{6,7,8}.lnx.txt` | not analysed (the `--screen` picture of v8 was not taken) |
+| 21, 22 | `path_probe_swf6.lnx.txt`, `scale_probe_swf4.lnx.txt` | not analysed |
+| - | `avm1movie.lnx.txt`, `loads_events.lnx.txt` | equal their goldens |

@@ -29,4 +29,8 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 
 ## Local one-task sessions
 
-- Browser ladder #1 `browser-path-resolvers`: brief `browser-path-resolvers-prompt.md`; launched after the machine's quiet window (another project's timing runs, 2026-12-24 about 11:20 to 13:05).
+- Browser ladder #1 `browser-path-resolvers`: brief `browser-path-resolvers-prompt.md`; not launched yet. The quiet window ended at 12:15 PT on 2026-12-24.
+
+## Handoff
+
+- 2026-12-24 13:15 PT: `s32-coordinator` to `s32-coordinator-2` (second compaction). Brief: `s32-coordinator-2-prompt.md`.

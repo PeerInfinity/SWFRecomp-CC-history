@@ -29,7 +29,33 @@ Not in the patch: the `flash_fixes` files under `w1-gnash-core/flash_fixes/` and
 
 The patch alone gives 2 flips (`avm1/date`, `XML-v8`). With the 7 `flash_fixes` entries it gives 8.
 
-**Interim push: the gate and the render canary are still running; their tables follow in the next commit.**
+## Before and after
+
+Same box, `origin/master` `da00181c6` against the patch. Graphics and no-graphics gave the same result in every cell.
+
+| row | before | after, patch only | after, patch and `flash_fixes` |
+|---|---|---|---|
+| `avm1/date` | output_mismatch (6289 of 6335 lines match) | pass | pass (no entry needed) |
+| `from_gnash/actionscript.all/Date-v5` | ruffle_matched (309 of 315 lines match) | ruffle_matched (309 of 315 lines match) | pass |
+| `from_gnash/actionscript.all/Date-v6` | ruffle_matched (351 of 357 lines match) | ruffle_matched (351 of 357 lines match) | pass |
+| `from_gnash/actionscript.all/Date-v7` | ruffle_matched (351 of 357 lines match) | ruffle_matched (351 of 357 lines match) | pass |
+| `from_gnash/actionscript.all/Date-v8` | ruffle_matched (351 of 357 lines match) | ruffle_matched (351 of 357 lines match) | pass |
+| `from_gnash/actionscript.all/XML-v8` | ruffle_matched (all 465 lines, and 21 too many) | pass | pass |
+| `from_gnash/misc-ming.all/NetStream-SquareTest` | ruffle_matched (137 of 216 lines match) | ruffle_matched (201 of 216 lines match) | pass |
+| `from_gnash/misc-ming.all/loading/loadMovieTest` | ruffle_matched (71 of 80 lines match) | ruffle_matched (71 of 80 lines match) | pass |
+| `from_gnash/actionscript.all/Stage-v6` to `-v8` | ruffle_matched (14 lines differ) | same | same |
+
+**Gate:** 190 rows (43 gnash, 129 avm1, 18 regression), each in both modes, before and after. The rows above are the only ones that moved, in status or in matching lines; the new fixture goes from
+354 of 357 matching lines to pass. **0 losses.**
+
+- gnash: every `actionscript.all` and `misc-ming.all` row whose SWF names `Date`, `XML`, `XMLSocket`, `LoadVars`, `loadMovie`, `loadVariables`, `MovieClipLoader`, `NetStream`, `attachVideo` or `getAscii`, minus the
+  families that only list class names or read a date in passing (`ASnative`, `ExternalInterface`, `Inheritance`, `Instance`, `Math`, `String`, `TextField`, `TextSnapshot`, `array`, `case`, `enumerate`, `toString_valueOf`,
+  `DrawingApiTest`, `DragDropTest`, `misc-mtasc.all`).
+- avm1: `date*`, `xml*`, `loadmovie*`, `load_*`, `loadvar*`, `netstream*`, `video*`, `stage*`, the key-event rows, and every row whose SWF names `Date` or `NetStream`.
+- regression: 18 rows on XML, `LoadVars`, SWF 5 strings, version gating and loaded shells.
+- Per-version `__fpN` rows were not run: a `--test` run grades the bare row only.
+
+**The render canary is still running; its result follows in the next commit.**
 
 ## 1. `Date-v5` to `-v8` and `avm1/date`
 
