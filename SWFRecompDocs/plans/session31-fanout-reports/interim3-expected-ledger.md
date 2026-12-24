@@ -14,3 +14,9 @@ To pass:
 
 New rows, pass (3): regression/avm1_native_residue_probe_swf5, _swf6, _swf8.
 Losses: none expected. Net: pass +40 +3 new, ruffle_matched -13, output_mismatch -27.
+
+## Correction before the run finished (2026-12-23)
+
+**Losses expected (5): avm2/all_classes/display/swf10, swf11, swf12, swf13, swf30, pass to output_mismatch.** A real regression from w1-avm2-classes (`dcdf7534c`): describeType prints GraphicsPath's `commands`
+and `data` twice. Neither the slot's gate nor the coordinator's local rows covered it; w2-avm2-core found it and its landing fixes it, so interim 4 must show all five passing.
+Net for interim 3: pass +35 +3 new, output_mismatch -22.

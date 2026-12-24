@@ -1,0 +1,1237 @@
+diff --git a/SWFModernRuntime/include/avm2/avm2_class.h b/SWFModernRuntime/include/avm2/avm2_class.h
+index d2a0de2a..a7fa2395 100644
+--- a/SWFModernRuntime/include/avm2/avm2_class.h
++++ b/SWFModernRuntime/include/avm2/avm2_class.h
+@@ -56,6 +56,11 @@ typedef struct Avm2PropEntry
+ 	// (avmplus.describeTypeJSON) must skip it or every implemented member is
+ 	// reported twice.
+ 	uint8_t is_iface_alias;
++	// Builtin method that avmplus declares in the AS3 namespace ONLY, with a
++	// separate generic function of the same name on the prototype (Array). A
++	// multiname site without that namespace must not see the trait: it falls
++	// through to dynamic / prototype lookup (as3/Array/length_mods).
++	uint8_t as3_strict;
+ 	uint32_t slot_index;
+ 	uint32_t type_mn;               // slot type multiname (coerce on write); 0 = any
+ 	Avm2AbcFileRt* type_file;       // file whose pools type_mn/value index (NULL = none)
+diff --git a/SWFModernRuntime/include/avm2/avm2_e4x.h b/SWFModernRuntime/include/avm2/avm2_e4x.h
+index ecdfad84..03d579b3 100644
+--- a/SWFModernRuntime/include/avm2/avm2_e4x.h
++++ b/SWFModernRuntime/include/avm2/avm2_e4x.h
+@@ -205,6 +205,8 @@ Avm2XmlExt* avm2_xml_ext_of(Avm2Value v);
+ Avm2XmlListExt* avm2_xmllist_ext_of(Avm2Value v);
+ int avm2_value_is_xmlish(Avm2Value v);  // XML or XMLList
+ 
++// `new flash.xml.XMLDocument(source)`.
++Avm2Value avm2_xmldocument_new(Avm2Context* ctx, Avm2Value source);
+ // The cached wrapper for a node (creates + caches on first use).
+ Avm2Object* avm2_xml_object_for_node(Avm2Context* ctx, E4XNode* node);
+ Avm2Object* avm2_xmllist_new(Avm2Context* ctx, Avm2Object* target_object,
+diff --git a/SWFModernRuntime/include/avm2/avm2_ops.h b/SWFModernRuntime/include/avm2/avm2_ops.h
+index 57eeb804..15454327 100644
+--- a/SWFModernRuntime/include/avm2/avm2_ops.h
++++ b/SWFModernRuntime/include/avm2/avm2_ops.h
+@@ -409,6 +409,13 @@ Avm2Value avm2_op_callproperty(Avm2Activation* act, Avm2Value recv, uint32_t mn_
+ // cached (xmlish + no_index excluded), so a matching vt is byte-identical.
+ Avm2Value avm2_op_callproperty_ic(Avm2Activation* act, Avm2Value recv, uint32_t mn_idx,
+                                   const Avm2Value* args, uint32_t argc, Avm2InlineCache* ic);
++// AS3::toFixed / toPrecision / toExponential on a receiver whose STATIC type is
++// int / uint: Flash runs int's (uint's) own method, which calls Number's. Same
++// call, with that extra stack frame around it.
++Avm2Value avm2_op_call_int_convert(Avm2Activation* act, Avm2Value recv, uint32_t mn_idx,
++                                   const Avm2Value* args, uint32_t argc, Avm2InlineCache* ic);
++Avm2Value avm2_op_call_uint_convert(Avm2Activation* act, Avm2Value recv, uint32_t mn_idx,
++                                    const Avm2Value* args, uint32_t argc, Avm2InlineCache* ic);
+ Avm2Value avm2_op_callproperty_dyn(Avm2Activation* act, Avm2Value recv, uint32_t mn_idx,
+                                    Avm2Value name, const Avm2Value* args, uint32_t argc);
+ Avm2Value avm2_op_callproplex(Avm2Activation* act, Avm2Value recv, uint32_t mn_idx,
+diff --git a/SWFModernRuntime/src/avm2/avm2_amf.c b/SWFModernRuntime/src/avm2/avm2_amf.c
+index 3fc6c6cd..e02d84bd 100644
+--- a/SWFModernRuntime/src/avm2/avm2_amf.c
++++ b/SWFModernRuntime/src/avm2/avm2_amf.c
+@@ -1686,14 +1686,14 @@ static Avm2Value rd0_value(Rd* r)
+ 		}
+ 		case M0_XML:
+ 		{
+-			// Read as a String (Ruffle amf0 read), but the slot is still
+-			// reserved: XML is referenceable on the WRITE side, so skipping it
+-			// here would shift every later index in a Flash-produced stream.
++			// "xml document": a flash.xml.XMLDocument, and referenceable
++			// (avm2/amf0_date_xml_reference).
+ 			uint32_t len = rd_u32be(r);
+ 			const uint8_t* p = rd_bytes(r, len);
+-			Avm2Value s = avm2_string(avm2_string_new(ctx, (const char*) p, len));
+-			rd0_ref_reserve(r, s);
+-			return s;
++			Avm2Value doc = avm2_xmldocument_new(
++				ctx, avm2_string(avm2_string_new(ctx, (const char*) p, len)));
++			rd0_ref_reserve(r, doc);
++			return doc;
+ 		}
+ 		case M0_NULL: return avm2_null();
+ 		case M0_UNDEF: return avm2_undefined();
+diff --git a/SWFModernRuntime/src/avm2/avm2_array.c b/SWFModernRuntime/src/avm2/avm2_array.c
+index bbec2b1a..403a1fad 100644
+--- a/SWFModernRuntime/src/avm2/avm2_array.c
++++ b/SWFModernRuntime/src/avm2/avm2_array.c
+@@ -1424,6 +1424,159 @@ static void array_super_init(Avm2Context* ctx, Avm2Object* obj,
+ 	array_init_ctor_args(ctx, obj, args, argc);
+ }
+ 
++// ---------------------------------------------------------------------------
++// Generic Array.prototype.push / pop / shift / unshift (avmplus Array.as): any
++// receiver with a `length`, whose value is read as uint and WRAPS when it
++// passes 2^32 (the AS3 methods above clamp or wrap by their own rules).
++// ---------------------------------------------------------------------------
++
++typedef struct { char s[12]; uint32_t len; } IndexName;
++static IndexName index_name(uint32_t i)
++{
++	IndexName n;
++	n.len = (uint32_t) snprintf(n.s, sizeof(n.s), "%u", i);
++	return n;
++}
++
++// Receiver for the generic path, or NULL to use the AS3 method body: a real
++// Array has the same semantics there (short of a length overflow), and a
++// sealed `extends Array` has its own error reporting.
++static Avm2Object* generic_receiver(Avm2Activation* act)
++{
++	if (this_array(act) != NULL || sealed_receiver(act)) return NULL;
++	return act->this_val.kind == AVM2_VALUE_OBJECT ? act->this_val.u.obj : NULL;
++}
++
++static uint32_t gen_length(Avm2Activation* act, Avm2Object* o)
++{
++	return avm2_coerce_to_u32(act->ctx, avm2_get_public_property(
++		act->ctx, avm2_object_value(o), "length", 6, NULL));
++}
++
++static void gen_set_length(Avm2Activation* act, Avm2Object* o, uint32_t n)
++{
++	avm2_set_public_property(act->ctx, avm2_object_value(o), "length", 6,
++	                         avm2_uint_value(n));
++}
++
++static int gen_has(Avm2Activation* act, Avm2Object* o, uint32_t i)
++{
++	if (o->kind == AVM2_OBJ_VECTOR) return i < avm2_vector_ext(o)->length;
++	Avm2ByteArrayExt* ba = avm2_bytearray_ext_of(avm2_object_value(o));
++	if (ba != NULL) return i < ba->len;
++	IndexName n = index_name(i);
++	return avm2_has_public_property(act->ctx, avm2_object_value(o), n.s, n.len);
++}
++
++static Avm2Value gen_get(Avm2Activation* act, Avm2Object* o, uint32_t i)
++{
++	IndexName n = index_name(i);
++	return avm2_get_public_property(act->ctx, avm2_object_value(o), n.s, n.len, NULL);
++}
++
++static void gen_set(Avm2Activation* act, Avm2Object* o, uint32_t i, Avm2Value v)
++{
++	if (o->kind == AVM2_OBJ_VECTOR)
++	{
++		avm2_vector_set_index(act->ctx, o, i, v);
++		return;
++	}
++	if (o->kind == AVM2_OBJ_ARRAY && i != UINT32_MAX)
++	{
++		avm2_array_set(act->ctx, o, i, v);
++		return;
++	}
++	Avm2ByteArrayExt* ba = avm2_bytearray_ext_of(avm2_object_value(o));
++	if (ba != NULL)
++	{
++		uint8_t byte = (uint8_t) avm2_coerce_to_u32(act->ctx, v);
++		if (i >= ba->len) avm2_bytearray_set_length_public(act->ctx, ba, i + 1);
++		ba->bytes[i] = byte;
++		return;
++	}
++	// 2^32-1 is not an array index: it lands as an ordinary property.
++	IndexName n = index_name(i);
++	const Avm2String* name = avm2_string_new(act->ctx, n.s, n.len);
++	avm2_set_public_property(act->ctx, avm2_object_value(o), name->utf8, name->len, v);
++}
++
++static void gen_delete(Avm2Object* o, uint32_t i)
++{
++	if (o->kind == AVM2_OBJ_VECTOR
++	    || avm2_bytearray_ext_of(avm2_object_value(o)) != NULL) return;
++	IndexName n = index_name(i);
++	avm2_object_delete_dynamic(o, n.s, n.len);
++}
++
++static Avm2Value array_proto_push(Avm2Activation* act)
++{
++	Avm2Object* o = generic_receiver(act);
++	if (o == NULL)
++	{
++		o = this_array(act);
++		if (o == NULL || avm2_array_ext(o)->length <= UINT32_MAX - act->argc)
++		{
++			return array_push(act);
++		}
++	}
++	uint32_t n = gen_length(act, o);
++	for (uint32_t i = 0; i < act->argc; i++) gen_set(act, o, n++, act->args[i]);
++	gen_set_length(act, o, n);
++	return avm2_uint_value(n);
++}
++
++static Avm2Value array_proto_pop(Avm2Activation* act)
++{
++	Avm2Object* o = generic_receiver(act);
++	if (o == NULL) return array_pop(act);
++	uint32_t n = gen_length(act, o);
++	Avm2Value v = avm2_undefined();
++	if (n != 0)
++	{
++		v = gen_get(act, o, --n);
++		gen_delete(o, n);
++	}
++	gen_set_length(act, o, n);
++	return v;
++}
++
++static Avm2Value array_proto_shift(Avm2Activation* act)
++{
++	Avm2Object* o = generic_receiver(act);
++	if (o == NULL) return array_shift(act);
++	uint32_t n = gen_length(act, o);
++	Avm2Value v = avm2_undefined();
++	if (n != 0)
++	{
++		v = gen_get(act, o, 0);
++		for (uint32_t k = 1; k < n; k++)
++		{
++			if (gen_has(act, o, k)) gen_set(act, o, k - 1, gen_get(act, o, k));
++			else gen_delete(o, k - 1);
++		}
++		gen_delete(o, --n);
++	}
++	gen_set_length(act, o, n);
++	return v;
++}
++
++static Avm2Value array_proto_unshift(Avm2Activation* act)
++{
++	Avm2Object* o = generic_receiver(act);
++	if (o == NULL) return array_unshift(act);
++	uint32_t n = gen_length(act, o);
++	for (uint32_t k = n; k > 0; k--)
++	{
++		uint32_t d = k + act->argc - 1;
++		if (gen_has(act, o, k - 1)) gen_set(act, o, d, gen_get(act, o, k - 1));
++		else gen_delete(o, d);
++	}
++	for (uint32_t i = 0; i < act->argc; i++) gen_set(act, o, i, act->args[i]);
++	n += act->argc;
++	gen_set_length(act, o, n);
++	return avm2_uint_value(n);
++}
++
+ void avm2_register_array(Avm2Context* ctx)
+ {
+ 	Avm2Builtins* b = &ctx->builtins;
+@@ -1476,6 +1629,18 @@ void avm2_register_array(Avm2Context* ctx)
+ 	avm2_builtin_add_method(ctx, cls, "insertAt", array_insert_at);
+ 	avm2_builtin_add_method(ctx, cls, "removeAt", array_remove_at);
+ 
++	// avmplus declares every one of these as `AS3 function`; the public name is
++	// the generic prototype function registered below.
++	for (uint32_t i = 0; i < cls->ivtable.count; i++)
++	{
++		Avm2PropEntry* e = &cls->ivtable.entries[i];
++		if (e->kind == AVM2_PROP_METHOD && e->method.fn != NULL
++		    && e->defining_class == cls)
++		{
++			e->as3_strict = 1;
++		}
++	}
++
+ 	avm2_builtin_add_static_const(ctx, cls, "CASEINSENSITIVE", avm2_integer(1));
+ 	avm2_builtin_add_static_const(ctx, cls, "DESCENDING", avm2_integer(2));
+ 	avm2_builtin_add_static_const(ctx, cls, "UNIQUESORT", avm2_integer(4));
+@@ -1507,10 +1672,10 @@ void avm2_register_array(Avm2Context* ctx)
+ 	avm2_proto_add_function_n(ctx, proto, "join", array_join, 1);
+ 	avm2_proto_add_function_n(ctx, proto, "lastIndexOf", array_last_index_of, 2);
+ 	avm2_proto_add_function_n(ctx, proto, "map", array_map, 2);
+-	avm2_proto_add_function_n(ctx, proto, "pop", array_pop, 0);
+-	avm2_proto_add_function_n(ctx, proto, "push", array_push, 0);
++	avm2_proto_add_function_n(ctx, proto, "pop", array_proto_pop, 0);
++	avm2_proto_add_function_n(ctx, proto, "push", array_proto_push, 0);
+ 	avm2_proto_add_function_n(ctx, proto, "reverse", array_reverse, 0);
+-	avm2_proto_add_function_n(ctx, proto, "shift", array_shift, 0);
++	avm2_proto_add_function_n(ctx, proto, "shift", array_proto_shift, 0);
+ 	avm2_proto_add_function_n(ctx, proto, "slice", array_slice, 2);
+ 	avm2_proto_add_function_n(ctx, proto, "some", array_some, 2);
+ 	avm2_proto_add_function_n(ctx, proto, "sort", array_sort_proto, 0);
+@@ -1518,5 +1683,5 @@ void avm2_register_array(Avm2Context* ctx)
+ 	avm2_proto_add_function_n(ctx, proto, "splice", array_splice, 0);
+ 	avm2_proto_add_function_n(ctx, proto, "toLocaleString", array_to_locale_string, 0);
+ 	avm2_proto_add_function_n(ctx, proto, "toString", array_to_string, 0);
+-	avm2_proto_add_function_n(ctx, proto, "unshift", array_unshift, 0);
++	avm2_proto_add_function_n(ctx, proto, "unshift", array_proto_unshift, 0);
+ }
+diff --git a/SWFModernRuntime/src/avm2/avm2_bytearray.c b/SWFModernRuntime/src/avm2/avm2_bytearray.c
+index 7b0917be..9e197810 100644
+--- a/SWFModernRuntime/src/avm2/avm2_bytearray.c
++++ b/SWFModernRuntime/src/avm2/avm2_bytearray.c
+@@ -989,24 +989,19 @@ static Avm2Value ba_write_bytes_native(Avm2Activation* act)
+ 	}
+ 	uint32_t offset = avm2_coerce_to_u32(ctx, arg_or_undef(act, 1));
+ 	uint32_t length = avm2_coerce_to_u32(ctx, arg_or_undef(act, 2));
+-	uint32_t amnt = (length != 0)
+-		? length
+-		: (src->len > offset ? src->len - offset : 0);
+-	if (src == ba)
+-	{
+-		// Same array: validate the source range then memmove within.
+-		if ((uint64_t) offset + amnt > ba->len) throw_eof(ctx);
+-		uint32_t pos = ba->position;
+-		if ((uint64_t) pos + amnt > 0xFFFFFFFFull) throw_2006(ctx);
+-		if (ba->len < pos + amnt) ba_set_length(ctx, ba, pos + amnt);
+-		memmove(ba->bytes + pos, ba->bytes + offset, amnt);
+-		ba->position += amnt;
+-	}
+-	else
+-	{
+-		const uint8_t* p = ba_read_at(ctx, src, amnt, offset);
+-		ba_write_bytes(ctx, ba, p, amnt);
+-	}
++	// FP32 (avm2/bytearray_read_write_bytes): an offset past the end, or a
++	// range that leaves the source, is a RangeError and not an EOFError; an
++	// empty range writes nothing, so it does not grow this array either.
++	if (offset > src->len) throw_2006(ctx);
++	uint32_t amnt = (length != 0) ? length : src->len - offset;
++	if (amnt > src->len - offset) throw_2006(ctx);
++	if (amnt == 0) return avm2_undefined();
++	uint32_t pos = ba->position;
++	if ((uint64_t) pos + amnt > 0xFFFFFFFFull) throw_2006(ctx);
++	if (ba->len < pos + amnt) ba_set_length(ctx, ba, pos + amnt);
++	// After the growth: `src` can be this array.
++	memmove(ba->bytes + pos, src->bytes + offset, amnt);
++	ba->position = pos + amnt;
+ 	return avm2_undefined();
+ }
+ 
+@@ -1028,19 +1023,22 @@ static Avm2Value ba_read_bytes_native(Avm2Activation* act)
+ 	}
+ 	uint32_t offset = avm2_coerce_to_u32(ctx, arg_or_undef(act, 1));
+ 	uint32_t length = avm2_coerce_to_u32(ctx, arg_or_undef(act, 2));
+-	uint32_t amnt = (length != 0) ? length : ba_bytes_available(ba);
+-	if (dst == ba)
+-	{
+-		uint32_t pos = ba->position;
+-		if ((uint64_t) pos + amnt > ba->len) throw_eof(ctx);
+-		if ((uint64_t) offset + amnt > 0xFFFFFFFFull) throw_2006(ctx);
+-		if (ba->len < offset + amnt) ba_set_length(ctx, ba, offset + amnt);
+-		memmove(ba->bytes + offset, ba->bytes + pos, amnt);
+-	}
+-	else
++	// FP32 (avm2/bytearray_read_write_bytes): the end-of-file check comes
++	// before the target range check, and a failed read moves nothing. The
++	// target grows to offset + count even when no byte is read; the length
++	// is also set when it is already equal, which clamps the position of an
++	// empty array that reads into itself.
++	uint32_t avail = ba_bytes_available(ba);
++	uint32_t amnt = (length != 0) ? length : avail;
++	if (amnt > avail) throw_eof(ctx);
++	if ((uint64_t) offset + amnt > 0xFFFFFFFFull) throw_2006(ctx);
++	uint32_t pos = ba->position;
++	if (offset + amnt >= dst->len) ba_set_length(ctx, dst, offset + amnt);
++	if (amnt > 0)
+ 	{
+-		const uint8_t* p = ba_read_bytes(ctx, ba, amnt);
+-		ba_write_at(ctx, dst, p, amnt, offset);
++		// After the growth: `dst` can be this array.
++		memmove(dst->bytes + offset, ba->bytes + pos, amnt);
++		ba->position = pos + amnt;
+ 	}
+ 	return avm2_undefined();
+ }
+diff --git a/SWFModernRuntime/src/avm2/avm2_class.c b/SWFModernRuntime/src/avm2/avm2_class.c
+index 2e78b101..3f5b3043 100644
+--- a/SWFModernRuntime/src/avm2/avm2_class.c
++++ b/SWFModernRuntime/src/avm2/avm2_class.c
+@@ -190,6 +190,31 @@ int avm2_mn_has_public_ns(const Avm2AbcFileData* data, uint32_t mn_idx)
+ 	}
+ }
+ 
++// Does the site's QName / namespace set name the AS3 builtin namespace?
++static int mn_has_as3_ns(const Avm2AbcFileData* data, uint32_t mn_idx)
++{
++	const Avm2AbcMultiname* mn = &data->multinames[mn_idx];
++	const uint32_t* idx = &mn->ns;
++	uint32_t count = 1;
++	if (mn->kind == 0x09 || mn->kind == 0x0e)
++	{
++		const Avm2AbcNsSet* set = &data->ns_sets[mn->ns_set];
++		idx = set->ns_indices;
++		count = set->count;
++	}
++	for (uint32_t i = 0; i < count; i++)
++	{
++		const Avm2AbcNamespace* ns = &data->namespaces[idx[i]];
++		const Avm2String* uri = &data->strings[ns->name];
++		if (avm2_ns_fold(ns->kind) == 0x16 && uri->len == sizeof(AS3_NS) - 1
++		    && memcmp(uri->utf8, AS3_NS, sizeof(AS3_NS) - 1) == 0)
++		{
++			return 1;
++		}
++	}
++	return 0;
++}
++
+ int avm2_mn_match(const Avm2AbcFileData* data, uint32_t mn_idx, const Avm2PropKey* key)
+ {
+ 	const Avm2AbcMultiname* mn = &data->multinames[mn_idx];
+@@ -433,6 +458,7 @@ const Avm2PropEntry* avm2_vtable_find_mn(const Avm2VTable* vt, const Avm2AbcFile
+ 			if (ix->nodes[n].hash != h) continue;
+ 			const Avm2PropEntry* e = &vt->entries[ix->nodes[n].entry];
+ 			if (!avm2_mn_match(data, mn_idx, &e->key)) continue;
++			if (e->as3_strict && !mn_has_as3_ns(data, mn_idx)) continue;
+ 			if (!multi) return e;
+ 			if (entry_more_derived(e, found)) found = e;
+ 		}
+@@ -441,6 +467,7 @@ const Avm2PropEntry* avm2_vtable_find_mn(const Avm2VTable* vt, const Avm2AbcFile
+ 	for (uint32_t i = 0; i < vt->count; i++)
+ 	{
+ 		if (!avm2_mn_match(data, mn_idx, &vt->entries[i].key)) continue;
++		if (vt->entries[i].as3_strict && !mn_has_as3_ns(data, mn_idx)) continue;
+ 		if (!multi) return &vt->entries[i];
+ 		if (entry_more_derived(&vt->entries[i], found)) found = &vt->entries[i];
+ 	}
+@@ -818,6 +845,9 @@ void avm2_vtable_add_traits(Avm2Context* ctx, Avm2VTable* vt, Avm2AbcFileRt* fil
+ 			// (class_supercalls_errors).
+ 			Avm2PropEntry old = *existing;
+ 			Avm2PropKey saved_key = existing->key;
++			// `override AS3 function push` stays AS3-only; a public trait of
++			// the same name is visible to public sites.
++			e.as3_strict = (uint8_t) (old.as3_strict && e.key.ns_len > 0);
+ 			*existing = e;
+ 			existing->key = saved_key;
+ 			// Protected/interface members are aliased under other
+diff --git a/SWFModernRuntime/src/avm2/avm2_display.c b/SWFModernRuntime/src/avm2/avm2_display.c
+index 96d425bf..54e7ca7c 100644
+--- a/SWFModernRuntime/src/avm2/avm2_display.c
++++ b/SWFModernRuntime/src/avm2/avm2_display.c
+@@ -7826,8 +7826,15 @@ static Avm2Value us_get_endian(Avm2Activation* act)
+ static Avm2Value us_set_endian(Avm2Activation* act)
+ {
+ 	Avm2UrlStreamExt* ext = url_stream_ext_of(this_obj(act));
+-	int little = avm2_enum_param(act->ctx, AVM2_ENUM_ENDIAN,
+-	                             act->argc > 0 ? act->args[0] : avm2_undefined());
++	Avm2Value v = act->argc > 0 ? act->args[0] : avm2_undefined();
++	if (v.kind == AVM2_VALUE_NULL || v.kind == AVM2_VALUE_UNDEFINED)
++	{
++		// Not ByteArray's "endian": the native names the type (FP32 capture,
++		// regression/avm2_misc_rules).
++		avm2_throw_error(act->ctx, act->ctx->builtins.type_error_class,
++		                 "Error #2007: Parameter String must be non-null.");
++	}
++	int little = avm2_enum_param(act->ctx, AVM2_ENUM_ENDIAN, v);
+ 	if (ext != NULL) ext->buf.endian_little = (uint8_t) little;
+ 	return avm2_undefined();
+ }
+@@ -11634,8 +11641,9 @@ static Avm2Value gfx_draw_triangles(Avm2Activation* act)
+ 	return avm2_undefined();
+ }
+ 
+-// Read a carrier's public property. The IGraphicsData classes are non-sealed
+-// natives, so a ctor-assigned field and an AS3 write share one dynamic slot.
++// Read a carrier's public property. The ctor creates every declared field as a
++// dynamic slot, which an AS3 write then updates; the classes are sealed, so no
++// other name can be added.
+ static Avm2Value gfx_prop(Avm2Object* o, const char* name, uint32_t nlen)
+ {
+ 	Avm2Value* v = avm2_object_find_dynamic(o, name, nlen);
+@@ -12115,7 +12123,8 @@ static Avm2Value graphicstrianglepath_init(Avm2Activation* act)
+ // `undefined` for every style field. Each ctor now stores its arguments under
+ // the property names playerglobal declares (Ruffle
+ // core/src/avm2/globals/flash/display/Graphics*Fill.as / GraphicsStroke.as);
+-// the classes are non-sealed, so AS3 writes hit the same dynamic slots.
++// AS3 writes hit the same dynamic slots. The classes are sealed (#1056 for any
++// other name), so a ctor must store every declared field.
+ 
+ // Store arg `argi` (or `dflt` when it is missing/undefined) under `name`.
+ static void gfx_carrier_store(Avm2Activation* act, Avm2Object* self,
+@@ -12319,17 +12328,19 @@ static void avm2_graphics_register(Avm2Context* ctx, Avm2Class* graphics,
+ 	gtp->instance_init.debug_name = "GraphicsTrianglePath";
+ 	avm2_builtin_add_getset(ctx, gtp, "culling", gtp_culling_get, gtp_culling_set);
+ 	disp_implements(ctx, gtp, igd, igpath);
++	gtp->flags |= AVM2_CLASS_FLAG_SEALED | AVM2_CLASS_FLAG_FINAL;
+ 	g_graphicstrianglepath_class = gtp;
+ 
+-	// Fill / stroke IGraphicsData carriers — non-sealed so AS3 can set their
+-	// properties (colors/matrix/fill/...); Part B reads them, and each ctor
+-	// stores its arguments under those same names.
++	// Fill / stroke IGraphicsData carriers: each ctor stores its arguments
++	// (colors/matrix/fill/...) under the declared names, AS3 can rewrite them,
++	// and Part B reads them. Sealed + final like every IGraphicsData class.
+ 	Avm2Class* gsolid = avm2_builtin_class_api(ctx, "flash.display",
+ 	                                           "GraphicsSolidFill",
+ 	                                           object_class, 10);
+ 	disp_implements(ctx, gsolid, igd, igfill);
+ 	gsolid->instance_init.fn = graphicssolidfill_init;
+ 	gsolid->instance_init.debug_name = "GraphicsSolidFill";
++	gsolid->flags |= AVM2_CLASS_FLAG_SEALED | AVM2_CLASS_FLAG_FINAL;
+ 	g_graphicssolidfill_class = gsolid;
+ 
+ 	Avm2Class* ggrad = avm2_builtin_class_api(ctx, "flash.display",
+@@ -12342,6 +12353,7 @@ static void avm2_graphics_register(Avm2Context* ctx, Avm2Class* graphics,
+ 	avm2_builtin_add_getset(ctx, ggrad, "spreadMethod", ggrad_spread_get, ggrad_spread_set);
+ 	avm2_builtin_add_getset(ctx, ggrad, "interpolationMethod", ggrad_interpolation_get,
+ 	           ggrad_interpolation_set);
++	ggrad->flags |= AVM2_CLASS_FLAG_SEALED | AVM2_CLASS_FLAG_FINAL;
+ 	g_graphicsgradientfill_class = ggrad;
+ 
+ 	Avm2Class* gstrk = avm2_builtin_class_api(ctx, "flash.display",
+@@ -12354,6 +12366,7 @@ static void avm2_graphics_register(Avm2Context* ctx, Avm2Class* graphics,
+ 	           gstrk_scale_mode_set);
+ 	avm2_builtin_add_getset(ctx, gstrk, "caps", gstrk_caps_get, gstrk_caps_set);
+ 	avm2_builtin_add_getset(ctx, gstrk, "joints", gstrk_joints_get, gstrk_joints_set);
++	gstrk->flags |= AVM2_CLASS_FLAG_SEALED | AVM2_CLASS_FLAG_FINAL;
+ 	g_graphicsstroke_class = gstrk;
+ 
+ 	// GraphicsShaderFill: a drawGraphicsData carrier like the five above, and
+@@ -12364,6 +12377,7 @@ static void avm2_graphics_register(Avm2Context* ctx, Avm2Class* graphics,
+ 	disp_implements(ctx, gsf, igd, igfill);
+ 	gsf->instance_init.fn = graphicsshaderfill_init;
+ 	gsf->instance_init.debug_name = "GraphicsShaderFill";
++	gsf->flags |= AVM2_CLASS_FLAG_SEALED | AVM2_CLASS_FLAG_FINAL;
+ 	g_graphicsshaderfill_class = gsf;
+ 
+ 	// GraphicsPathCommand (int) + GraphicsPathWinding (string) constant holders.
+@@ -12407,19 +12421,21 @@ static void avm2_graphics_register(Avm2Context* ctx, Avm2Class* graphics,
+ 
+ 	// The two remaining IGraphicsData carriers. GraphicsBitmapFill/
+ 	// GraphicsEndFill sit in the same drawGraphicsData stream as the three
+-	// registered above, so they get the same non-sealed shape + marker.
++	// registered above, so they get the same shape + marker.
+ 	Avm2Class* gbmp = avm2_builtin_class_api(ctx, "flash.display",
+ 	                                         "GraphicsBitmapFill",
+ 	                                         object_class, 10);
+ 	disp_implements(ctx, gbmp, igd, igfill);
+ 	gbmp->instance_init.fn = graphicsbitmapfill_init;
+ 	gbmp->instance_init.debug_name = "GraphicsBitmapFill";
++	gbmp->flags |= AVM2_CLASS_FLAG_SEALED | AVM2_CLASS_FLAG_FINAL;
+ 	g_graphicsbitmapfill_class = gbmp;
+ 
+ 	Avm2Class* gend = avm2_builtin_class_api(ctx, "flash.display",
+ 	                                         "GraphicsEndFill",
+ 	                                         object_class, 10);
+ 	disp_implements(ctx, gend, igd, igfill);
++	gend->flags |= AVM2_CLASS_FLAG_SEALED | AVM2_CLASS_FLAG_FINAL;
+ 	g_graphicsendfill_class = gend;
+ }
+ 
+diff --git a/SWFModernRuntime/src/avm2/avm2_globals.c b/SWFModernRuntime/src/avm2/avm2_globals.c
+index efe872e6..360aac0f 100644
+--- a/SWFModernRuntime/src/avm2/avm2_globals.c
++++ b/SWFModernRuntime/src/avm2/avm2_globals.c
+@@ -2254,9 +2254,18 @@ static void dt_desc_free(DtDesc* d)
+ 	memset(d, 0, sizeof(*d));
+ }
+ 
++// A class in a private namespace with an EMPTY uri (a file-private class as
++// ASC writes it) is spelled "::Name" by describeType: avmplus only leaves the
++// separator out for the public namespace (regress/bug_539328). Other printers
++// (stack frames, error text) keep avm2_class_qname_colons_buf's spelling.
+ static char* dt_class_qname(const Avm2Class* cls)
+ {
+ 	char buf[512];
++	if (cls->name.ns_kind == 0x05 && cls->name.ns_len == 0)
++	{
++		snprintf(buf, sizeof(buf), "::%.*s", (int) cls->name.name_len, cls->name.name);
++		return dt_sdup(buf);
++	}
+ 	avm2_class_qname_colons_buf(cls, buf, (int) sizeof(buf));
+ 	return dt_sdup(buf);
+ }
+@@ -2295,7 +2304,8 @@ static int dt_mn_name_buf(const Avm2AbcFileData* data, uint32_t mn_idx,
+ 			                (int) k.ns_len, k.ns_uri,
+ 			                (int) k.name_len, k.name);
+ 		}
+-		return snprintf(buf, size, "%.*s", (int) k.name_len, k.name);
++		return snprintf(buf, size, "%s%.*s", k.ns_kind == 0x05 ? "::" : "",
++		                (int) k.name_len, k.name);
+ 	}
+ 	const char* n = NULL;
+ 	uint32_t nl = 0;
+@@ -5856,6 +5866,15 @@ static void dt_collect_vtable(Avm2Context* ctx, DtDesc* d, const Avm2VTable* vt,
+ 		{
+ 			continue;
+ 		}
++		// A playerglobal `public var` that our runtime backs with an accessor
++		// pair (GraphicsPath.commands / data): the descriptor pass reports it
++		// as the <variable> it is in Flash, so it is not an <accessor> too.
++		if (e->kind != AVM2_PROP_SLOT && e->kind != AVM2_PROP_METHOD
++		    && dt_desc_lookup(e->defining_class, DT_DESC_SLOT,
++		                      (const char*) e->key.name, e->key.name_len) != NULL)
++		{
++			continue;
++		}
+ 		if (e->kind == AVM2_PROP_SLOT)
+ 		{
+ 			if (!(flags & DT_INCLUDE_VARIABLES)) continue;
+diff --git a/SWFModernRuntime/src/avm2/avm2_number.c b/SWFModernRuntime/src/avm2/avm2_number.c
+index a21048a9..25e42233 100644
+--- a/SWFModernRuntime/src/avm2/avm2_number.c
++++ b/SWFModernRuntime/src/avm2/avm2_number.c
+@@ -1631,11 +1631,10 @@ static void add_number_statics(Avm2Context* ctx, Avm2Class* cls)
+ //
+ // The receiver class is always Number here even for an `int`/`uint` receiver:
+ // avm2_value_class maps AVM2_VALUE_INTEGER and AVM2_VALUE_NUMBER alike to
+-// Number, so a primitive never reaches int's or uint's own vtable. That is
+-// also why FP's SECOND frame for an int receiver ("int/...::toFixed()" outside
+-// "Number/...::toFixed()") is not reproduced -- it is a STATIC-type rule, not
+-// a value-kind one, and int and uint are the same runtime value here. See the
+-// session-18 w2-avmplus-numerics report.
++// Number, so a primitive never reaches int's or uint's own vtable. FP's SECOND
++// frame for an int receiver ("int/...::toFixed()" outside
++// "Number/...::toFixed()") is a STATIC-type rule, not a value-kind one, so the
++// recompiler picks it: avm2_op_call_int_convert / avm2_op_call_uint_convert.
+ #define AS3_BUILTIN_NS "http://adobe.com/AS3/2006/builtin::"
+ 
+ static Avm2Value convert_framed(Avm2Activation* act, Avm2MethodFn self,
+diff --git a/SWFModernRuntime/src/avm2/avm2_ops.c b/SWFModernRuntime/src/avm2/avm2_ops.c
+index b446c29c..7b6b3831 100644
+--- a/SWFModernRuntime/src/avm2/avm2_ops.c
++++ b/SWFModernRuntime/src/avm2/avm2_ops.c
+@@ -3272,6 +3272,43 @@ Avm2Value avm2_op_callproperty_ic(Avm2Activation* act, Avm2Value recv, uint32_t
+ 	return callproperty_static_impl(act, recv, mn_idx, args, argc, ic);
+ }
+ 
++static Avm2Value call_convert_framed(Avm2Activation* act, Avm2Value recv, uint32_t mn_idx,
++                                     const Avm2Value* args, uint32_t argc,
++                                     Avm2InlineCache* ic, int is_uint)
++{
++	static const char* const frames[2][3] = {
++#define CONVERT_FRAMES(cls) { cls "/http://adobe.com/AS3/2006/builtin::toFixed", \
++                              cls "/http://adobe.com/AS3/2006/builtin::toPrecision", \
++                              cls "/http://adobe.com/AS3/2006/builtin::toExponential" }
++		CONVERT_FRAMES("int"), CONVERT_FRAMES("uint"),
++#undef CONVERT_FRAMES
++	};
++	const char* name;
++	uint32_t name_len;
++	avm2_mn_name(act->file->data, mn_idx, &name, &name_len);
++	// The recompiler emits this op for the three names only.
++	const int m = name[2] == 'F' ? 0 : name[2] == 'P' ? 1 : 2;
++	Avm2Context* ctx = act->ctx;
++	const uint32_t depth0 = ctx->call_depth;
++	const Avm2MethodRef ref = { NULL, NULL, frames[is_uint][m], 0, 0 };
++	avm2_callstack_push(ctx, &ref, NULL);
++	Avm2Value r = avm2_op_callproperty_ic(act, recv, mn_idx, args, argc, ic);
++	ctx->call_depth = depth0;   // a throw longjmps past this; the unwind resets it
++	return r;
++}
++
++Avm2Value avm2_op_call_int_convert(Avm2Activation* act, Avm2Value recv, uint32_t mn_idx,
++                                   const Avm2Value* args, uint32_t argc, Avm2InlineCache* ic)
++{
++	return call_convert_framed(act, recv, mn_idx, args, argc, ic, 0);
++}
++
++Avm2Value avm2_op_call_uint_convert(Avm2Activation* act, Avm2Value recv, uint32_t mn_idx,
++                                    const Avm2Value* args, uint32_t argc, Avm2InlineCache* ic)
++{
++	return call_convert_framed(act, recv, mn_idx, args, argc, ic, 1);
++}
++
+ static Avm2Value callproperty_qname(Avm2Activation* act, Avm2Value recv,
+                                     const Avm2QNameExt* q,
+                                     const Avm2Value* args, uint32_t argc);
+diff --git a/SWFModernRuntime/src/avm2/avm2_regexp.c b/SWFModernRuntime/src/avm2/avm2_regexp.c
+index c453cbf7..95c68387 100644
+--- a/SWFModernRuntime/src/avm2/avm2_regexp.c
++++ b/SWFModernRuntime/src/avm2/avm2_regexp.c
+@@ -568,24 +568,26 @@ static char* re_preprocess(Avm2Context* ctx, const Avm2String* src,
+ 	// affected patterns match nothing today. (from_avmplus recursion/pcre_*)
+ 	int has_backref = 0;
+ 	int demote = (re_count_captures(s, len, &has_backref) >= RE_MAX_CAPTURES) && !has_backref;
+-	// \A and \z have no ES spelling, and libregexp reads them as the letters.
++	// \A, \z and \Z have no ES spelling, and libregexp reads them as the letters.
+ 	// They become lookarounds (not ^ and $, which /m would change). PCRE
+ 	// refuses a quantifier after either, so the regex then never matches;
+ 	// libregexp allows one after a lookahead but not after a lookbehind, hence
+-	// the empty lookbehind closing \z (avm2/regexp_input_anchors).
++	// the empty lookbehind closing \z (avm2/regexp_input_anchors). \Z also
++	// matches before one newline that ends the subject.
+ 	static const char subject_start[] = "(?<![\\s\\S])";
+ 	static const char subject_end[] = "(?![\\s\\S])(?<=)";
++	static const char subject_end_nl[] = "(?=\\n?(?![\\s\\S]))(?<=)";
+ 	uint32_t anchors = 0;
+ 	for (uint32_t k = 0; k + 1 < len; k++)
+ 	{
+ 		if (s[k] == '\\')
+ 		{
+ 			k++;
+-			if (s[k] == 'A' || s[k] == 'z') anchors++;
++			if (s[k] == 'A' || s[k] == 'z' || s[k] == 'Z') anchors++;
+ 		}
+ 	}
+ 	char* out = avm2_alloc(ctx, (demote ? len * 3 : len)
+-	                            + anchors * (uint32_t) sizeof(subject_end) + 1);
++	                            + anchors * (uint32_t) sizeof(subject_end_nl) + 1);
+ 	uint32_t n = 0;
+ 	int in_class = 0;
+ 	uint32_t i = 0;
+@@ -594,9 +596,10 @@ static char* re_preprocess(Avm2Context* ctx, const Avm2String* src,
+ 		char c = s[i];
+ 		if (c == '\\' && i + 1 < len)
+ 		{
+-			if (!in_class && (s[i + 1] == 'A' || s[i + 1] == 'z'))
++			if (!in_class && (s[i + 1] == 'A' || s[i + 1] == 'z' || s[i + 1] == 'Z'))
+ 			{
+-				const char* sub = s[i + 1] == 'A' ? subject_start : subject_end;
++				const char* sub = s[i + 1] == 'A' ? subject_start
++				                : s[i + 1] == 'z' ? subject_end : subject_end_nl;
+ 				size_t sub_len = strlen(sub);
+ 				memcpy(out + n, sub, sub_len);
+ 				n += (uint32_t) sub_len;
+diff --git a/SWFModernRuntime/src/avm2/avm2_xml.c b/SWFModernRuntime/src/avm2/avm2_xml.c
+index b7cefbd3..4580faf8 100644
+--- a/SWFModernRuntime/src/avm2/avm2_xml.c
++++ b/SWFModernRuntime/src/avm2/avm2_xml.c
+@@ -449,9 +449,9 @@ static int name_parses_index(const E4XName* name, uint32_t* out)
+ }
+ 
+ // XML.setNotification: node-level notifications (FP32 golden
+-// from_avmplus/e4x/XML/setNotification grades the command names; the
+-// value/detail arguments of the node commands are unverified). Building the
+-// arguments allocates wrappers, so callers ask xml_notify_needed first.
++// from_avmplus/e4x/XML/setNotification grades the command names, FP32 capture
++// regression/avm2_misc_rules the target / value / detail arguments). Building
++// the arguments allocates wrappers, so callers ask xml_notify_needed first.
+ static int xml_notify_needed(const E4XNode* node)
+ {
+ 	for (; node != NULL; node = node->parent)
+@@ -489,10 +489,23 @@ static void xml_notify_changed(Avm2Context* ctx, E4XNode* parent,
+ 	avm2_xml_notify(ctx, parent, "nodeChanged", value, xml_node_value(ctx, prior));
+ }
+ 
+-static void xml_notify_text(Avm2Context* ctx, E4XNode* node, const Avm2String* text)
++// Child `index` of `elem` is a new text node: the text node is the target. An
++// empty string leaves no node, and the element stands in (unverified).
++static void xml_notify_text(Avm2Context* ctx, E4XNode* elem, uint32_t index,
++                            const Avm2String* text)
++{
++	if (!xml_notify_needed(elem)) return;
++	avm2_xml_notify(ctx, index < elem->child_count ? elem->children[index] : elem,
++	                "textSet", avm2_string(text), avm2_undefined());
++}
++
++static Avm2Object* ns_to_object(Avm2Context* ctx, const E4XNamespace* ns);
++static void xml_notify_namespace(Avm2Context* ctx, E4XNode* node,
++                                 const char* command, const E4XNamespace* ns)
+ {
+ 	if (!xml_notify_needed(node)) return;
+-	avm2_xml_notify(ctx, node, "textSet", avm2_string(text), avm2_undefined());
++	avm2_xml_notify(ctx, node, command,
++	                avm2_object_value(ns_to_object(ctx, ns)), avm2_undefined());
+ }
+ 
+ // `node` left `parent`.
+@@ -650,7 +663,7 @@ static void xml_set_local(Avm2Context* ctx, Avm2Object* xml_obj, E4XNode* node,
+ 		{
+ 			avm2_e4x_replace(ctx, slot, 0, avm2_string(c_str));
+ 		}
+-		if (first != NULL) xml_notify_text(ctx, slot, c_str);
++		if (first != NULL) xml_notify_text(ctx, slot, 0, c_str);
+ 		else if (xml_notify_needed(node))
+ 			xml_notify_added(ctx, node, xml_node_value(ctx, slot));
+ 	}
+@@ -658,8 +671,14 @@ static void xml_set_local(Avm2Context* ctx, Avm2Object* xml_obj, E4XNode* node,
+ 	{
+ 		Avm2Value cv = c_is_string ? avm2_string(c_str) : c;
+ 		avm2_e4x_replace(ctx, node, index, cv);
+-		if (c_is_string) xml_notify_text(ctx, node, c_str);
+-		else if (first != NULL) xml_notify_changed(ctx, node, cv, first);
++		// A string becomes a text node (textSet), and that node is then the
++		// child that was added; setChildren("zz") sends both.
++		if (c_is_string)
++		{
++			xml_notify_text(ctx, node, index, c_str);
++			if (xml_notify_needed(node)) cv = xml_node_value(ctx, node->children[index]);
++		}
++		if (first != NULL) xml_notify_changed(ctx, node, cv, first);
+ 		else xml_notify_added(ctx, node, cv);
+ 	}
+ }
+@@ -864,7 +883,8 @@ static void list_set_index(Avm2Context* ctx, Avm2Object* list_obj, uint32_t inde
+ 				list->items[index] = parent->children[q];
+ 				if (appended) xml_notify_added(ctx, parent, value);
+ 				else if (vx != NULL) xml_notify_changed(ctx, parent, value, child);
+-				else xml_notify_text(ctx, parent, avm2_coerce_to_string(ctx, value));
++				else xml_notify_text(ctx, parent, (uint32_t) q,
++				                     avm2_coerce_to_string(ctx, value));
+ 				return;
+ 			}
+ 		}
+@@ -1657,6 +1677,7 @@ static Avm2Value n_xml_set_name(Avm2Activation* act)
+ 		local = avm2_coerce_to_string(ctx, name);
+ 	}
+ 	if (!avm2_e4x_is_xml_name(local)) throw_1117(ctx, local);
++	const Avm2String* previous = node->local;
+ 	node->local = local;
+ 	if (node->kind == E4X_PI || uri == NULL || uri->len == 0)
+ 	{
+@@ -1683,7 +1704,12 @@ static Avm2Value n_xml_set_name(Avm2Activation* act)
+ 			avm2_e4x_add_in_scope_namespace(ctx, node, &add);
+ 		}
+ 	}
+-	avm2_xml_notify(ctx, node, "nameSet", name, avm2_string(local));
++	// Flash's detail depends on the argument: the PREVIOUS local name for a
++	// string (regression/avm2_misc_rules), the NEW one for a QName
++	// (avm2/xml_notification_bubbling).
++	const Avm2String* detail = q != NULL ? local : previous;
++	avm2_xml_notify(ctx, node, "nameSet", name,
++	                detail != NULL ? avm2_string(detail) : avm2_null());
+ 	return avm2_undefined();
+ }
+ 
+@@ -1816,11 +1842,7 @@ static Avm2Value n_xml_set_namespace(Avm2Activation* act)
+ 	{
+ 		avm2_e4x_add_in_scope_namespace(ctx, node, &ns);
+ 	}
+-	if (xml_notify_needed(node))
+-	{
+-		avm2_xml_notify(ctx, node, "namespaceSet",
+-		                avm2_object_value(ns_to_object(ctx, &ns)), avm2_undefined());
+-	}
++	xml_notify_namespace(ctx, node, "namespaceSet", &ns);
+ 	return avm2_undefined();
+ }
+ 
+@@ -1840,6 +1862,7 @@ static Avm2Value n_xml_add_namespace(Avm2Activation* act)
+ 	E4XNode* node = this_xml_node(act);
+ 	E4XNamespace ns = ns_from_value(ctx, arg_or_undef(act, 0));
+ 	avm2_e4x_add_in_scope_namespace(ctx, node, &ns);
++	xml_notify_namespace(ctx, node, "namespaceAdded", &ns);
+ 	return act->this_val;
+ }
+ 
+@@ -1894,6 +1917,8 @@ static void remove_namespace_rec(Avm2Context* ctx, E4XNode* node,
+ 	{
+ 		remove_namespace_rec(ctx, node->children[i], ns);
+ 	}
++	// Children first, and every element visited reports, declared here or not.
++	xml_notify_namespace(ctx, node, "namespaceRemoved", ns);
+ }
+ 
+ static Avm2Value n_xml_remove_namespace(Avm2Activation* act)
+@@ -2376,6 +2401,10 @@ static Avm2Value n_xml_replace(Avm2Activation* act)
+ 		E4XNode* dummy = avm2_e4x_node_new(ctx, E4X_ELEMENT, NULL);
+ 		avm2_e4x_insert_at(ctx, node, first_idx, dummy);
+ 		avm2_e4x_replace(ctx, node, first_idx, value);
++		if (avm2_xml_ext_of(value) != NULL || avm2_xmllist_ext_of(value) != NULL)
++		{
++			xml_notify_changed(ctx, node, value, first);
++		}
+ 	}
+ 	return act->this_val;
+ }
+@@ -3108,6 +3137,12 @@ typedef struct Avm2XmlNodeExt
+ static Avm2Class* g_xmlnode_class;
+ static Avm2Class* g_xmldocument_class;
+ 
++// `new flash.xml.XMLDocument(source)` for the AMF0 reader (avm2_amf.c).
++Avm2Value avm2_xmldocument_new(Avm2Context* ctx, Avm2Value source)
++{
++	return avm2_class_construct(ctx, g_xmldocument_class, &source, 1);
++}
++
+ static Avm2XmlNodeExt* xmlnode_ext(Avm2Context* ctx, Avm2Value v)
+ {
+ 	(void) ctx;
+diff --git a/SWFRecomp/src/abc/abc_emit.cpp b/SWFRecomp/src/abc/abc_emit.cpp
+index da384a69..d72fe83b 100644
+--- a/SWFRecomp/src/abc/abc_emit.cpp
++++ b/SWFRecomp/src/abc/abc_emit.cpp
+@@ -1130,6 +1130,8 @@ namespace abc
+ 		// Find[PropStrict]: trailing local scope entries the walk must skip
+ 		// (emitted as `scope_n - N`; 0 = unchanged). SlotSpecResult::find_scope_cut.
+ 		int scope_cut = 0;
++		// CallProperty: early-bound int/uint convert method, SlotSpecResult::int_convert.
++		int int_convert = 0;
+ 	};
+ 
+ 	// The `*_test` inline for a comparison opcode (returns a plain int rather
+@@ -1584,7 +1586,10 @@ namespace abc
+ 					// as GetPropertyStatic: block-scoped static per site.
+ 					out << "\t{ static Avm2InlineCache __ic; sp -= " << (op.arg2 + 1)
+ 					    << "; " << (is_void ? "" : "stk[sp] = ")
+-					    << "avm2_op_callproperty_ic(act, stk[sp], " << op.arg1
++					    << (os.int_convert == 1 ? "avm2_op_call_int_convert"
++					        : os.int_convert == 2 ? "avm2_op_call_uint_convert"
++					        : "avm2_op_callproperty_ic")
++					    << "(act, stk[sp], " << op.arg1
+ 					    << ", &stk[sp + 1], " << op.arg2 << ", &__ic);"
+ 					    << (is_void ? "" : " sp++;") << " }" << endl;
+ 				}
+@@ -2012,6 +2017,12 @@ namespace abc
+ 		// emitted walk must not look at (emitted as `scope_n - N`). See
+ 		// classProvablyLacksName / the scope-skip block in analyzeSlotSpec.
+ 		std::vector<int> find_scope_cut;
++		// At an AS3::toFixed / toPrecision / toExponential call whose receiver
++		// is STATICALLY int (1) or uint (2): Flash binds the call to int's /
++		// uint's own method, which calls Number's, so a throw reports both
++		// frames. The runtime value cannot tell (int, uint and Number share a
++		// class there), so the static type is passed on (avm2_op_call_int_convert).
++		std::vector<char> int_convert;
+ 	};
+ 	// --- Step-0 census for the typed-value levers (temp tool, env-gated:
+ 	// SWF_CENSUS_TYPEDOPS=<csv path>). Read-only: it reports the static operand
+@@ -2175,6 +2186,27 @@ namespace abc
+ 		return ifq.empty();
+ 	}
+ 
++	// SlotSpecResult::int_convert for one call: 0 unless the name is one of the
++	// three convert methods, the AS3 namespace is open at the site (the public
++	// name is a prototype function) and the receiver is statically int / uint.
++	static char intConvertKind(const AbcFile& abc, u32 mn_idx, TK k, char conv)
++	{
++		const char kind = conv ? conv : k == TK_INT ? 1 : k == TK_UINT ? 2 : 0;
++		if (kind == 0) return 0;
++		const AbcMultiname& mn = abc.pool.multinames[mn_idx];
++		const string& name = abc.pool.strings[mn.name];
++		if (name != "toFixed" && name != "toPrecision" && name != "toExponential") return 0;
++		static const string as3 = "http://adobe.com/AS3/2006/builtin";
++		auto is_as3 = [&](u32 ns) {
++			return abc.pool.strings[abc.pool.namespaces[ns].name] == as3;
++		};
++		if (mn.kind == MultinameKind::QName || mn.kind == MultinameKind::QNameA)
++			return is_as3(mn.ns) ? kind : 0;
++		for (u32 ns : abc.pool.ns_sets[mn.ns_set])
++			if (is_as3(ns)) return kind;
++		return 0;
++	}
++
+ 	static SlotSpecResult analyzeSlotSpec(const AbcTypeModel& M, const AbcFile& abc,
+ 	                                      const EmitBody& body)
+ 	{
+@@ -2189,6 +2221,7 @@ namespace abc
+ 		R.store_slot.assign(body.ir.ops.size(), -1);
+ 		R.store_coerce_mn.assign(body.ir.ops.size(), 0);
+ 		R.find_scope_cut.assign(body.ir.ops.size(), 0);
++		R.int_convert.assign(body.ir.ops.size(), 0);
+ 		std::vector<int>& spec = R.slot;
+ 		if (!body.verified) return R;
+ 		// A/B baseline toggles (interleaved before/after measurement):
+@@ -2274,7 +2307,9 @@ namespace abc
+ 		// Per-stack-slot value: compile-time provenance (is_this/fp_mn/cls, all
+ 		// path-invariant by construction) plus a static TYPE (NOT path-invariant
+ 		// — reset at branch-target merges below).
+-		struct SV { bool is_this = false; int fp_mn = -1; int cls = -1; TV type; };
++		// `conv`: result of an `int(x)` (1) / `uint(x)` (2) conversion call. Kept
++		// apart from `type` so that it never feeds the coerce elision.
++		struct SV { bool is_this = false; int fp_mn = -1; int cls = -1; TV type; char conv = 0; };
+ 		std::vector<SV> st;
+ 		auto pop = [&]() -> SV { if (st.empty()) return SV{}; SV v = st.back(); st.pop_back(); return v; };
+ 		auto push = [&](SV v) { st.push_back(v); };
+@@ -2384,7 +2419,7 @@ namespace abc
+ 			const IrOp& op = body.ir.ops[i];
+ 			if (targets.count((u32) i))
+ 			{
+-				for (SV& s : st) s.type = TV{};
++				for (SV& s : st) { s.type = TV{}; s.conv = 0; }
+ 				for (u32 l = 0; l < localTy.size(); l++)
+ 					if (localWritten[l]) localTy[l] = TV{};
+ 				scope_model_ok = false;   // scope depth no longer provable
+@@ -2600,9 +2635,16 @@ namespace abc
+ 			    && !mnLazyName(abc, op.arg1))
+ 			{
+ 				SV recv = peek(op.arg2);   // receiver sits below the args
++				R.int_convert[i] = intConvertKind(abc, op.arg1, recv.type.k, recv.conv);
+ 				u32 pops, pushes; irStackEffect(op, abc, pops, pushes);
+ 				for (u32 k = 0; k < pops; k++) pop();
+ 				SV r;
++				if (recv.fp_mn == (int) op.arg1 && op.arg2 == 1)
++				{
++					const string& nm = M.localName(op.arg1);
++					if ((nm == "int" || nm == "uint") && M.uniqueClassByName(nm) < 0)
++						r.conv = nm == "int" ? 1 : 2;
++				}
+ 				if (recv.type.k == TK_INST)
+ 					r.type = M.memberReadType(recv.type.inst, M.localName(op.arg1));
+ 				for (u32 k = 0; k < pushes; k++) push(k + 1 == pushes ? r : SV{});
+@@ -2667,6 +2709,12 @@ namespace abc
+ 				pop(); pop(); SV r; if (both) r.type = TV{ TK_NUM }; push(r);
+ 				continue;
+ 			}
++			if (op.op == IrOpcode::CallPropVoid && !mnLazyNs(abc, op.arg1)
++			    && !mnLazyName(abc, op.arg1))
++			{
++				const SV recv = peek(op.arg2);
++				R.int_convert[i] = intConvertKind(abc, op.arg1, recv.type.k, recv.conv);
++			}
+ 			u32 pops, pushes; irStackEffect(op, abc, pops, pushes);
+ 			for (u32 k = 0; k < pops; k++) pop();
+ 			TV rt = pushes ? resultTypeGeneric(op) : TV{};
+@@ -3123,6 +3171,9 @@ namespace abc
+ 			os.cmp_target = cmp_target[i];
+ 			os.op_skip = op_skip[i] != 0;
+ 			os.scope_cut = spec.find_scope_cut[i];
++			// Class / script initializers run in avmplus's interpreter, which
++			// dispatches on the value and never early-binds to int / uint.
++			os.int_convert = bc.interp_mode ? 0 : spec.int_convert[i];
+ 			if (!emitOp(out, bc, op, os))
+ 			{
+ 				out << "\tavm2_unimplemented_op(act, \"" << escapeCString(desc)
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_misc_rules/create_test_swf.py b/ruffle-tests/tests/swfs/regression/avm2_misc_rules/create_test_swf.py
+new file mode 100644
+index 00000000..724ec5cd
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_misc_rules/create_test_swf.py
+@@ -0,0 +1,94 @@
++#!/usr/bin/env python3
++"""Derive test.swf from the captured probe SWF.
++
++usage: create_test_swf.py <captured test.swf> <output test.swf>
++
++The capture (SWFRecomp-CC-history:SWFRecompDocs/plans/session31-fanout-reports/
++w1-local-oracles/w2-prep/avm2_misc/, Test.as beside it) runs independent
++sections, each a `t("<name>", function)` call. This test keeps only the
++sections not named in DROP; the calls of the others are replaced in
++place by three `pop`s, so no offset, pool index or remaining byte changes.
++"""
++import struct
++import sys
++import zlib
++
++DROP = ["tri", "dest ", "perlin", "filters", "tf", "hitArea"]
++
++
++def u30(b, i):
++    v = s = 0
++    while True:
++        c = b[i]
++        i += 1
++        v |= (c & 0x7F) << s
++        s += 7
++        if not c & 0x80:
++            return v, i
++
++
++def enc(v):
++    out = bytearray()
++    while True:
++        c = v & 0x7F
++        v >>= 7
++        out.append(c | (0x80 if v else 0))
++        if not v:
++            return bytes(out)
++
++
++def strings(abc):
++    i = 4
++    for _ in range(2):                      # int, uint pools
++        n, i = u30(abc, i)
++        for _ in range(max(0, n - 1)):
++            _, i = u30(abc, i)
++    n, i = u30(abc, i)                      # double pool
++    i += 8 * max(0, n - 1)
++    n, i = u30(abc, i)
++    out = [""]
++    for _ in range(max(0, n - 1)):
++        ln, i = u30(abc, i)
++        out.append(abc[i:i + ln].decode("utf-8", "replace"))
++        i += ln
++    return out
++
++
++def main(src, dst):
++    raw = open(src, "rb").read()
++    body = bytearray(zlib.decompress(raw[8:]) if raw[:3] == b"CWS" else raw[8:])
++    i = (5 + 4 * (body[0] >> 3) + 7) // 8 + 4
++    while True:
++        h = struct.unpack_from("<H", body, i)[0]
++        i += 2
++        ln = h & 63
++        if ln == 63:
++            ln = struct.unpack_from("<I", body, i)[0]
++            i += 4
++        if h >> 6 == 82:
++            break
++        i += ln
++    start = body.index(b"\0", i + 4) + 1    # flags, name
++    end = i + ln
++    pool = strings(bytes(body[start:end]))
++    call = None
++    for name in DROP:
++        push = b"\x2c" + enc(pool.index(name))
++        # pushstring name; [getlocal q; add;] newfunction f; callpropvoid t, 2
++        hits = []
++        k = body.find(push, start, end)
++        while k >= 0:
++            c = body.find(b"\x4f", k + len(push), k + len(push) + 12)
++            if c >= 0:
++                mn, e = u30(body, c + 1)
++                if body[e] == 2 and (call is None or call == mn):
++                    hits.append((c, e + 1, mn))
++            k = body.find(push, k + 1, end)
++        assert len(hits) == 1, (name, hits)
++        c, e, call = hits[0]
++        body[c:e] = b"\x29\x29\x29" + b"\x02" * (e - c - 3)
++    open(dst, "wb").write(b"CWS" + raw[3:8] + zlib.compress(bytes(body), 9))
++
++
++if __name__ == "__main__":
++    main(sys.argv[1], sys.argv[2])
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_misc_rules/output.txt b/ruffle-tests/tests/swfs/regression/avm2_misc_rules/output.txt
+new file mode 100644
+index 00000000..66242d43
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_misc_rules/output.txt
+@@ -0,0 +1,46 @@
++Z 0 0 -1 -1
++endian x ArgumentError: Error #2008: Parameter type must be one of the accepted values.
++endian null TypeError: Error #2007: Parameter String must be non-null.
++flash.display::GraphicsSolidFill ReferenceError: Error #1056: Cannot create property foo on flash.display.GraphicsSolidFill.
++flash.display::GraphicsEndFill ReferenceError: Error #1056: Cannot create property foo on flash.display.GraphicsEndFill.
++flash.display::GraphicsStroke ReferenceError: Error #1056: Cannot create property foo on flash.display.GraphicsStroke.
++flash.display::GraphicsBitmapFill ReferenceError: Error #1056: Cannot create property foo on flash.display.GraphicsBitmapFill.
++flash.display::GraphicsGradientFill ReferenceError: Error #1056: Cannot create property foo on flash.display.GraphicsGradientFill.
++flash.display::GraphicsShaderFill ReferenceError: Error #1056: Cannot create property foo on flash.display.GraphicsShaderFill.
++flash.display::GraphicsTrianglePath ReferenceError: Error #1056: Cannot create property foo on flash.display.GraphicsTrianglePath.
++flash.display::GraphicsPath ReferenceError: Error #1056: Cannot create property foo on flash.display.GraphicsPath.
++cubic true
++append
++  nodeAdded | target=<a b="1">  <c>t</c>  <d/>  <e/></a> | value=<e/> (xml) | detail=null (object)
++prepend
++  nodeAdded | target=<a b="1">  <p/>  <c>t</c>  <d/>  <e/></a> | value=<p/> (xml) | detail=null (object)
++replace c
++  nodeChanged | target=<a b="1">  <p/>  <c2/>  <d/>  <e/></a> | value=<c2/> (xml) | detail=<c>t</c> (xml)
++replace text
++  textSet | target=hi | value=hi (string) | detail=null (object)
++replace()
++  nodeChanged | target=<a b="1">  <p/>  <c2>hi</c2>  <dd/>  <e/></a> | value=<dd/> (xml) | detail=<d/> (xml)
++setChildren
++  textSet | target=zz | value=zz (string) | detail=null (object)
++  nodeAdded | target=<dd>zz</dd> | value=zz (xml) | detail=null (object)
++delete
++  nodeRemoved | target=<a b="1">  <p/>  <c2>hi</c2>  <dd>zz</dd></a> | value=<e/> (xml) | detail=null (object)
++ns
++  namespaceAdded | target=<a b="1" xmlns:q="urn:q">  <p/>  <c2>hi</c2>  <dd>zz</dd></a> | value=urn:q (object) | detail=null (object)
++rmns
++  namespaceRemoved | target=<p/> | value=urn:q (object) | detail=null (object)
++  namespaceRemoved | target=<c2>hi</c2> | value=urn:q (object) | detail=null (object)
++  namespaceRemoved | target=<dd>zz</dd> | value=urn:q (object) | detail=null (object)
++  namespaceRemoved | target=<a b="1">  <p/>  <c2>hi</c2>  <dd>zz</dd></a> | value=urn:q (object) | detail=null (object)
++setName
++  nameSet | target=<a2 b="1">  <p/>  <c2>hi</c2>  <dd>zz</dd></a2> | value=a2 (string) | detail=a (string)
++attr
++  attributeChanged | target=<a2 b="2">  <p/>  <c2>hi</c2>  <dd>zz</dd></a2> | value=b (string) | detail=1 (string)
++  attributeAdded | target=<a2 b="2" n="3">  <p/>  <c2>hi</c2>  <dd>zz</dd></a2> | value=n (string) | detail=3 (string)
++delattr
++  attributeRemoved | target=<a2 n="3">  <p/>  <c2>hi</c2>  <dd>zz</dd></a2> | value=b (string) | detail=2 (string)
++setNamespace
++  namespaceSet | target=<a2 n="3" xmlns="urn:z">  <p/>  <c2>hi</c2>  <dd>zz</dd></a2> | value=urn:z (object) | detail=null (object)
++insert
++  nodeAdded | target=<a2 n="3" xmlns="urn:z">  <i/>  <p/>  <c2>hi</c2>  <dd>zz</dd></a2> | value=<i/> (xml) | detail=null (object)
++// Done
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_misc_rules/test.swf b/ruffle-tests/tests/swfs/regression/avm2_misc_rules/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..a463ce57a06ff996cf66f51cf482028df44c9633
+GIT binary patch
+literal 4300
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_misc_rules/test.toml b/ruffle-tests/tests/swfs/regression/avm2_misc_rules/test.toml
+new file mode 100644
+index 00000000..7ef2408f
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_misc_rules/test.toml
+@@ -0,0 +1,4 @@
++# output.txt = the matching lines of the Flash Player 32 (LNX) capture
++# SWFRecomp-CC-history:SWFRecompDocs/plans/session31-fanout-reports/w1-local-oracles/w2-prep/avm2_misc/lnx.txt
++# test.swf is that capture's SWF with the calls of the other sections removed (create_test_swf.py).
++num_ticks = 1
