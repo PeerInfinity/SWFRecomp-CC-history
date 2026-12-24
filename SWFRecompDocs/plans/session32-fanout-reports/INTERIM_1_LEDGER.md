@@ -37,6 +37,13 @@ Everything that ran is ledger-exact: +20 trace, one new row, no loss; pictures +
 
 **Interim 2 runs:** graphics `51676468519` (`full`, `images=true`) and no-graphics `51676479877` (`full`), both at `b2dad8083`. They grade everything above, the rows of interim 1 included. Compare with `40a32b3cb` (trace) and `a8e8fc22b` (pictures). Not included: w1-lowq-scenes, wave 2.
 
+### Landed after interim 2 started (graded by interim 3)
+
+| slot | state | trace | images | notes |
+|---|---|---|---|---|
+| browser-path-resolvers | `4881b9bb2`, `35b262efc` | none | none | browser-only code and the oracle tool; its own check says native preprocessed code is unchanged |
+| w2-avm1-media | landed with six golden entries (RULED) | +3: gnash `Stage-v6`, `-v7`, `-v8`; +3 new rows (`avm1_netstream_seek`, `avm1_date_clock_changes`, `avm2_date_clock_changes`) | none | `categories=full`. The coordinator replaced the worker's computed AVM2 date fixture by two Flash tables. Left for wave 3: `Seek.Complete` and `Buffer.Full` after valid seeks, `avm1/netstream_seek_flv` golden (needs a Windows capture) |
+
 ## Flash captures
 
 **Done 2026-12-24, results in `wave-1-captures/README.md`:** 1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 16 (traces only), 21, 22. **Not done:** 4, 13, 14, 15, 16 (picture), 17, 18, 19, 20, and
