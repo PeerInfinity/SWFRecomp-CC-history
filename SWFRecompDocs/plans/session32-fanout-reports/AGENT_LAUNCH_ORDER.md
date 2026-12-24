@@ -11,3 +11,22 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 
 | # | slug | kind | session id / outcome |
 |---|---|---|---|
+| 1 | w1-gnash-textfield | IMPL | session_018CoDi3NnUtXMR6cQcDe2QD |
+| 2 | w1-gnash-input | IMPL | session_018CoDi79RvUbCdwZ3GJtvz9 |
+| 3 | w1-gnash-core | IMPL | session_018CoDi4mD8jGPGrRfAkrB7H |
+| 4 | w1-platform-rows | diagnosis | session_018CoDi69KCU9o3nRxWv73St |
+| 5 | w1-avm1-target-paths | IMPL | session_018CoDi4R2TUDbM2R77SwWEQ |
+| 6 | w1-global-builders | diagnosis | session_018CoDi6B2PVKbZaDB2SdFVo |
+| 7 | w1-avm1-captured-rules | IMPL | session_018CoDi4mz2WP5vad5WPgjEQ |
+| 8 | w1-avm2-small | IMPL | session_018CoDi6igtg2YTJwgyWLJGn |
+| 9 | w1-avm2-loaders | diagnosis | session_018CoDi74W1QDyTNnUnbUbs6 |
+| 10 | w1-device-text | diagnosis | session_018CoDi3yrdN4y1koyEJLxnE |
+| 11 | w1-3d-objects | IMPL | session_018CoDi5jT1GgDkuCAk69gWY |
+| 12 | w1-lowq-curves | IMPL | session_018CoDi7AYe2J3k1Lq2RW3Ui |
+| 13 | w1-lowq-caps | IMPL | session_018CoDi6zQwefLGCGS6tKgcP |
+| 14 | w1-lowq-scenes | IMPL | session_018CoDi4hjXyEMVAU53w9j4s |
+| 15 | w1-bitmap-edges | IMPL | session_018CoDi49NMzk2ntG9qmPBFW |
+
+## Local one-task sessions
+
+- Browser ladder #1 `browser-path-resolvers`: brief `browser-path-resolvers-prompt.md`; launched after the machine's quiet window (another project's timing runs, 2026-12-24 about 11:20 to 13:05).
