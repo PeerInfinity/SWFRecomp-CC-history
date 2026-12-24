@@ -59,6 +59,13 @@ AVM2 test in the downloaded suites whose SWF names one of its three callers was 
 99 of the canary list's AVM2 tests, clean `origin/master` against the patch: **126 of 126 images byte-identical**, no trace or image status
 change. I ran only the AVM2 members; the AVM1 ones do not execute any changed code.
 
+### Landing on the moved master
+Siblings landed while I worked, and master is now `0d4c9e00`. `git apply --3way w1-avm2-lifecycle.patch` merges every source
+file by itself. The one conflict is `ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md`: both sides appended at the end,
+keep both. On that merged tree I ran 20 rows, all pass: the 16 of the ledger, plus `avm2/gradient_bevel_filter`,
+`avm2/bevel_filter`, `avm2/drop_shadow_filter` and `avm2/edittext_set_html_same`. The full gates and the canary above
+were run on `f5e4b8a4` only.
+
 ### Not run
 The categories not downloaded here (`avm1`, `from_gnash`, `text`, `swf`, `audio`, `import_assets`, `stage3d`), full suites, no-graphics mode, ASAN, and the AVM1 canary members: the patch touches only `src/avm2/`, the ABC parser and
 emitter, and the test runner.
