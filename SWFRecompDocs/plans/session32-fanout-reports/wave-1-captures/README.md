@@ -47,3 +47,5 @@ Numbers are those of the capture list in `../INTERIM_1_LEDGER.md`.
 | `turned_smooth_{high,low}` | the cells of `avm2_turned_bitmap` at 5, 15, 60, 120, 240 and 300 degrees |
 
 `lowq_static_text.low.lnx.png` (`draw()`) and `.screen.png`: the probe of `w1-lowq-scenes` (static text and placed AVM1 fields at LOW). The two differ in 10 px.
+
+`wave-2-prep/filters-gradients/`: every `visual/filters/` row and nine other filter and gradient rows at the test's own quality, on Linux and Windows. `RESULTS.txt` compares platforms and goldens. A row marked `size` has a viewport scale in its test, which the capture ignores.

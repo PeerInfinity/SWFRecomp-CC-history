@@ -20,3 +20,20 @@
 | w1-lowq-scenes | LOW blending, masks, backgrounds, LOW text paths in AVM2 fields |
 | w1-bitmap-edges | bitmap functions of `render_webgpu.c`, `attached_bitmap_render_cb`, `avm2_bitmap.c` mips |
 | local browser ladder | BROWSER arms (`#ifdef`) of the path resolvers in `action.c` and of `tag.c` |
+
+## Wave 2
+
+| slot | files / functions |
+|---|---|
+| w2-global-instances | native constructors and `ensureGlobalInit` / `secondaryGlobalFill` in `action.c` |
+| w2-avm1-media | NetStream (`action.c` `ns_*`), `date.c`, `avm2_date.c`, `Stage` resize events, `verify_output.py` (screen size) |
+| w2-avm2-loaders | loader queue (`avm2_display.c`, `avm2_main.c`), `action_queue.c` holds, LocalConnection |
+| w2-avm1-paths | path resolvers, `actionSetProperty`, `builtin_asnative` |
+| w2-embedded-text | text layout: `textFormatGetTextExtent`, `tf_ww_*` in `tag.c`, `avm2_text.c` layout |
+| w2-avm2-rules | `abc_emit.cpp` `concat_slot`, `avm2_value.c` nulls, `avm2_bitmap.c` `blend_complex`, `avm2_dictionary.c`, `avm2_gc.c` |
+| w2-lowq-strokes | `render_webgpu.c`: `lqs_join`, caps, `lqs_bent`, thin pens |
+| w2-filters | filter passes of `render_webgpu.c`, `avm2_bitmap.c` / `action.c` `applyFilter` |
+| w2-gradients | gradient ramps and samplers (`render_webgpu.c`, shaders, `gfx_gen_ramp`), recompiler gradient tables |
+| w2-3d-layers | turned-object functions of `avm2_display.c`, the turned quad in `render_webgpu.c` |
+| w2-input-picks | `mc_get_pixel_aabb_ng` and AVM1 `hitTest` in `action.c`, `swf.cpp` button hit records |
+| w1-lowq-scenes (still running) | LOW blending, masks and LOW text in `render_webgpu.c`, `tag.c`, `avm2_text.c` |

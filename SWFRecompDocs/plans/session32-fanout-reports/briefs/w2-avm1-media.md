@@ -1,0 +1,10 @@
+**`NetStream` seeking and closing, AVM2 summer time, screen size, and small bitmap calls (IMPLEMENTATION).**
+
+1. `NetStream.seek()` while playing, while paused and after the end: FP32 capture `wave-1-captures/ns_seek.lnx.txt`, probe `w1-gnash-core/oracle/ns_seek.swf` (`square.flv` is in `from_gnash/misc-ming.all/NetStream-SquareTest/`). Print ours beside it and sort the differences: `Seek.InvalidTime`, `Buffer.Flush`, `bufferLength` 0 after
+   a seek, `time` after a seek back. Which events a seek sends depends on whether the target is a valid time: derive the rule, hold one seek out. Keep `NetStream-SquareTest` and `avm1/netstream_seek_flv` passing; if one contradicts the capture, say so with the lines.
+2. `NetStream.close()` is a stub: a closed stream keeps sending events. An FLV without a `duration` is played for one second only.
+3. `avm2_date.c` (near line 249) samples standard and summer time in a way that is right only in February. Use the fix of `date.c` `date_ensure_tza` (January and July of the current year). Needs `categories=full`.
+4. gnash `Stage-v6`, `-v7`, `-v8` (ruling of the maintainer, 2026-12-24): these three rows are to be graded against our FP32 Linux recording (`session28-fanout-reports/trace-provenance/from_gnash__actionscript.all__Stage-v{6,7,8}.r1.txt`), with a screen-size setting in `test.toml` that `verify_output.py` reads. Rule: with `noScale`, each change of
+   `displayState` fires `onResize`, with the screen's size and then the stage's (`w1-gnash-core-report.md` section 4). Implement it and hand over the files for `flash_fixes`: golden, `test.toml`, and the upstream recording as `output.recorded-on-another-host.txt`. The ruling covers exactly these three rows.
+   Expected: 3 rows. The `__fpN` rows of the same tests must not get worse.
+5. If time allows: AVM1 `applyFilter` with `BlurFilter(0, 0)`, and `transparent` of a `loadBitmap` image without alpha. Neither has a capture: write the probe SWFs and list them as oracle requests, change nothing.
