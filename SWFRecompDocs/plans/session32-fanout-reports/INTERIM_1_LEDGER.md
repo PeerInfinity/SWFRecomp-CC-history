@@ -15,6 +15,9 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 
 **Interim 1 run:** `51656490938` at `6d130077c`, graphics, `full`, `images=true`. It grades the landed rows above only. Expected: trace +20 and one new row (5,295 rows, 5,085 pass); images +1 and one new passing row; no loss.
 
+**Result (2026-12-24): INCOMPLETE, not merged into master.** Shards 3 and 4 ran into the 30-minute limit of their AVM2 step, so 94 `avm2` rows and 30 `avm2` pictures were not graded. Cause: `7cc335fb4` made `action.c` read `SWF_ONDISK_SIZE`, which differs per test, so ccache missed on it for every test (mean compile 9 s to 27 s).
+Everything that ran is ledger-exact: +20 trace, one new row, no loss; pictures +2 (`layers`, and `from_shumway/acid/acid-blend`, whose golden is Flash's now), no loss. Interim 2 compares with the baseline above, not with this run.
+
 ### Landed after interim 1 started (graded by interim 2)
 
 | slot | state | trace | images | notes |
