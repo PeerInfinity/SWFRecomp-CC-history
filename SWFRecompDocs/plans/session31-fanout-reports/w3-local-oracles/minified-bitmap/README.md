@@ -17,3 +17,13 @@ same within 4 channels). So the sampler that `w3-high-residues` fitted to it is 
 - `draw()` equals the screen capture. Not covered: non-uniform scale (which axis picks the level) and rotation at HIGH; use `acid-bitmap-fill.high.lnx.png`.
 
 Files: `Test.as` / `test.swf` (runtime fills), `timeline_probe.py` (builds `tl_*/test.swf`), `*.lnx.png` = HIGH, `*.low.lnx.png` = LOW, `acid-bitmap-fill.{high,low}.lnx.png`.
+
+## Enlarged fills and `Bitmap` objects (`magnify_and_objects/`, FP32 Linux, high and low, 2026-12-23)
+
+`fit.py` tries nearest / bilinear, levels 0 to 3 and three origins on each cell. Flash uses ONE sampler for all of them:
+
+- **LOW, any scale, fill or `Bitmap`, smoothing on or off:** nearest texel of the level, whole-px origin. That includes enlarged smoothed fills (x1.25, x1.5, x3, x8): 0 channels off.
+- **HIGH, smoothing on:** bilinear inside the level, 1/4-px origin, enlarged or not: 0 channels off (`Bitmap` at 1, .75, .5, .4, .2, 1.1; fills at 1.25, 1.5, 3, 8).
+- **HIGH, smoothing off:** nearest texel of the level: 0 off, except the exact-tie cells at .75 and at .4 on a fraction, where `fit.py` lacks the 16.16 step rule.
+
+Not covered: video, rotated `Bitmap` objects, AVM1 `attachBitmap`.
