@@ -50,6 +50,8 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | # | slug | session id / outcome |
 |---|---|---|
 | 22 | w3-oracle-followups | session_018CoDi7bcmQZL1ZZbwjEUNA (base `d9e2d5856`) |
+| 23 | w3-low-residues | session_018CoDi6gUh99DWvkvpRvp6b (base `e0f9142bf`) |
+| 24 | w3-high-residues | session_018CoDi7SpSWy37mB2ENMM8E (base `e0f9142bf`) |
 
 ## Local one-task sessions
 
