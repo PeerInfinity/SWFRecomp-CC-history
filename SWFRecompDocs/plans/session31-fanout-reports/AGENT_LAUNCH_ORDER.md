@@ -52,7 +52,7 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | 22 | w3-oracle-followups | session_018CoDi7bcmQZL1ZZbwjEUNA (base `d9e2d5856`) |
 | 23 | w3-low-residues | session_018CoDi6gUh99DWvkvpRvp6b (base `e0f9142bf`) |
 | 24 | w3-high-residues | session_018CoDi7SpSWy37mB2ENMM8E (base `e0f9142bf`); delivered, NOT landed: its sampler was fitted to a LOW golden (`w3-local-oracles/minified-bitmap/README.md`). Same session redoes it as `w3-minified-bitmaps` (row 26) |
-| 25 | w3-avm2-display-followups | session_018CoDi5CVfNsDJZCauZvnC9 (base `28748fbfa`) |
+| 25 | w3-avm2-display-followups | session_018CoDi5CVfNsDJZCauZvnC9 (base `28748fbfa`); landed `6c04945a8` |
 | 26 | w3-minified-bitmaps | session_018CoDi7SpSWy37mB2ENMM8E, by message (base `301c80c61`) |
 
 ## Local one-task sessions
