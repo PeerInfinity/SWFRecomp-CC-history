@@ -32,6 +32,10 @@ Everything that ran is ledger-exact: +20 trace, one new row, no loss; pictures +
 | w1-gnash-input | landed `a52a823fe` | +4: gnash `key_event_test`, `PrototypeEventListeners`, `DragDropTest`, `avm1/edittext_onscroller`; **one priced loss**, `PrototypeEventListeners__fp10` (records Flash 10) | none | `categories=full`. `ButtonEventsTest` lacks three trailing blanks in its golden and would pass with them; no Flash capture can reach those lines, so no golden fix |
 | w1-gnash-core | landed `e25750134` with six golden entries | +7: `avm1/date`, gnash `XML-v8`, `Date-v5` to `-v8`, `NetStream-SquareTest`; +4 new rows (`avm1_date_casts_us_pacific`, `avm1_two_loads_swf{6,7,8}`) | none | `LoadVars` follows the same rule as `XML` at SWF 8 (capture 7), added by the coordinator. `loadMovieTest` stays out. Also run no-graphics. Its render canary had not reported when it landed |
 | w1-avm2-small | landed `f774a5165` with two golden entries (both RULED or captured) | +6: `avm2/{blend_transform, dictionary_weak_keys, primitive_bound_methods, coerce_to_primitive_side_effects_with_nulls, array_sort_swf10_64bit}`, shumway `acid/acid-text-x`; pictures +2: `swf/define_shape_style_count/{swf1, swf2}` `output.fp32` | none | Needs `categories=full` and images. `array_sort_swf10_32bit` stays pass through its setting; `acid-text-x` picture 591 -> 594 channels, fails before and after |
+| w1-global-builders | landed `b2dad8083` | +1: `avm1/global_proto_decls`; `global_proto_decls_delete` mismatch to `ruffle_matched` | none | `argstest-v8` 142 differing lines locally (2,288 before). Watch for rows that lose a line printed by `trace` called as a value |
+| compile speed | landed `66ee80c7f` | none | none | mean compile per test should be at or below the baseline's 9 s |
+
+**Interim 2 runs:** graphics `51676468519` (`full`, `images=true`) and no-graphics `51676479877` (`full`), both at `b2dad8083`. They grade everything above, the rows of interim 1 included. Compare with `40a32b3cb` (trace) and `a8e8fc22b` (pictures). Not included: w1-lowq-scenes, wave 2.
 
 ## Flash captures
 

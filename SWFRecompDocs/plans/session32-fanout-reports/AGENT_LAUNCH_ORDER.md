@@ -49,5 +49,5 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | w2-avm2-loaders | session_018CoDi3qJfnd6W6xL8EtftQ |
 | w2-avm2-rules | session_018CoDi46NHPPiYKx6gykoDH |
 | w2-input-picks | session_018CoDi3wpqYR3JPQXYzFmTD |
-| w2-global-instances | held until w1-global-builders lands |
+| w2-global-instances | session_018CoDi3rsSAQvR7VPNkmD4v (base `b2dad8083`) |
 | browser-path-resolvers (local, browser ladder 1) | launched on the maintainer's laptop |
