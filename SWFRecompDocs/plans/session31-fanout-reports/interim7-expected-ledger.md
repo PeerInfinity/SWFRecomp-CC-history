@@ -6,3 +6,5 @@
 - **w3-avm2-3d-strokes** `06a6f0c45` (`action.c` and shared headers: include the no-graphics leg in FINAL): 5 new rows, all pass: regression/avm2_rotation3d, avm2_pen_rounding, avm2_thick_curve_paint, avm1_thick_stroke, avm2_pixel_dissolve_order;
   new images, pass: avm2_pen_rounding, avm2_thick_curve_paint, avm1_thick_stroke. `avm1/bitmap_data_thorough/pixelDissolve` mismatch to pass, and off the ignore list. No other move.
   Merged with the finer arcs of `250ef9a68` in `stroke_outline.h`: the hole images come out closer to Flash than in either report (avm1_thick_stroke 542, thick_curve_paint 2,592, thick_stroke_paint 582 channels over 64).
+- **browser-text-and-pumps** `c837f7c86` (browser only): 2 new rows, pass: regression/avm1_textfield_scripted_edits_render (also an image, pass), avm1_loadvars_root_goto.
+  `6f5746cb6` (native, both modes: `actionHasPendingLoadInits` is read by `swf_core.c` too): 1 new row, pass: regression/avm1_loadvars_root_goto_last_frame. 22 load rows run locally, none moves.
