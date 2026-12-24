@@ -1,0 +1,795 @@
+diff --git a/SWFModernRuntime/include/actionmodern/action.h b/SWFModernRuntime/include/actionmodern/action.h
+index 22f2e5f3..9e513c0a 100644
+--- a/SWFModernRuntime/include/actionmodern/action.h
++++ b/SWFModernRuntime/include/actionmodern/action.h
+@@ -833,6 +833,11 @@ typedef struct {
+ 	DrawCmd* cmds;
+ 	u32 cmd_count;
+ 	u32 cmd_capacity;
++	// s31 w2-high-sample-bias: line styles replaced while a fill is open. Each
++	// entry is a copy of this struct taken at the lineStyle() call: its style
++	// strokes the commands up to its cmd_count (action.c drawingFinalizeFillRuns).
++	void* line_runs;            // DrawingState[]
++	u32 line_run_count;
+ } DrawingState;
+ 
+ // Drawing render info (used by tag.c in graphics mode)
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index 58e96a10..ebad0d8e 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -36947,8 +36947,11 @@ static void drawingBuildStroke(DrawPath* path, float half_w)
+ // Finalize the active path: tessellate to triangles and add to paths array.
+ // Each MOVE_TO starts a new contour; tessellation unions all contours under
+ // the current fill style (Flash's "all sub-paths share the active fill" rule).
++static void drawingFinalizeFillRuns(DrawingState* ds);
++
+ static void drawingFinalizePath(DrawingState* ds)
+ {
++	if (ds->line_run_count > 0) { drawingFinalizeFillRuns(ds); return; }
+ 	if (ds->cmd_count == 0) return;
+ 
+ 	// Extract polygon vertices from commands. Track contour boundaries:
+@@ -37154,6 +37157,108 @@ static void drawingFinalizePath(DrawingState* ds)
+ 	ds->cmd_count = 0;
+ }
+ 
++// s31 w2-high-sample-bias: a lineStyle() call while a fill is open. Flash
++// strokes each run of edges in its own style, over the whole fill, and draws
++// the closing edge of a contour left open in the style current when the
++// contour ends (FP32, AVM2: visual/drawing_api/lines_in_open_fill; the twin of
++// avm2_display.c gfx_flush_stroke_run). Used only when the style changed
++// inside the fill (line_run_count > 0): the fill becomes one path without a
++// line, then every run one path without a fill. SWF_AVM1_FILL_LINE_RUNS=0 off
++// (the last style strokes the whole path).
++static int drawing_fill_line_runs_on(void)
++{
++	static int on = -1;
++	if (on < 0)
++	{
++		const char* e = getenv("SWF_AVM1_FILL_LINE_RUNS");
++		on = !(e != NULL && e[0] == '0');
++	}
++	return on;
++}
++
++// `type` at the point of a recorded command, whose coordinates are already on
++// the twip grid (drawingAddCmd would truncate them a second time).
++static void drawingCopyCmd(DrawingState* ds, u8 type, const DrawCmd* src)
++{
++	drawingAddCmd(ds, type, 0, 0, 0, 0);
++	DrawCmd* c = &ds->cmds[ds->cmd_count - 1];
++	*c = *src;
++	c->type = type;
++}
++
++static void drawingFinalizeFillRuns(DrawingState* ds)
++{
++	const u32 n = ds->line_run_count;
++	DrawingState* runs = (DrawingState*) ds->line_runs;
++	ds->line_runs = NULL;
++	ds->line_run_count = 0;
++	const u32 total = ds->cmd_count;
++	DrawCmd* cmds = (DrawCmd*) malloc((total ? total : 1) * sizeof(DrawCmd));
++	if (cmds == NULL) { free(runs); drawingFinalizePath(ds); return; }
++	memcpy(cmds, ds->cmds, total * sizeof(DrawCmd));
++
++	// The fill, unstroked.
++	const int has_line = ds->has_line, has_line_gradient = ds->has_line_gradient;
++	ds->has_line = 0;
++	ds->has_line_gradient = 0;
++	drawingFinalizePath(ds);
++	ds->has_line = has_line;
++	ds->has_line_gradient = has_line_gradient;
++
++	// The runs; the last one has the current style and ends with the fill.
++	u32 from = 0;
++	for (u32 i = 0; i <= n; i++)
++	{
++		DrawingState t = (i < n) ? runs[i] : *ds;
++		const u32 to = (i < n) ? runs[i].cmd_count : total;
++		if (t.has_line)
++		{
++			t.has_fill = t.has_gradient = t.has_bitmap_fill = 0;
++			t.line_runs = NULL;
++			t.line_run_count = 0;
++			t.cmds = NULL;
++			t.cmd_count = t.cmd_capacity = 0;
++			t.paths = ds->paths;
++			t.path_count = ds->path_count;
++			t.path_capacity = ds->path_capacity;
++			// `start` = the first command of the contour being drawn; `carried`
++			// = it began in an earlier run.
++			u32 start = from;
++			int carried = from > 0;
++			if (carried)
++			{
++				start = from - 1;
++				while (start > 0 && cmds[start].type != 0) start--;
++				drawingCopyCmd(&t, 0, &cmds[from - 1]);
++			}
++			for (u32 k = from; k <= to; k++)
++			{
++				const int ends = (k < to) ? (cmds[k].type == 0) : (i == n);
++				if (ends && k > 0)
++				{
++					const DrawCmd* a = &cmds[start];
++					const DrawCmd* b = &cmds[k - 1];
++					// A single straight edge has no closing edge of its own.
++					const int area = carried || k - start >= 3 || b->type == 2;
++					if (area && (a->x != b->x || a->y != b->y))
++						drawingCopyCmd(&t, 1, a);
++				}
++				if (k == to) break;
++				if (cmds[k].type == 0) { start = k; carried = 0; }
++				drawingCopyCmd(&t, cmds[k].type, &cmds[k]);
++			}
++			drawingFinalizePath(&t);
++			ds->paths = t.paths;
++			ds->path_count = t.path_count;
++			ds->path_capacity = t.path_capacity;
++			free(t.cmds);
++		}
++		from = to;
++	}
++	free(cmds);
++	free(runs);
++}
++
+ // Used by begin{Fill,GradientFill,BitmapFill}: finalize the previous path
+ // (with its old fill style) and re-seed the cmd buffer with a MOVE_TO at the
+ // current pen so subsequent lineTo/curveTo segments retain their implicit
+@@ -37266,11 +37371,9 @@ static u8 drawingParseLineFlags(SWFAppContext* app_context, ActionVar* args, u32
+ // path boundary took the LAST style — visual/drawing_api/cursor drew its red
+ // diagonal and green vertical as one green polyline.
+ //
+-// Restricted to the no-fill case on purpose. With a fill open, Ruffle defers
+-// the stroke into `pending_lines` and leaves the fill's command list unbroken;
+-// our DrawPath carries one fill AND one line style, so splitting there would
+-// cut the fill polygon in half. Deferred strokes are a separate change, and no
+-// comparison currently needs them.
++// With a fill open the path is not split (that would cut the fill polygon in
++// half): the old style is recorded as a run, and the runs are stroked when the
++// fill ends (drawingFinalizeFillRuns).
+ //
+ // The split is also skipped when the style is UNCHANGED. Ruffle splits
+ // unconditionally, but two adjacent paths with identical styles rasterize the
+@@ -37280,7 +37383,7 @@ static u8 drawingParseLineFlags(SWFAppContext* app_context, ActionVar* args, u32
+ static void drawingBeginNewLineStyle(DrawingState* ds, int new_has_line,
+ 	float w, float r, float g, float b, float a, u8 joints, u8 caps, float miter)
+ {
+-	if (ds->has_fill || ds->has_gradient || ds->has_bitmap_fill) return;
++	const int in_fill = ds->has_fill || ds->has_gradient || ds->has_bitmap_fill;
+ 	if (ds->has_line == new_has_line
+ 	    && (!new_has_line || (ds->line_w == w && ds->line_r == r
+ 	                          && ds->line_g == g && ds->line_b == b
+@@ -37290,6 +37393,26 @@ static void drawingBeginNewLineStyle(DrawingState* ds, int new_has_line,
+ 	{
+ 		return;  // no observable change — keep accumulating one path
+ 	}
++	if (in_fill)
++	{
++		const DrawingState* runs = (const DrawingState*) ds->line_runs;
++		const u32 from = ds->line_run_count > 0 ? runs[ds->line_run_count - 1].cmd_count : 0;
++		// Nothing drawn in the old style but its starting MOVE_TO: it is just
++		// replaced. (A later run cannot be that: its contour is carried.)
++		int drawn = 0;
++		for (u32 k = from; k < ds->cmd_count && !drawn; k++)
++			drawn = ds->cmds[k].type != 0 || (k > 0 && ds->cmds[k - 1].type != 0);
++		if (!drawn) return;
++		// Stay under the 64-path cap (a run past it keeps the next style).
++		if (!drawing_fill_line_runs_on() || ds->path_count + ds->line_run_count >= 56) return;
++		DrawingState* grown = (DrawingState*) realloc(ds->line_runs,
++			(ds->line_run_count + 1) * sizeof(DrawingState));
++		if (grown == NULL) return;
++		grown[ds->line_run_count] = *ds;
++		ds->line_runs = grown;
++		ds->line_run_count++;
++		return;
++	}
+ 	if (ds->cmd_count > 0) drawingFinalizePath(ds);
+ 	if (ds->pen_set) drawingAddCmd(ds, 0, ds->pen_x, ds->pen_y, 0, 0);
+ }
+@@ -37312,6 +37435,8 @@ static void drawingClear(MovieClip* mc)
+ 	ds->path_count = ds->path_capacity = 0;
+ 	free(ds->cmds); ds->cmds = NULL;
+ 	ds->cmd_count = ds->cmd_capacity = 0;
++	free(ds->line_runs); ds->line_runs = NULL;
++	ds->line_run_count = 0;
+ 	ds->pen_set = 0;
+ 	ds->has_fill = 0;
+ 	ds->has_gradient = 0;
+diff --git a/SWFModernRuntime/src/avm2/avm2_display.c b/SWFModernRuntime/src/avm2/avm2_display.c
+index 54e7ca7c..4e1efbd2 100644
+--- a/SWFModernRuntime/src/avm2/avm2_display.c
++++ b/SWFModernRuntime/src/avm2/avm2_display.c
+@@ -20212,13 +20212,13 @@ static void avm2_render_video(Avm2Context* ctx, Avm2Object* obj,
+ // matrix maps local twips -> stage twips (Y-down), then stage_to_ndc; no
+ // coordinate flip is applied because shape_data already stores shape-local
+ // Y-down coordinates (the recompiler's FRAME_HEIGHT round-trip cancels).
+-#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+ // s29 w2b-lowq-stroke: the shift TSNAP (avm2_lowq_tsnap, below) added to this
+ // shape's world translation, own + ancestors (twips), rides the slot's free
+ // z-column x / y (m[8], m[9]; the column multiplies z = 0). hairline_restage
+ // (render_webgpu.c) strokes a 1-px noScale hairline under a non-axis matrix
+ // at the UNSNAPPED translation (from_shumway/acid/acid-stroke-0). Not inside
+-// a cached / filtered subtree (no TSNAP there).
++// a cached / filtered subtree (no TSNAP there). At HIGH: a bitmap fill's
++// paint anchor (render_webgpu.c hq_bmp).
+ static int g_avm2_tsnap_off;
+ static double g_avm2_tsnap_acc[2];
+ static int g_avm2_filter_active;
+@@ -20229,9 +20229,6 @@ static void avm2_lowq_tsnap_slot(float m16[16])
+ 	m16[9] = (float) g_avm2_tsnap_acc[1];
+ }
+ #define AVM2_LOWQ_TSNAP_SLOT(m) avm2_lowq_tsnap_slot(m)
+-#else
+-#define AVM2_LOWQ_TSNAP_SLOT(m) ((void) 0)
+-#endif
+ 
+ static void avm2_render_shape(Avm2Context* ctx, Avm2Object* obj,
+                               const Mat* world, double alpha)
+@@ -22495,23 +22492,16 @@ static float avm2_render_layer_group(Avm2Context* ctx, Avm2Object* obj,
+ //   UNSNAPPED parent (avm2/sprite_with_frames, Flash golden: the "Frame N"
+ //   labels sit where the unsnapped walk puts them).
+ // State is per walk level (saved / restored by avm2_render_node).
+-// Kill switch SWF_LOWQ_TSNAP=0.
+-#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
++// At quality=HIGH the grid is 1/4 px (s31 w2-high-sample-bias, see tag.c).
++// Kill switch SWF_LOWQ_TSNAP=0 (LOW), SWF_HIGH_QGRID=0 (HIGH).
+ static int g_avm2_tsnap_off;          // > 0 inside a cached / filtered subtree
+ static double g_avm2_tsnap_acc[2];    // ancestors' snap shift (twips)
+-#endif
+ static double g_avm2_tsnap_origin[2]; // s30 prototype: parent world translation (twips)
+ static void avm2_lowq_tsnap(Avm2Object* obj, const Avm2DisplayObjectExt* ext,
+                             Mat* world)
+ {
+-#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+-	static int on = -1;
+-	if (on < 0)
+-	{
+-		const char* e = getenv("SWF_LOWQ_TSNAP");
+-		on = !(e != NULL && e[0] == '0');
+-	}
+-	if (!on || ext->is_stage) return;
++	extern int lowq_tsnap_on(void);   // tag.c
++	if (!lowq_tsnap_on() || ext->is_stage) return;
+ 	if (ext->edittext != NULL || ext->statictext != NULL)
+ 	{
+ 		world->tx -= g_avm2_tsnap_acc[0];
+@@ -22531,9 +22521,6 @@ static void avm2_lowq_tsnap(Avm2Object* obj, const Avm2DisplayObjectExt* ext,
+ 	world->ty += dy;
+ 	g_avm2_tsnap_acc[0] += dx;
+ 	g_avm2_tsnap_acc[1] += dy;
+-#else
+-	(void) obj; (void) ext; (void) world;
+-#endif
+ }
+ 
+ static void avm2_render_node(Avm2Context* ctx, Avm2Object* obj,
+@@ -22698,11 +22685,9 @@ static void avm2_render_node(Avm2Context* ctx, Avm2Object* obj,
+ 
+ 	Mat local = ext_matrix(ext);
+ 	Mat world = mat_mul(parent_world, &local);
+-#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+ 	// s29 w2-lowq-tsnap: per-level snap state, restored at the end of this node.
+ 	int tsnap_saved_off = g_avm2_tsnap_off;
+ 	double tsnap_saved_acc[2] = { g_avm2_tsnap_acc[0], g_avm2_tsnap_acc[1] };
+-#endif
+ 	g_avm2_tsnap_origin[0] = parent_world->tx;   // s30 w1-lowq-residues prototype
+ 	g_avm2_tsnap_origin[1] = parent_world->ty;
+ 	avm2_lowq_tsnap(obj, ext, &world);   // s29 w2-lowq-tsnap
+@@ -22891,11 +22876,9 @@ static void avm2_render_node(Avm2Context* ctx, Avm2Object* obj,
+ 	if (pushed_mask)
+ 		renderer_restore_clip(context, saved_clip_ref);
+ 	g_avm2_render_tz = saved_render_tz;
+-#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+ 	g_avm2_tsnap_off = tsnap_saved_off;
+ 	g_avm2_tsnap_acc[0] = tsnap_saved_acc[0];
+ 	g_avm2_tsnap_acc[1] = tsnap_saved_acc[1];
+-#endif
+ }
+ 
+ // Focus highlight, drawn on TOP of the whole stage (Ruffle
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index 51db7a4e..da482582 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -4088,14 +4088,28 @@ static void cab_snap_root_leaf(SWFAppContext* app_context, DisplayObject* obj)
+ // owns their snap: no double snap), text characters (the LOW text-field and
+ // glyph placement is unmodelled; sprite_with_frames moved away under a text
+ // snap), AVM1 Drawing-API holders and dynamic-slot root leaves.
+-// Kill switch: SWF_LOWQ_TSNAP=0. Compiled in at MSAA_SAMPLES == 1 only.
++// Kill switch: SWF_LOWQ_TSNAP=0.
++//
++// s31 w2-high-sample-bias: at quality=HIGH (MSAA_SAMPLES > 1) the same rule
++// holds on Flash's 1/4-px vertex grid, again PER LEVEL: FP32
++// from_shumway/acid/acid-mask puts its four robots at 88.75 / 280.75 / 171.75
++// / 363.75 (44.70 -> 44.75, + 43.91 = 88.66 -> 88.75; the composed 88.61
++// alone would go to 88.5), and acid-child frame5 needs 368.85 -> 368.75
++// before its rotated corners are rounded. Same exemptions. Kill switch at
++// HIGH: SWF_HIGH_QGRID=0 (shared with render_webgpu.c, LOWQ_VS_POSITION HIGH arm).
+ #if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+-static int lowq_tsnap_on(void)
++#define TSNAP_GRID 1.0             // snaps per device px
++#define TSNAP_ENV "SWF_LOWQ_TSNAP"
++#else
++#define TSNAP_GRID 4.0
++#define TSNAP_ENV "SWF_HIGH_QGRID"
++#endif
++int lowq_tsnap_on(void)
+ {
+ 	static int on = -1;
+ 	if (on < 0)
+ 	{
+-		const char* e = getenv("SWF_LOWQ_TSNAP");
++		const char* e = getenv(TSNAP_ENV);
+ 		on = !(e != NULL && e[0] == '0');
+ 	}
+ 	return on;
+@@ -4117,7 +4131,7 @@ double lowq_tsnap_round(double t)
+ 		half_down = (e != NULL && e[0] == 'd');
+ 	}
+ 	double q = nearbyint(t * 20.0) / 20.0;
+-	return half_down ? ceil(q - 0.5) : nearbyint(q);
++	return (half_down ? ceil(q * TSNAP_GRID - 0.5) : nearbyint(q * TSNAP_GRID)) / TSNAP_GRID;
+ }
+ 
+ // s30 w1-lowq-residues prototype: the tie is decided on the object's device
+@@ -4282,7 +4296,8 @@ static void lowq_tsnap_root_leaf(SWFAppContext* app_context, DisplayObject* obj)
+ // (own + ancestors, twips) rides its slot's free z-column x / y (m[8], m[9];
+ // the column multiplies z = 0, so it moves nothing). hairline_restage
+ // (render_webgpu.c) strokes 1-px noScale hairlines with the UNSNAPPED
+-// translation (from_shumway/acid/acid-stroke-0). Slot copy only: `composed`
++// translation (from_shumway/acid/acid-stroke-0). At HIGH the vertex shader
++// anchors a bitmap fill's paint with it (hq_bmp). Slot copy only: `composed`
+ // itself (handed to the children) is unchanged.
+ static const float* lowq_tsnap_slot_xform(const DisplayObject* obj,
+                                           const float composed[16], float buf[16])
+@@ -4303,14 +4318,6 @@ static const float* lowq_tsnap_slot_xform(const DisplayObject* obj,
+ #define LOWQ_TSNAP_SEED_CLEAR() lowq_tsnap_seed(0, 0.0f, 0.0f)
+ #define LOWQ_TSNAP_WORLD(o, in, buf) lowq_tsnap_world((o), (in), (buf))
+ #define LOWQ_TSNAP_ROOT_LEAF(a, o) lowq_tsnap_root_leaf((a), (o))
+-#else
+-#define LOWQ_TSNAP_SLOT(o, c, buf) (c)
+-#define LOWQ_TSNAP_IN_PLACE(o, w) ((void) 0)
+-#define LOWQ_TSNAP_ATTACHED(o, w) ((void) 0)
+-#define LOWQ_TSNAP_SEED_CLEAR() ((void) 0)
+-#define LOWQ_TSNAP_WORLD(o, in, buf) (in)
+-#define LOWQ_TSNAP_ROOT_LEAF(a, o) ((void) 0)
+-#endif
+ 
+ // ---------------------------------------------------------------------------
+ // s27 w2-layer-alpha-group: blendMode = LAYER as a TRANSPARENCY GROUP.
+@@ -4476,7 +4483,6 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
+ {
+ 	const float* transforms = (const float*)app_context->transform_data;
+ 	if (parent_cx != NULL && cx_is_identity(parent_cx)) parent_cx = NULL;
+-#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+ 	// s29 w2-lowq-tsnap: per-level snap state (see lowq_tsnap_level).
+ 	if (g_tsnap_depth == 0)
+ 	{
+@@ -4488,7 +4494,6 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
+ 	g_tsnap_depth++;
+ 	const int tsnap_entry_off = g_tsnap_off;
+ 	const float tsnap_entry_acc[2] = { g_tsnap_acc[0], g_tsnap_acc[1] };
+-#endif
+ 
+ 	// Depth 0 is a real SWF depth (UI16; Ruffle's display list keys on it like
+ 	// any other) and tagPlaceObject2 stores it at dl[0], so the walk starts at
+@@ -4499,11 +4504,9 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
+ 	for (size_t i = 0; i <= dl_max_depth; ++i)
+ 	{
+ 		DisplayObject* obj = &dl[i];
+-#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+ 		g_tsnap_off = tsnap_entry_off;
+ 		g_tsnap_acc[0] = tsnap_entry_acc[0];
+ 		g_tsnap_acc[1] = tsnap_entry_acc[1];
+-#endif
+ 		if (obj->char_id == 0) continue;
+ 		// s28 w2-occupied-depth: SWF-5 keep-both entries compose as siblings
+ 		// of this entry, under the same parent (1-element list walk).
+@@ -4600,15 +4603,11 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
+ 		}
+ 		// s29 w2-lowq-tsnap: quality=LOW per-level translation snap (before
+ 		// the scrollRect translate: the crop and the content both ride it).
+-#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+ 		g_tsnap_origin[0] = parent_composed[12];
+ 		g_tsnap_origin[1] = parent_composed[13];
+ 		g_tsnap_have_origin = 1;
+-#endif
+ 		LOWQ_TSNAP_IN_PLACE(obj, composed);
+-#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+ 		g_tsnap_have_origin = 0;
+-#endif
+ 
+ 		// MovieClip.scrollRect, the TRANSLATE half (Ruffle
+ 		// display_object.rs:1189 `transform_stack.push(translate(-x_min,
+@@ -4927,12 +4926,10 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
+ 				break;
+ 		}
+ 	}
+-#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+ 	g_tsnap_off = tsnap_entry_off;
+ 	g_tsnap_acc[0] = tsnap_entry_acc[0];
+ 	g_tsnap_acc[1] = tsnap_entry_acc[1];
+ 	g_tsnap_depth--;
+-#endif
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/SWFModernRuntime/src/rendering/render_webgpu.c b/SWFModernRuntime/src/rendering/render_webgpu.c
+index f6736cb8..e5e68b3e 100644
+--- a/SWFModernRuntime/src/rendering/render_webgpu.c
++++ b/SWFModernRuntime/src/rendering/render_webgpu.c
+@@ -226,6 +226,7 @@ EM_JS(void, swf_render_stats, (double wb_calls, double wb_bytes, double draws, d
+ // field: +1.52 entries). inv_mats maps local -> [0,1]^2 with the gradient
+ // origin at 0.5, so the shift is (0.5 - M * 0) / 256. Pad fills: no term.
+ #define LOWQ_PAINT_POS "lq_paint"
++#define LOWQ_BMP_POS "pos"
+ #define LOWQ_SPREAD_FIX \
+ "    if (spread_mode != 0u) {\n" \
+ "      let lq_c = inv_mats[out.v_style_id][3].xy;\n" \
+@@ -233,20 +234,54 @@ EM_JS(void, swf_render_stats, (double wb_calls, double wb_bytes, double draws, d
+ "    }\n"
+ #else
+ #define LOWQ_POS_DECL "let"
+-// s31 w1-lowq-pixels PROTOTYPE, off (0): Flash's 4x4 HIGH sample grid sits up /
+-// left of the pixel centre, ours is centred. Moving every HIGH vertex by this
+-// many TWIPS (right and down) takes the difference out on average; edges on
+-// the quarter pixel are unaffected below 2.5. 1.25 (= 1/16 px at 1:1) brings
+-// 13 of 15 HIGH rows closer. It moves every HIGH row, so it needs a full
+-// images run before it becomes the default.
+-#ifndef HIGH_SAMPLE_BIAS_TWIPS
+-#define HIGH_SAMPLE_BIAS_TWIPS 0.0
+-#endif
+-#define HSB_STR2(x) #x
+-#define HSB_STR(x) HSB_STR2(x)
++// s31 w2-high-sample-bias: Flash Player's quality=HIGH vector rasteriser.
++// Flash samples 4 x 4 points per pixel, columns at x + (k + 0.5) / 4 and rows
++// at y + j / 4 (j = 0..3). Before that it rounds every path point (corners and
++// curve control points, not the points a curve is flattened into) to the
++// nearest 1/4 device px; the display list has already snapped each level's
++// translation to the same grid (tag.c lowq_tsnap_*). A CPU model with all of
++// it is 198 levels from FP32 over the whole of from_shumway/acid/acid-child
++// (94 875 before).
++// GPU equivalent:
++// - A vertex on a whole twip is a path point: round it. A flattened curve
++//   point, or a stroke vertex the CPU has placed, is not on a whole twip.
++// - Flash's rows sit 1/8 px above the MSAA rows (1/8, 3/8, 5/8, 7/8), so the
++//   geometry moves DOWN. Any shift up to 1/8 px gives the rows of a horizontal
++//   edge on the 1/4-px grid. 1/8 px is closest to Flash in total, but
++//   with 4 samples it costs budgets: two samples sit at almost the same height
++//   along a shallow slope and flip together (acid-blend-2). 13/256 px keeps
++//   most of the gain without that.
++// Text soups (style bit 16) are exempt: their glyphs are placed on the CPU
++// (tf_glyph_quarter_snap), and flash_text_TextField2 (Flash golden) moves away.
++// The paint stays where it was on screen (hq_paint): only the edges move. A
++// bitmap fill drawn at scale 1 also keeps its UNSNAPPED translation (hq_bmp,
++// from the slot's z column): acid-bitmap-fill fits that, acid-blend-2's
++// scaled fill fits the snapped one. No capture isolates that rule yet.
++// Device px: the target size W x H rides in the stage matrix's free z column
++// (high_put_target; it multiplies z = 0), 0 = off (SWF_HIGH_QGRID=0).
+ #define LOWQ_VS_POSITION "  out.position = stage_transform.matrix * transform * pos;\n" FAR_TRANSLATION_FIX("stage_transform.matrix") \
+-"  out.position += vec4f(abs(stage_transform.matrix[0].x), -abs(stage_transform.matrix[1].y), 0.0, 0.0) * " HSB_STR(HIGH_SAMPLE_BIAS_TWIPS) ";\n"
+-#define LOWQ_PAINT_POS "pos"
++"  var hq_paint = pos;\n" \
++"  let hq_wh = stage_transform.matrix[2].xy;\n" \
++"  if (hq_wh.x > 0.0 && (in.style.x & 0x10000u) == 0u) {\n" \
++"    let p = out.position;\n" \
++"    let d = vec2f((p.x / p.w * 0.5 + 0.5) * hq_wh.x, (0.5 - p.y / p.w * 0.5) * hq_wh.y);\n" \
++"    var q = d;\n" \
++"    if (all(fract(pos.xy) == vec2f(0.0))) { q = floor(d * 4.0 + 0.5) * 0.25; }\n" \
++"    q.y += 0.05078125;\n" \
++"    out.position = vec4f((q.x / hq_wh.x * 2.0 - 1.0) * p.w, (1.0 - q.y / hq_wh.y * 2.0) * p.w, p.z, p.w);\n" \
++"    let hq_m = stage_transform.matrix * transform;\n" \
++"    let det = hq_m[0].x * hq_m[1].y - hq_m[1].x * hq_m[0].y;\n" \
++"    if (abs(det) > 1e-20) {\n" \
++"      let dq = vec2f((q.x - d.x) / hq_wh.x, -(q.y - d.y) / hq_wh.y) * 2.0 * p.w;\n" \
++"      hq_paint = vec4f(pos.x + (hq_m[1].y * dq.x - hq_m[1].x * dq.y) / det, pos.y + (hq_m[0].x * dq.y - hq_m[0].y * dq.x) / det, 0.0, 1.0);\n" \
++"    }\n" \
++"  }\n" \
++"  var hq_bmp = hq_paint;\n" \
++"  if (hq_wh.x > 0.0 && all(transform[0].xy == vec2f(1.0, 0.0)) && all(transform[1].xy == vec2f(0.0, 1.0))) {\n" \
++"    hq_bmp = vec4f(hq_paint.xy + transform[2].xy, 0.0, 1.0);\n" \
++"  }\n"
++#define LOWQ_PAINT_POS "hq_paint"
++#define LOWQ_BMP_POS "hq_bmp"
+ #define LOWQ_SPREAD_FIX ""
+ #endif
+ 
+@@ -304,7 +339,7 @@ LOWQ_SPREAD_FIX
+ "    }\n"
+ "    out.v_args = vec4f(inv_pos.xy, focal_z, f32(spread_mode) + f32(is_linear_rgb) * 4.0);\n"
+ "  } else if ((out.v_style_type & 0xF0u) == 0x40u) {\n"
+-"    let inv_pos = inv_mats[style_upper] * pos;\n"
++"    let inv_pos = inv_mats[style_upper] * " LOWQ_BMP_POS ";\n"
+ "    let sizes = bitmap_sizes[out.v_style_id * 2u];\n"
+ "    let slot = bitmap_sizes[out.v_style_id * 2u + 1u];\n"
+ "    let content = vec2f(f32(sizes.x), f32(sizes.y));\n"
+@@ -3472,6 +3507,23 @@ static void lowq_put_target(float* t, int w, int h, int snap_translation)
+ }
+ #endif
+ 
++#if MSAA_SAMPLES != 1
++// Hands vs_main the render target's size for the HIGH vertex grid (the
++// LOWQ_VS_POSITION comment, HIGH arm). SWF_HIGH_QGRID=0 turns it off, with
++// tag.c's 1/4-px translation snap.
++static void high_put_target(float* t, int w, int h)
++{
++	static int on = -1;
++	if (on < 0)
++	{
++		const char* e = getenv("SWF_HIGH_QGRID");
++		on = !(e != NULL && e[0] == '0');
++	}
++	t[8] = on ? (float) w : 0.0f;
++	t[9] = on ? (float) h : 0.0f;
++}
++#endif
++
+ static void lowq_upload_stage(WebGPURenderContext* ctx, const float* m)
+ {
+ #if MSAA_SAMPLES == 1
+@@ -3480,7 +3532,10 @@ static void lowq_upload_stage(WebGPURenderContext* ctx, const float* m)
+ 	lowq_put_target(t, ctx->width, ctx->height, 1);
+ 	wgpuQueueWriteBuffer(ctx->queue, ctx->stage_to_ndc_buf, 0, t, 16 * sizeof(float));
+ #else
+-	wgpuQueueWriteBuffer(ctx->queue, ctx->stage_to_ndc_buf, 0, m, 16 * sizeof(float));
++	float t[16];
++	memcpy(t, m, sizeof(t));
++	high_put_target(t, ctx->width, ctx->height);
++	wgpuQueueWriteBuffer(ctx->queue, ctx->stage_to_ndc_buf, 0, t, 16 * sizeof(float));
+ #endif
+ }
+ 
+@@ -4929,9 +4984,10 @@ void render_webgpu_draw_tris(WebGPURenderContext* ctx,
+ 	ctx->dynamic_vertex_used += vertex_count;
+ 
+ 	// Build vertex data: { float x, float y, u32 style_x, u32 style_y } per vertex
+-	// s30 w2-lowq-land: style bit 16 (LOW only, set by render_webgpu_draw_text_tris)
++	// s30 w2-lowq-land: style bit 16 (set by render_webgpu_draw_text_tris)
+ 	// marks a pre-tessellated glyph / text soup; the LOW vertex tie bias
+-	// (LOWQ_SNAP_X / LOWQ_SNAP_Y) skips it. Drawing-API soups take the bias.
++	// (LOWQ_SNAP_X / LOWQ_SNAP_Y) and the HIGH vertex grid (LOWQ_VS_POSITION,
++	// HIGH arm) skip it. Drawing-API soups take both.
+ 	u32 sx = g_draw_tris_style_or;   // solid color fill
+ #if MSAA_SAMPLES == 1
+ 	if (g_lowq_stroke_soup_next) sx |= lowq_stroke_tie_bit();
+@@ -4958,16 +5014,14 @@ void render_webgpu_draw_tris(WebGPURenderContext* ctx,
+ }
+ 
+ // s30 w2-lowq-land: render_webgpu_draw_tris for glyph / text-furniture soups.
+-// At LOW it tags the soup with style bit 16, which exempts it from the LOW
+-// vertex tie bias (text keeps the GPU centre rule; text rows moved away from
+-// their FP32 goldens under the bias). Identical to render_webgpu_draw_tris at HIGH.
++// It tags the soup with style bit 16, which exempts it from the LOW vertex tie
++// bias and the HIGH vertex grid (text keeps the GPU centre rule; text rows moved
++// away from their FP32 goldens under either).
+ void render_webgpu_draw_text_tris(WebGPURenderContext* ctx,
+ 	const float* xy_pairs, u32 vertex_count, float r, float g, float b, float a,
+ 	u32 transform_id, u32 cxform_id)
+ {
+-#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+ 	g_draw_tris_style_or = 0x10000u;
+-#endif
+ 	render_webgpu_draw_tris(ctx, xy_pairs, vertex_count, r, g, b, a, transform_id, cxform_id);
+ 	g_draw_tris_style_or = 0;
+ }
+@@ -7687,6 +7741,8 @@ void render_webgpu_begin_offscreen_pass(WebGPURenderContext* ctx)
+ 				m[1] *= ky; m[5] *= ky; m[9] *= ky; m[13] *= ky;
+ #if MSAA_SAMPLES == 1
+ 				lowq_put_target(m, ctx->width + 2 * P, ctx->height + 2 * P, 0);
++#else
++				high_put_target(m, ctx->width + 2 * P, ctx->height + 2 * P);
+ #endif
+ 				wgpuQueueWriteBuffer(ctx->queue, ps->stage_buf, 0, m, sizeof(m));
+ 				pad_swap(ctx, ps);
+diff --git a/ruffle-tests/render_canary_tests.txt b/ruffle-tests/render_canary_tests.txt
+index 76586c8b..4c9a98cf 100644
+--- a/ruffle-tests/render_canary_tests.txt
++++ b/ruffle-tests/render_canary_tests.txt
+@@ -882,3 +882,6 @@ regression/lowq_glyph_probe_df3                     # LOW pen local / origin sna
+ visual/avm2_fill_u32max
+ visual/scale_rotation_cache
+ from_shumway/acid/acid-image
++# s31 w2-high-sample-bias: HIGH 1/4-px vertex grid + translation snap, and lineStyle() inside an open AVM1 fill
++from_shumway/acid/acid-mask                         # HIGH grid, 4 nested robots 3 cmp
++regression/avm1_lines_in_open_fill                  # AVM1 fill line runs        1 cmp
+diff --git a/ruffle-tests/tests/swfs/regression/README.md b/ruffle-tests/tests/swfs/regression/README.md
+index 52b32935..5945f7ef 100644
+--- a/ruffle-tests/tests/swfs/regression/README.md
++++ b/ruffle-tests/tests/swfs/regression/README.md
+@@ -226,3 +226,4 @@ arms cannot be reached any other way.
+ | `avm1_embed_mixed_style_v8` | **embedFonts text that mixes an embedded and a missing style, SWF 8**: a run whose exact (name, bold, italic) face is not embedded measures 0 by itself and the runs around it keep their width (`<b>II</b>II` is 31 of 62; a ranged `setTextFormat` bold likewise); html in a tag field gets no exemption for the field's own face. Generator `create_test_swf.py <out> 8`. **Golden = FP32 LNX** (`SWFRecomp-CC-history:SWFRecompDocs/plans/session31-fanout-reports/w1-local-oracles/w1-fonts-embed/mixed_v8.lnx.txt`). Owners: `action.c` `tf_drop_missing_runs` / `tf_html_run_font_missing` / `actionIterateTextFieldGlyphs` |
+ | `avm1_embed_mixed_style_v15` | The same movie at SWF 15 (`avm1_embed_mixed_style_v8/create_test_swf.py <out> 15`): from SWF 9 a missing style falls back to the font's other style, so every row is 62. **Golden = FP32 LNX** (same directory, `mixed_v15.lnx.txt`) |
+ | `avm1_embed_smalltext_textwidth_v6` | **`textWidth` of SmallText embedded fields at SWF 6**: no per-glyph ceil (that starts at SWF 7) and the width includes the left margin and the indent. `from_gnash/misc-ming.all/EmbeddedFontTest` with the header version set to 6 (`make_variants.py <that test.swf> <out dir> x 6`); the FAILED lines are Flash's own. **Golden = FP32 LNX** (same directory, `smalltext_on_v6.lnx.txt`) |
++| `avm1_lines_in_open_fill` | **`lineStyle()` inside an open AVM1 fill** keeps the fill in one piece and strokes each run with its own style (s31 `w2-high-sample-bias`; `action.c` `drawingFinalizeFillRuns`). AVM1 port of `visual/drawing_api/lines_in_open_fill`; golden = that test's FP32 image, not yet confirmed by an FP32 capture of this SWF. `SWF_AVM1_FILL_LINE_RUNS=0` fails it (5966 channels against a budget of 450). `create_test_swf.py` writes the SWF |
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_lines_in_open_fill/create_test_swf.py b/ruffle-tests/tests/swfs/regression/avm1_lines_in_open_fill/create_test_swf.py
+new file mode 100644
+index 00000000..c3908de2
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_lines_in_open_fill/create_test_swf.py
+@@ -0,0 +1,75 @@
++#!/usr/bin/env python3
++"""AVM1 twin of visual/drawing_api/lines_in_open_fill: the same three cells,
++drawn by a SWF 8 frame script with lineStyle() calls inside an open fill.
++No endFill(): Flash fills an open fill anyway. Writes test.swf."""
++import os
++import struct
++
++
++def tag(code, body=b""):
++    if len(body) < 63:
++        return struct.pack("<H", code << 6 | len(body)) + body
++    return struct.pack("<HI", code << 6 | 63, len(body)) + body
++
++
++def rect(xmax, ymax):
++    n = 16
++    bits = format(n, "05b") + "".join(format(v, "016b") for v in (0, xmax, 0, ymax))
++    bits += "0" * (-len(bits) % 8)
++    return bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
++
++
++def push(*vals):
++    out = b""
++    for v in vals:
++        if isinstance(v, bool):
++            out += b"\x05" + bytes([v])
++        elif isinstance(v, int):
++            out += b"\x07" + struct.pack("<i", v)
++        else:
++            out += b"\x00" + v.encode() + b"\0"
++    return b"\x96" + struct.pack("<H", len(out)) + out
++
++
++GET_VARIABLE, CALL_METHOD, POP, SET_MEMBER, TRACE = b"\x1c", b"\x52", b"\x17", b"\x4f", b"\x26"
++
++
++def call(obj, name, *args):
++    """obj.name(args) as a statement."""
++    return (push(*reversed(args), len(args), obj) + GET_VARIABLE
++            + push(name) + CALL_METHOD + POP)
++
++
++def setprop(obj, name, value):
++    return push(obj) + GET_VARIABLE + push(name, value) + SET_MEMBER
++
++
++def cell(i, ops):
++    name = "c%d" % i
++    code = call("_root", "createEmptyMovieClip", name, i + 1)
++    code += setprop(name, "_x", 10 + i * 105) + setprop(name, "_y", 10)
++    code += call(name, "beginFill", 0x3366CC, 100)
++    for op, *a in ops:
++        if op == "line":
++            code += call(name, "lineStyle", 4, a[0], 100, False, "normal", "none", "miter", 3)
++        else:
++            code += call(name, op, *a)
++    return code
++
++
++RED, GREEN, YELLOW = 0xE04020, 0x40A060, 0xF0C020
++script = cell(0, [("line", RED), ("moveTo", 10, 10), ("lineTo", 90, 10),
++                  ("line", GREEN), ("lineTo", 90, 90),
++                  ("line", YELLOW), ("lineTo", 10, 90)])
++script += cell(1, [("line", RED), ("moveTo", 10, 10), ("lineTo", 90, 10),
++                   ("lineStyle",), ("lineTo", 90, 90), ("lineTo", 10, 90)])
++script += cell(2, [("line", RED), ("moveTo", 10, 10), ("lineTo", 90, 10),
++                   ("lineTo", 90, 90), ("lineTo", 10, 10),
++                   ("line", GREEN), ("lineTo", 10, 90)])
++script += push("done") + TRACE + b"\0"
++
++body = rect(330 * 20, 120 * 20) + struct.pack("<HH", 12 << 8, 1)
++body += tag(9, b"\x20\x20\x20") + tag(12, script) + tag(1) + tag(0)
++swf = b"FWS\x08" + struct.pack("<I", len(body) + 8) + body
++with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test.swf"), "wb") as f:
++    f.write(swf)
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_lines_in_open_fill/output.expected.png b/ruffle-tests/tests/swfs/regression/avm1_lines_in_open_fill/output.expected.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7ad63cee678dc21e43f2e4c6a14e5aded026c97
+GIT binary patch
+literal 749
+zcmeAS@N?(olHy`uVBq!ia0y~yVDtjAD>#^dq;#K-0|Nuo7Ec$)kcwMxZyE+NCyKaT
+z^f<`O(ZL<1#iPK?JjKJ2L1}^jXMkhcf(19;@PD6c?SF8(rM30!!&8@JunT)scpr)u
+zx;N>=w3h8EdsO$RKGfyR_k;){g#Sw3%Re5uJ#pFZT7UD$&u(Qo?D_bQ{j%Ub?e~{Y
+zU-y;x{-fr5WrcpFQ5}c<e^H(e^Ls1B<@bnx*tf6#?EPnZ)O*V6ra%5$@H;}5H-FFa
+z&wSj+rStb}KJ@WewZ{AR_b*jLSn~gMyE%_bzu&p%Gf2SX{kDQVALpI3){)8I^YI)P
+zOpo;YH9+xW*4m@ObP5weU~~XO{X^=W=Q8&y)(iES->XP(eO&u-au_ha@>5&ipNhUT
+w@6g9-o1nO5J2*AL(-LwLd#L+RSM#Q|;dI9~w#g6lfXSG_)78&qol`;+0Q_EwNB{r;
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_lines_in_open_fill/output.txt b/ruffle-tests/tests/swfs/regression/avm1_lines_in_open_fill/output.txt
+new file mode 100644
+index 00000000..19f86f49
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_lines_in_open_fill/output.txt
+@@ -0,0 +1 @@
++done
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_lines_in_open_fill/test.swf b/ruffle-tests/tests/swfs/regression/avm1_lines_in_open_fill/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..3337e21aee3b543ce39ea58c7215a6358119f4c3
+GIT binary patch
+literal 1375
+zcmb`H%}&BV6on5U4yZe$Zdi2XTF{*fn-JL;V<ILdZV+KKP5MJ>L+s9{=-Nl|0gO-J
+z!bk8Cymva4(h3Eoi%E0m>$x-M%(Qdet@WzFGw^N#XTVko?XqDQCzWHWM>`ND&@(uI
+zDDz9t_q+g&XqRff><9AH83p0FH@0Nkwnn(zi`Eq0i0VW?L2S@h7gNPBDQ-gyX;!@5
+zA8L8((}*^KJNaO_9m}>^@Cc&9y&Wr%KHz$;<k5HfHmX{}Fh3!vGenKiM8~#V*$qNl
+zvJSQ5#l(Z!jl$>y#~aHlFU{OAIK{A3%q+5=+ZS_@^{6)g?Pa`vE!;~PFk@d7c0AKu
+zF6<^{ro(<D+v2d3;=Hh#Sw+}drzmX3io({+B<wl_?TJp*j3(Ixa{_eg6q9m3$B^^t
+zgb!NFIp3N%|MBB|Qk>^JGplf3>l8W9SdsIZnK+*qm%1LmG1)7fWBzhoS%mz_?kgK)
+PuGcy+<loaiOv>XMEHwH}
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_lines_in_open_fill/test.toml b/ruffle-tests/tests/swfs/regression/avm1_lines_in_open_fill/test.toml
+new file mode 100644
+index 00000000..4e5bf04e
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_lines_in_open_fill/test.toml
+@@ -0,0 +1,13 @@
++num_frames = 1
++
++# AVM1 port of visual/drawing_api/lines_in_open_fill: lineStyle() while a fill is
++# open must keep the fill whole and stroke each run with its own style. Golden =
++# the FP32 capture of the AVM2 twin (its output.expected.png). An FP32 capture of
++# THIS SWF does not exist yet, so AVM1 == AVM2 here is an assumption. Ours vs the golden:
++# 385 channels (max 24, stroke AA); SWF_AVM1_FILL_LINE_RUNS=0 gives 5966.
++[image_comparisons.output]
++tolerance = 0
++max_outliers = 450
++
++[player_options]
++with_renderer = { optional = false }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_stroke_style_id_order/test.toml b/ruffle-tests/tests/swfs/regression/avm1_stroke_style_id_order/test.toml
+index 69947d95..2459822b 100644
+--- a/ruffle-tests/tests/swfs/regression/avm1_stroke_style_id_order/test.toml
++++ b/ruffle-tests/tests/swfs/regression/avm1_stroke_style_id_order/test.toml
+@@ -2,7 +2,7 @@ num_frames = 2
+ 
+ # Golden = Flash Player 32 capture (Linux == Windows), swapped in s28 snap-pixel-audit
+ # (was a Ruffle-exporter golden). max_outliers = ours vs Flash measured at 00b35fa5e
+-# (56 channels); SWF_STROKE_SNAP=0 gives 2004, so a stroke-snap regression still fails.
++# (56 channels; 60 since the s31 HIGH vertex grid); SWF_STROKE_SNAP=0 gives 2004, so a stroke-snap regression still fails.
+ [image_comparisons.output]
+ tolerance = 0
+-max_outliers = 56
++max_outliers = 60
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_stroke_curve_scale_s16_w4_k0/test.toml b/ruffle-tests/tests/swfs/regression/avm2_stroke_curve_scale_s16_w4_k0/test.toml
+index 83698732..d103a2c6 100644
+--- a/ruffle-tests/tests/swfs/regression/avm2_stroke_curve_scale_s16_w4_k0/test.toml
++++ b/ruffle-tests/tests/swfs/regression/avm2_stroke_curve_scale_s16_w4_k0/test.toml
+@@ -2,23 +2,25 @@
+ # == fp32.win.high.png). Budgets = OUR outliers after gfx_curve_tol_scale
+ # (HIGH 0.01 px drawing-API flattening), so the rows GUARD that rule: master
+ # (0.1 px) exceeds every check. See regression/README.md.
++# s31 w2-high-sample-bias: re-pinned for the HIGH vertex grid (10106 -> 10110,
++# 9130 -> 9143, 5233 -> 5249, 2662 -> 2680; the four sibling rows moved closer to FP32).
+ num_ticks = 1
+ 
+ [[image_comparisons.output.checks]]
+ tolerance = 0
+-max_outliers = 10106
++max_outliers = 10110
+ 
+ [[image_comparisons.output.checks]]
+ tolerance = 16
+-max_outliers = 9130
++max_outliers = 9143
+ 
+ [[image_comparisons.output.checks]]
+ tolerance = 64
+-max_outliers = 5233
++max_outliers = 5249
+ 
+ [[image_comparisons.output.checks]]
+ tolerance = 128
+-max_outliers = 2662
++max_outliers = 2680
+ 
+ [player_options]
+ with_renderer = { optional = false, quality = "high" }

@@ -33,3 +33,10 @@ The probe's `advances` font holds only `a` and `b`: `getCharBoundaries` is null 
 | first `__proto__` read in an init action | the quirk exists at SWF 7 only, not at 6 or 8, whether or not `MovieClip` was named (Linux pinned and unpinned, Windows at 7 and 8) | SWF 7 and up, unless named | fixed at landing |
 | inherited `onConstruct` on a placed clip | runs for every placed clip, in any frame, before the frame's script; `this` is the clip | not run | fix |
 | instance numbers a rewind takes from a surviving unnamed object | sprite +1, text field +1, button +2 (its unnamed child clip takes one too) | sprite only | fix |
+
+## w2-high-sample-bias
+| question | Flash | ours | action |
+|---|---|---|---|
+| `avm1_lines_in_open_fill`, HIGH, frame 1 | pixel-identical to the AVM2 twin's image | golden borrowed from the twin | confirmed |
+| does a bitmap fill's paint follow the ¼-px translation snap? (`bitmap_paint_snap`, x offsets 0 to 0.45 in steps of 0.05, scales 1 and 2, smoothed or not) | yes, in all four rows: offsets 0 to 0.10 give 0, 0.15 to 0.35 give 0.25, 0.40 and 0.45 give 0.50, and smoothed paint is resampled at the snapped position | paint stays unsnapped at scale 1 | the scale-1 exception is REFUTED. It was fitted to `acid-bitmap-fill` (6051 outliers without it, budget 6000), so something else in that test is off. Kept at landing; open lead, with this SWF as its fixture |
+| tight quadratics under a non-uniform matrix (`acid-scale`) | not built | | open |

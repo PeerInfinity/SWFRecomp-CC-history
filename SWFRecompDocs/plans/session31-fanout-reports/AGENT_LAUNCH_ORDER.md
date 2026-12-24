@@ -37,7 +37,7 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | # | slug | session id / outcome |
 |---|---|---|
 | 14 | w2-init-action-order | session_018CoDi3wh9LTCr4sP6UGqDV; landed `d9e2d5856` |
-| 15 | w2-high-sample-bias | session_018CoDi7H2pH1vW4VzB6D2Ar |
+| 15 | w2-high-sample-bias | session_018CoDi7H2pH1vW4VzB6D2Ar; landed `662097b285` |
 | 16 | w2-avm1-rows | session_018CoDi72f8jdJpQE6gF9Rzz; landed `c912f2536` |
 | 17 | w2-avm1-text | session_018CoDi7fj5T19PiAyWzNxAN; landed `37c72eed3` |
 | 18 | w2-avm2-display | session_018CoDi3uPF4Y2hhunECy1Ec |
@@ -63,3 +63,4 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | `51449751016` INTERIM 1 (G full images) | `12953aa24` | results `37e86dcf6` (after a shard 12 rerun): 5,210 rows, 4,846 pass + 195 rm + 169 failing. Exactly the ledger: 19 mismatch and 15 rm rows to pass, 10 new rows pass, 0 losses | 578 pass / 150 fail, 0 moves of any kind | not run |
 | `51462133614` / `51462153452` INTERIM 2 (G full images / NG full) | `0d4c9e000` | graphics running | graphics running | results `b7c7065fd`: 5,211 rows, 4,906 pass + 188 rm + 117 failing. Exactly the ledger: 62 rows to pass, 2 to rm, 1 new row, and the one priced loss `action_execution_order_test__fp9` |
 | `51467922548` / `51467926570` INTERIM 3 (G full / NG full) | `a6c2271e3` | queued; `interim3-expected-ledger.md` | | |
+| `51485879085` / `51485882638` INTERIM 4 (G full images / NG full) | `662097b28` | queued; `interim4-expected-ledger.md` | | |

@@ -11,4 +11,6 @@
   regression/avm2_textfield_script_edits. Pixels: avm2/stage3d_fractal moves and stays failing.
 - **w2-init-action-order** `d9e2d5856`, to pass (ruffle_matched, 5): from_gnash misc-ming.all/init_action/InitActionTest, misc-swfc.all/action_execution_order_test10, misc-swfc.all/registerclass_test3,
   misc-swfc.all/movieclip_destruction_test1, misc-ming.all/loop/loop_test10. Landed with one change: the first `__proto__` read quirk is SWF 7 only.
+- **w2-high-sample-bias** `662097b285`. Trace: only the new row regression/avm1_lines_in_open_fill, pass. Pixels: no status change; 108 HIGH comparisons move (87 closer, 21 away; table in the report), new comparison
+  avm1_lines_in_open_fill passes (385 of 450), avm1_stroke_style_id_order and avm2_stroke_curve_scale_s16_w4_k0 pass on re-pinned budgets.
 - Losses: none expected.
