@@ -63,7 +63,8 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 - Browser ladder #1 `browser-replace-setname`: launched 2026-12-23 (brief `browser-replace-setname-prompt.md`), cwd verified. Done: `9c67478dc`, `a9b5c1748` (browser only), and its branch landed as `878a06fc1`.
 - Browser ladder #2 `browser-load-slot`: launched 2026-12-23 (brief `browser-load-slot-prompt.md`). Done: `f4720425d` (browser only) and its branch `c98bbca66`.
 - Browser ladder #3 `browser-root-wrap`: launched 2026-12-23 (brief `browser-root-wrap-prompt.md`). Done: `95b8dc072` (browser only) and the gate inventory `c91f7a433`: 32 gates open, the ladder goes on.
-- Browser ladder #4 `browser-text-and-pumps`: launched 2026-12-23 (brief `browser-text-and-pumps-prompt.md`).
+- Browser ladder #4 `browser-text-and-pumps`: launched 2026-12-23 (brief `browser-text-and-pumps-prompt.md`). Done: `c837f7c86` (browser) and `6f5746cb6` (native, landed by the coordinator).
+- Browser ladder #5 `browser-loaded-movies`: launched 2026-12-24 (brief `browser-loaded-movies-prompt.md`).
 
 ## Grading runs
 
