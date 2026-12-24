@@ -10,6 +10,7 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 | w1-gnash-core | HELD: its checks were still running at delivery | +2 by code (`avm1/date`, gnash `XML-v8`); +5 with test settings and golden fixes (`Date-v5` to `-v8`, `NetStream-SquareTest`); +1 new regression row | none expected | touches `swf_core.c`: also run no-graphics. `loadMovieTest` (+1) stays OUT: its golden fix has no Flash capture, and our rule asks for one |
 | w1-platform-rows | landed `7cc335fb4`, `categories=full` | +3: gnash `MovieClipLoader-v7`, `-v8`, `avm2/uncaught_errors_stringified` | none expected | 58 single tests run by the worker, none worse. With the maintainer (through the decisions liaison, 2026-12-24): grade 15 rows against Linux FP32; settings for `error_1034_debug_string` and `soundchannel_soundcomplete` |
 | w1-avm2-loaders step 1 | HELD: its checks were still running at delivery | +3: `LoaderTest`, `avm2/loader_events_2`, shumway `loader-events` | not measured | `categories=full`. Extends test runs by a tick while a load is on its way (harness choice to review at landing). Step 2 (+2, and 3 passes lost) waits for captures |
+| w1-lowq-caps | landed `8779dea5e` | +1 new row (`regression/lowq_cap_probe`) | +1 (`visual/simple_shapes/layers`), +1 new row, no loss | 380 LOW images compared by the worker: 7 changed. 187 HIGH images identical. Budgets of `lowq_{cap,join,stroke,tsnap_tie}_probe` are exact: measure them again after w1-lowq-curves and w1-lowq-scenes land |
 
 ## Flash captures waiting for the machine (quiet window until about 13:00 on 2026-12-24)
 
@@ -26,6 +27,8 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 11. w1-avm2-loaders: `mixed_avm/avm2_loads_avm1`, `_v9`, `_v10`, 10 frames, Linux. These decide step 2.
 12. w1-avm2-loaders: the eight `fps/` probes, 10 frames, and `order` (compile first), 30 frames.
 13. w1-platform-rows 2: an uncaught error in a `Timer` listener and in a `setInterval` callback.
+14. w1-lowq-caps 1: round joins with turns of 50 to 80 degrees, and 90 between 45-degree legs, widths 6 to 24, LOW, Linux (probe still to be written).
+15. w1-lowq-caps 2: `low_caps/Test.as` with square caps and mitre joins, plus one turn per cell, LOW, Linux.
 
 ## Leads for wave 2
 
@@ -40,3 +43,4 @@ Baseline: graphics `51635935908` (`40a32b3cb`), pixels `51580925053`. Written be
 - gnash `Stage-v6/-v7/-v8`: the bare golden records window-manager resizes and cannot pass by a rule. Swapping it for the FP32 Linux capture plus a screen-size setting would give 3 rows. Decide together with the Windows-recorded rows (w1-platform-rows).
 - An unloaded AVM1 child under an AVM2 parent keeps running for ever (`loader_drop_content`).
 - `asnative_instrument`: about 30 player-global wrappers would have to look `ASnative` up when called (M).
+- `acid-stroke-0`: 137 of its 148 wrong pixels are one thin rotated rectangle whose corners land 1 px off (path points of a thin pen at LOW).
