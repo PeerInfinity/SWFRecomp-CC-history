@@ -1,0 +1,94 @@
+# Failing image comparisons at interim 4 against Flash Player 32 (Linux, 2026-12-23)
+
+`FPpass` EXACT = the expected image is Flash pixel for pixel. Counts are channels over the test's first tolerance. ours>G = our render against the expected image; FP>G = Flash against it; ours>FP = our render against Flash. sh = from_shumway, gn = from_gnash/misc-ming.all. Rows with device fonts differ by host.
+
+```
+test:cmp                                              tol FPpass    ours>G      FP>G   ours>FP | L1 ours-FP / ours-G / FP-G
+avm1/mouse_events_visible_enabled:output                0 False       3610    598288    596484 | 70981596 / 736440 / 71718036
+avm1/movieclip_begin_gradient_fill:output               6 False       1445     33800     34216 | 966333 / 191607 / 1044784
+avm1/movieclip_line_gradient_style:output               6 False        614     15126     15357 | 449678 / 78439 / 477769
+avm2/bitmapdata_applyfilter_blur:output                12 False      47515     73140     26430 | 1293470 / 4340942 / 5548322
+avm2/bitmapdata_draw:output                             0 False       4922      3456      5198 | 443169 / 280596 / 344085
+avm2/displayobject_mask:output                          0 EXACT         38         0        38 | 9690 / 9690 / 0
+avm2/displayobject_opaque_background:output             1 False        278       484       430 | 109650 / 70890 / 123420
+avm2/displayobject_scrollrect:output                    0 EXACT        158         0       158 | 29325 / 29325 / 0
+avm2/graphics_bad_direct_commands:output                1 EXACT        273         0       273 | 55998 / 55998 / 0
+avm2/graphics_draw_path:output                          0 EXACT        192         0       192 | 48960 / 48960 / 0
+avm2/graphics_draw_triangles:output                     1 EXACT        978         0       978 | 37564 / 37564 / 0
+avm2/graphics_gradients:output                          1 EXACT        289         0       289 | 59900 / 59900 / 0
+avm2/graphics_simple_shapes:output                      1 EXACT        116         0       116 | 29580 / 29580 / 0
+avm2/mouse_pick_dobj_mask:output                        1 EXACT        102         0       102 | 26010 / 26010 / 0
+avm2/symbol_class_conflict:output                       0 False       5022      5293       449 | 82722 / 953706 / 981960
+gn/morph_test1:frame2                                   5 EXACT         48         0        48 | 22441 / 22441 / 0
+gn/morph_test1:frame3                                   5 EXACT         48         0        48 | 22441 / 22441 / 0
+gn/morph_test1:frame4                                   5 EXACT         48         0        48 | 22441 / 22441 / 0
+gn/morph_test1:frame5                                   5 EXACT         48         0        48 | 22441 / 22441 / 0
+gn/morph_test1:frame6                                   5 EXACT         48         0        48 | 12240 / 12240 / 0
+sh/MaskTest-2:output                                    3 False       7162      8377      7191 | 693390 / 709703 / 759501
+sh/MaskTest:output                                      0 False        115       187       170 | 43350 / 29325 / 47685
+sh/acid/acid-blend:output                              11 False       1107     10161      9441 | 1129746 / 168573 / 1209343
+sh/acid/acid-gradient-0:output                          1 False      69214     69205        61 | 548 / 286789 / 287169
+sh/acid/acid-gradient-2:output                          1 False       2947      3002       266 | 56695 / 51710 / 65743
+sh/acid/acid-image:output                              11 EXACT        461         0       461 | 15203 / 15203 / 0
+sh/acid/acid-large:output                              11 EXACT     138478         0    138478 | 4953276 / 4953276 / 0
+sh/acid/acid-stroke-0:output                            0 EXACT       3032         0      3032 | 773160 / 773160 / 0
+sh/acid/acid-text-6:output                              0 False        186     13110     13113 | 1080999 / 47430 / 1080861
+sh/acid/acid-text-6:frame5                              0 False         21       327       327 | 33636 / 5355 / 32427
+sh/acid/acid-text-escape:output                         0 False        480     13844     13908 | 669478 / 122400 / 649850
+sh/bitmapbuttons:output                                 4 True          39         0        39 | 23441 / 23430 / 21
+sh/captions:output                                      3 False       6528      6834      6402 | 1348056 / 1446099 / 1263219
+sh/doubleAndRegister:output                             0 False        254       772       562 | 128979 / 58293 / 177174
+sh/gradient:output                                      3 False      15873     15897        16 | 790 / 191879 / 191935
+sh/hardwrap:output                                      3 False       3099      3891      3405 | 693258 / 649059 / 680205
+sh/stylesheet:output                                    5 False       2089      3345      2174 | 271872 / 359592 / 457834
+visual/avm2_button_scroll_rect:output                   0 False         45        54        15 | 2040 / 6120 / 7344
+visual/blend_modes/alpha_no_layer:output                2 False       1660    115684    116729 | 11890859 / 215843 / 11753990
+visual/blend_modes/darken:output                        2 EXACT       1069         0      1069 | 149908 / 149908 / 0
+visual/blend_modes/multiply:output                      2 EXACT       1092         0      1092 | 154816 / 154816 / 0
+visual/cache_as_bitmap/avm2_button:output               1 EXACT        520         0       520 | 15730 / 15730 / 0
+visual/cache_as_bitmap/nested_rotation:output           0 EXACT        105         0       105 | 21420 / 21420 / 0
+visual/drawing_api/cursor:output                        0 EXACT          2         0         2 | 510 / 510 / 0
+visual/drawing_api/drawing_order:output                 0 EXACT       3016         0      3016 | 769080 / 769080 / 0
+visual/drawing_api/gradient_focal_point:output         13 EXACT      24109         0     24109 | 1409671 / 1409671 / 0
+visual/filters/bevel_inner:output                       4 False      19432     73381     63196 | 4890722 / 1493314 / 5464842
+visual/filters/blur_quality:output                      6 False     205332    205332         0 | 0 / 4535673 / 4535673
+visual/filters/drop_shadow:output                       2 False      38666     49187     42426 | 2443509 / 1325489 / 2995720
+visual/fonts/duplicate_font:output                      0 False         39      8070      8082 | 1107048 / 9945 / 1101369
+visual/opaque_background:output                         1 EXACT       1948         0      1948 | 496740 / 496740 / 0
+visual/simple_shapes/gradients/radial:output            1 False      66597     67449      1386 | 309948 / 664458 / 967794
+visual/simple_shapes/heavy_tesselation:output           0 EXACT      44486         0     44486 | 980118 / 980118 / 0
+visual/simple_shapes/layers:output                      0 EXACT       1754         0      1754 | 373102 / 373102 / 0
+visual/simple_shapes/masks_equal_clipdepth:output       0 False       3070      4119      3175 | 735828 / 707166 / 960432
+visual/simple_shapes/overlaps:output                    0 EXACT        747         0       747 | 116739 / 116739 / 0
+visual/text/String_path_variable_button:output          0 False         78      2196      2199 | 262500 / 11934 / 261066
+avm2/loader_events:output                               0 False        124     15752     15732 | 2406996 / 18972 / 2410056
+fonts/embed_matching/match_style output nofp {'trigger': 1, 'error': 'no capture'}
+gn/Video-EmbedSquareTest:output                         5 False       1818        84      1827 | 239883 / 237744 / 2709
+sh/acid/acid-chars:output                               0 False       1365      3024      1770 | 157449 / 348075 / 474024
+sh/acid/acid-color-0:output                             3 False      19816     26477      8520 | 513350 / 503585 / 866461
+sh/acid/acid-gradient:output                            1 False      76608     75465      1686 | 18114 / 293067 / 282135
+sh/acid/acid-mask:output.01                             4 EXACT       8406         0      8406 | 191456 / 191456 / 0
+sh/acid/acid-mask:output.05                             4 EXACT       7222         0      7222 | 164042 / 164042 / 0
+sh/acid/acid-mask:output.10                             4 EXACT       6164         0      6164 | 144704 / 144704 / 0
+sh/acid/acid-scale:output                             130 True          45         0        45 | 121076 / 121293 / 841
+sh/acid/acid-text-4:output                              0 False      51831         6     51831 | 4831386 / 4831392 / 6
+sh/acid/acid-text-5:output                              0 False     422754    162135    410079 | 25728117 / 32236425 / 26696364
+sh/acid/acid-text:output                                0 False        303     18522     18528 | 1769253 / 77265 / 1748760
+text/auto_size/height:output                            0 False        702      7797      7527 | 1919385 / 179010 / 1988235
+text/auto_size/return:output                            0 False        405      8043      7788 | 1985940 / 103275 / 2050965
+visual/cache_as_bitmap/avm1_color:output                0 EXACT        230         0       230 | 230 / 230 / 0
+visual/filters/bevel_full:output                        4 False      32162    110141     86506 | 5285224 / 1841707 / 6014141
+visual/filters/bevel_outer:output                       3 False      36465    126477    103663 | 5562844 / 1940796 / 6321450
+visual/filters/blur_scales_with_screen output shape (400, 400, 3) (200, 200, 3) (400, 400, 3)
+visual/filters/blur_size_grows:output                   3 False      34644     99011     88433 | 1490664 / 545632 / 1946576
+visual/filters/displacement_map:output                 20 False      13574     38375     38243 | 3185837 / 1108213 / 3269964
+visual/filters/drop_shadow_angles:output                2 False      42832     68725     57248 | 2877704 / 1484554 / 3768704
+visual/filters/drop_shadow_scales_with_screen output shape (400, 800, 3) (200, 400, 3) (400, 800, 3)
+visual/filters/glow:output                              2 False      18582     31905     27599 | 1800353 / 808592 / 2125531
+visual/filters/glow_with_alpha_strength:output          4 False      21240     67343     54932 | 5050586 / 1686975 / 5770639
+visual/filters/glow_without_composite_source:output     3 False      19062     30907     27100 | 1535279 / 668214 / 1797267
+visual/simple_shapes/gradients/reflect:output           1 EXACT       2382         0      2382 | 342486 / 342486 / 0
+visual/simple_shapes/masks:output                       0 False       3070      4119      3175 | 735828 / 707166 / 960432
+visual/simple_shapes/scroll_rect_mask:output            0 False        274     11612     11414 | 2910570 / 69870 / 2961060
+visual/video/colorconversion/h263:output                0 False          3    563018    563021 | 632030 / 3 / 632027
+```

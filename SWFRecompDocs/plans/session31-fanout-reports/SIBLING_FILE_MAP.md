@@ -31,3 +31,13 @@ All AVM1 slots share `SWFModernRuntime/src/actionmodern/action.c`: keep edits in
 | w2-avm2-core | `avm2_array.c`, `avm2_number.c`, `avm2_xml.c`, `avm2_regexp.c`, `avm2_bytearray.c`, describeType in `avm2_globals.c`, recompiler ABC emission |
 | w2-avm2-text | `avm2_text.c` only |
 | w2-version-gating-land (after w1-avm1-lazy-proto lands) | the `min_swf` column and its lookup, native member tables |
+
+## Wave 3 (2026-12-23)
+
+| slot | files |
+|---|---|
+| w3-oracle-followups | `action.c` (TextSnapshot, SWF 5 strings, onConstruct), `avm2_text.c`, `tag.c` (`ng_rewind_take_instance_number`, `queue_placed_onconstruct`) |
+| w3-low-residues | LOW arms of `render_webgpu.c`, `tag.c`, `avm2_display.c` |
+| w3-high-residues | HIGH arms of `render_webgpu.c`, stroke staging, bitmap paint, video |
+| still out from wave 2 | w2-avm2-display (`avm2_display.c`, `avm2_bitmap.c`), w2-version-gating-land (`action.c` member tables) |
+| local `browser-load-slot` | browser arms of `tag.c` |
