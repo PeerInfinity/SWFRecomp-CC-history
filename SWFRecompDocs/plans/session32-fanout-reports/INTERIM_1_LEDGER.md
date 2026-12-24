@@ -37,12 +37,34 @@ Everything that ran is ledger-exact: +20 trace, one new row, no loss; pictures +
 
 **Interim 2 runs:** graphics `51676468519` (`full`, `images=true`) and no-graphics `51676479877` (`full`), both at `b2dad8083`. They grade everything above, the rows of interim 1 included. Compare with `40a32b3cb` (trace) and `a8e8fc22b` (pictures). Not included: w1-lowq-scenes, wave 2.
 
+**Interim 2 result: both runs done, merged into master as `3e5f3dcb7`** (results `bff1a4ca5` graphics, `8452b8708` no-graphics).
+
+| axis | baseline | interim 2 | lost |
+|---|---|---|---|
+| trace, graphics | 5,064 of 5,294 | **5,148 of 5,326** (97 ruffle_matched, 81 mismatch) | 2 |
+| trace, no-graphics | 5,062 of 5,294 | **5,146 of 5,326** (97, 83) | the same 2 |
+| pictures | 621 pass | **640 pass**, 110 fail | 0 |
+
+54 old rows newly pass and all 32 new rows pass. The two losses: `PrototypeEventListeners__fp10` (priced: we match Flash 32) and
+`avm1/netconnection_deserialize_amf0/array_constructor_unavailable` (`b2dad8083` gave the native chain to arrays made while `_global.Array` is replaced; fixed in `80712f8dc`,
+the row passes locally again). The modes differ in `audio/aac` and `avm2/audio_computespectrum` only, as before (graphics passes both). Time: 47 minutes, 102 for the baseline.
+Row lists: `interim-baseline-graphics.json`, `interim-2-graphics.json`, `interim-baseline-no-graphics.json`, `interim-2-no-graphics.json` here.
+
 ### Landed after interim 2 started (graded by interim 3)
 
 | slot | state | trace | images | notes |
 |---|---|---|---|---|
 | browser-path-resolvers | `4881b9bb2`, `35b262efc` | none | none | browser-only code and the oracle tool; its own check says native preprocessed code is unchanged |
 | w2-avm1-media | landed with six golden entries (RULED) | +3: gnash `Stage-v6`, `-v7`, `-v8`; +3 new rows (`avm1_netstream_seek`, `avm1_date_clock_changes`, `avm2_date_clock_changes`) | none | `categories=full`. The coordinator replaced the worker's computed AVM2 date fixture by two Flash tables. Left for wave 3: `Seek.Complete` and `Buffer.Full` after valid seeks, `avm1/netstream_seek_flv` golden (needs a Windows capture) |
+| array fix | `80712f8dc` | +1 against interim 2: `array_constructor_unavailable` back to pass | none | |
+| w2-avm1-paths | `0f231fa4c` | +1 `avm1/external_interface_monkeypatch`; +2 new rows (`avm1_target_path_rules`, `avm1_swf4_scale`) | none | |
+| browser-path-resolvers, drag | `966510082` | +1 new row (`avm1_drag_pick_up_again`) | none | touches `tag_stubs.c`: interim 3 needs the no-graphics run |
+| w2-avm1-paths step 2 (`eval` line) and five goldens (RULED for four; `path_format_test` by the two-platform rule) | `069b39ee3` | +1 `avm1/asnative_instrument`; +1 new row (`avm1_eval_path_primitive`); `getvariable-v6..8` and `path_format_test` stay pass | none | the `getvariable-v6..8__fp9` rows failed before and still fail |
+
+**Interim 3 so far, against interim 2:** trace +3 `Stage`, +1, +1, +1 = +6 on old rows, and +7 new rows: 5,161 of 5,333. No loss expected.
+
+**Delivered, not landed:** w2-gradients (`w2-gradients-report.md`): +1 trace `GradientFillTest__fp9`, +1 picture `gradient_focal_point`. The Windows trace it asked for is in
+`wave-1-captures/w2-gradients/`: FP32 Windows equals `output.fp9.txt`, and differs from `output.fp10.txt` only in lines 225 and 230.
 
 ## Flash captures
 

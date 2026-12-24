@@ -55,3 +55,5 @@ before `Buffer.Full`, so the corpus golden's order is not Flash's; no Windows ru
 and the two `date_clock_changes` tables (the skipped spring hour: AVM1 follows ECMA-262, AVM2 uses the standard offset).
 
 `w2-avm1-paths/` (2026-12-24): the five probes of `w2-avm1-paths-report.md` on Linux, and Windows runs of gnash `getvariable-v6` to `-v8`, `path_format_test` (each identical to its s28 Linux capture, the extra debug line included) and `avm1/netstream_seek_flv` (`Seek.Complete` and `Buffer.Full` swap places against Linux: order not fixed, so no golden swap).
+
+`w2-gradients/` (2026-12-24): gnash `GradientFillTest` on Windows, two identical runs. Equal to the Flash 9 golden; differs from the Flash 10 golden only in lines 225 and 230.

@@ -34,6 +34,7 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 ## Handoff
 
 - 2026-12-24 13:15 PT: `s32-coordinator` to `s32-coordinator-2` (second compaction). Brief: `s32-coordinator-2-prompt.md`.
+- 2026-12-24 15:20 PT: `s32-coordinator-2` to `s32-coordinator-3` (second compaction). Brief: `s32-coordinator-3-prompt.md`.
 
 ## Wave 2, launched 2026-12-24 by `s32-coordinator-2` (base `f774a5165`)
 
