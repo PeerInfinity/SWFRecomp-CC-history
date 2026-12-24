@@ -15,7 +15,8 @@ top-of-tick consumption, both close-outs, the promotion itself, and the light pa
 build. `tag.c` and `tag_stubs.c` are not touched.
 
 **Native proof.** Preprocessed `swf.c`, `swf_core.c` and `tag.c` have the same md5 before and after in no-graphics,
-graphics, and graphics with the `MAX_FRAMES`/`SWF_BYTES_LOADED` defines.
+graphics, and graphics with the `MAX_FRAMES`/`SWF_BYTES_LOADED` defines. Repeated on `c91f7a433`, where the insane test was also rebuilt and passes in the
+browser. The other browser rows and games were run on `c98bbca66` plus the port, not on current master.
 
 | Browser check | Before | After |
 |---|---|---|
@@ -23,14 +24,13 @@ graphics, and graphics with the `MAX_FRAMES`/`SWF_BYTES_LOADED` defines.
 | 18 other looping or rewinding rows | not run | equal to their goldens |
 | `simple_loop_test`, `text-bind` pixels | - | same frame sequence as before |
 | Snake, two full title/play/game over/title cycles | works | same display lists |
-| N | not run on the old build | 984 lines identical to the reference trace |
+| N | 984 lines | 984 lines, identical to before and to the earlier reference |
 | Doodle Jump, root-frame log | reached frame 1 at tick 4, 4/4 | same, 4/4 |
 
 Limits of that evidence:
 - Of the rows with a trace, only the insane test, `place_and_remove_object_test` and `default_names` take the new path.
   `simple_loop_test` (3 promotions) and `text-bind` (13) take it too but print nothing, hence the pixel check.
 - Snake, one screenshot region differed because the two runs were captured one frame apart.
-- N was compared with a reference trace from an earlier session; the old build was compiled but not run.
 - Input: the browser dispatches pointer and key events after the top-of-tick consumption, so a handler on the wrap
   tick runs while `catch_up_backward` is 1. No probe covers it.
 
