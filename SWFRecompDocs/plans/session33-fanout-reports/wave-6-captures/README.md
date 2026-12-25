@@ -1,0 +1,8 @@
+# Flash captures of wave 6 (2026-12-25, Flash Player 32, Linux)
+
+`nopin` = `coord-scripts/nopin.py`: the movie is the projector's first root, without the window pin, and has the quality it sets itself (HIGH if it sets none). `direct` = `tools/flash-oracle/direct_shot.py`, `draw` = `run_image.py`. `wide_shot.py` is `direct_shot.py` on a wider X screen, for stages above about 1,300 px.
+
+- `w5-version-edges/`: request 1. The scene as a root of every version from 5 to 15, nopin. **5 to 7 are equal to the pixel, 8 to 12 are, 13 to 15 are.** The slot had put the second border at 12; it is 13. Differences: 799 px between the first two classes, 211 between the last two. `avm2_child_shapes_low.nopin`: 21 channels from the golden that came through the pin.
+- `root_goldens/`: request 2. The 37 regression movies of `wrapper_goldens.txt` as the player's root: 32 nopin, five `direct` at LOW (`avm1_scrollrect_text_low`, `cached_disc_low`, `lowq_pen_ties`, `lowq_sample_point_probe`, `lowq_static_text`; these may hold the pin's small error). All differ from the wrapper's pictures, by 6 to 6,069 channels. `lowq_sample_point_probe` as a root does not draw its four bitmap fills at all, so its golden stays the wrapper's.
+- `w5-text-runtime/`: the movie of `regression/avm2_text_high` at LOW. The window shows the same picture when the movie is the root and when the wrapper shows it (`direct` = `draw_screen.screen`); `draw()` differs from both in 13 px. So the half pixel depends on the window against `draw()`, not on the tool. Both windows went through the pin or a wrapper; for an AVM2 movie at LOW there is no picture without either.
+- `field_variable/`: a text field in a clip that gets its text only through its variable.
