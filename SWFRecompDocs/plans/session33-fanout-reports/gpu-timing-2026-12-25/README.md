@@ -18,4 +18,18 @@ Drivers: `tools/divergence/perf/pb_ours_win.py` (games, 20 s of play) and `page_
 - "Before" of the upload rows is `c373b97fa`, "after" `cfe44c85a` (landings 19 and 20; 20 does nothing in a real-time build). Of the frame loop: `7e439eec3` and `b853ce249`. Of the operators: `b853ce249` without and with the patch.
 - The games were driven with keys, not with a recording, so rounds differ in what is on screen; all three rounds agree.
 - **No number:** the movie `place_1600` (every holder placed again each frame) stops after 9 frames, before and after, with `heap_alloc(24064) failed - out of memory`: memory of clips that are placed again is not given back. Slot `w3-place-memory`.
-- Not timed: the HIGH scan (waits for `w1-high-scan-cost`) and the mip levels of shrunk bitmaps.
+
+## Second window: the HIGH scan and the mip levels (08:46 to 08:59 PT)
+
+Same machine and driver (`page_ab_win.py`), five interleaved rounds of 7 s after 4 s, nothing else running. Script and output: `window_scan.sh`, `window_scan.out`. Built from landing 27 (`905936003`). The scan movies are those of `w1-high-scan-cost-bench/`.
+
+| movie | scan off: p50 / p95 / frames per second | scan on (`HIGH_SCAN=2`) | round ranges of p50 |
+|---|---|---|---|
+| 300 moving shapes | 3.3 / 4.3 / 121 | 5.4 / 6.7 / 97 | 3.2 to 3.4; 5.3 to 5.5 |
+| 20 shapes that stand still | 0.8 / 1.1 / 181 | **0.4 / 0.6 / 197** | 0.8; 0.4 |
+| 20 text fields | 0.4 / 0.7 / 195 | 1.9 / 2.7 / 150 | 0.4; 1.9 to 2.0 |
+| 300 moving shapes with gradients | 3.3 / 4.2 / 121 | **36.5 / 52.3 / 23** | 3.3 to 3.4; 36.3 to 36.7 |
+
+- Plain shapes cost about 7 us more each when they move, and nothing when they stand still. **Gradients are the obstacle:** eleven times the frame. As it is, the scan cannot be on in every real-time build.
+- **Mip levels: no usable number.** `mip_static_300` and `mip_dirty_10` (`make_mip.py`, 300 bitmaps of 256 px at scale 0.07; in the second all ten `BitmapData` get a pixel each frame) take 0.3 ms with and without levels.
+  It was not checked that the movies draw what they should, and 0.3 ms for ten new textures of 256 px a frame looks too little. Check a picture first.

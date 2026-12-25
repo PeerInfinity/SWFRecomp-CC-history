@@ -1,0 +1,10 @@
+**The HIGH scan is cheap for plain shapes and eleven times too dear for gradients (IMPLEMENTATION, speed).**
+
+Measured on a real GPU in Windows Chrome (`gpu-timing-2026-12-25/README.md`, second window): 300 moving shapes cost 3.3 ms of CPU a frame without the scan and 5.4 with it; the same shapes **with gradients 3.3 and 36.5 ms** (23 frames per second). 20 text fields cost 0.4 and 1.9 ms. The gradients are what keeps the scan out of real-time builds.
+Read `w1-high-scan-cost-report.md` whole; the movies and their generator are in `w1-high-scan-cost-bench/`.
+1. **Find where the 33 ms go**, with callgrind on `scan_gradient_300` (native, `HIGH_SCAN=2`), split by function and by count: steps along the row, ramp entries, bytes uploaded, draw calls, passes. The page's number is CPU time of the frame, so time spent waiting in the browser's WebGPU calls (many small writes or draws) counts too: count those calls.
+2. **Make it scale like plain fills:** Flash reads one ramp entry per pixel at the pixel's top-left corner, at every quality, so a pixel's paint does not depend on its coverage. The fragment shader can compute the entry itself (`GRAD_WALK_VS`, `gradient_walk_init` in `gradient_ramp.h`) and take the coverage from the bands. Target: at most twice the cost of `scan_moving_300`.
+3. **Then text:** 20 fields that stand still should cost what 20 shapes do (0.4 ms). Find out what is rebuilt each frame and keep it.
+**No graded row may move**, trace or picture, at any quality: every gradient row at HIGH byte for byte (`regression/avm*_gradient*`, `*_morph_*`, `visual/simple_shapes/gradients/*`, `from_shumway/acid/acid-gradient*`, `avm1/movieclip_*gradient*`), and the text rows if you do item 3.
+Give the table of instructions, uploads and calls before and after for 75, 150, 300 and 600 shapes, so that the growth is visible. State which `#ifdef` arms the browser takes; you cannot build them, the coordinator does, and times the pages.
+Siblings: `w4-scene-subpixels` changes how the scan adds up a pixel (`hqs_*`, `HQS_FS`). Keep your change to the paint of a run and to what is kept between frames; merge `origin/master` before your final checks.

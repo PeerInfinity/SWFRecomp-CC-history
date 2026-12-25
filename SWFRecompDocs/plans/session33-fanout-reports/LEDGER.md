@@ -75,7 +75,9 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
   Trace: graphics 5,273 pass / 85 / 76 of 5,434, no-graphics 5,271 / 85 / 78. `avm2_gradient_radial_spread` passes again; new: `avm2_draw_blurred_brush` and `avm2_system_memory_getters` pass, `avm2_gradient_focal_steps` red as predicted. No-graphics has no other new red row than the one upstream added (`avm2/xml_property_is_enumerable`).
   Pictures: no status moved, one new one passes. `edittext_selection` 02 still fails.
 
-- #7: **running**, graphics (full, images) 51812075615 and no-graphics (full) 51812078560, both on `fb8712707`: landings 26 to 33 (baselines `a453001bf` graphics, `2cf733865` no-graphics).
+- #7: graphics (full, images) 51812075615 and no-graphics (full) 51812078560, both on `fb8712707`: landings 26 to 33 (results `0054206b9`, `a369303d2`; baselines `a453001bf` graphics, `2cf733865` no-graphics). **Ledger-exact, 0 regressions in either mode.**
+  Trace: graphics 5,304 pass / 85 / 80 of 5,469, no-graphics 5,302 / 85 / 82. `avm2/xml_property_is_enumerable` passes; of the 35 new rows 30 pass, and the five that were to be red are.
+  Pictures: 758 pass / 55 fail / 9 ignored of 822. `from_shumway/bitmapbuttons` passes, six new ones pass, none lost. `edittext_selection` 02 still fails.
   Locally the rows `loader_jpegxr` and `loader_jpegxr_alpha` fail (no JPEG XR library on the maintainer's machine); CI has it.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
