@@ -1,3 +1,97 @@
+# SECOND DELIVERY. w2-gradient-spread: radial and focal ramps, and the order for a `draw` with its own matrix
+
+**FINAL.** Slot `w2-gradient-spread`, session 33, wave 2. This section is the second delivery, `w2-gradient-spread-2.patch`, on top of the first one as landed (`86167da2`). The first report follows unchanged below.
+
+**NEW files**
+- `ruffle-tests/tests/swfs/regression/avm2_gradient_radial_spread/`: `Test.as`, `test.swf`, `test.toml`, `output.txt` (your Linux capture, unedited)
+- in the report directory: `w2-gradient-spread-2.patch`, `w2-gradient-spread/focal_steps.{as,swf}`, `w2-gradient-spread/make_focal_steps.py` (the capture asked for below)
+
+**Changed, not in the patch; take them from the branch:** `ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md` (one new entry at EOF, two lines corrected), `ruffle-tests/tests/swfs/regression/README.md` (one new row, one name), `SWFRecompDocs/plans/graphics-fanout-playbook.md` (one row, §31), `regression/lowq_gradient_orient_probe/test.toml` (its comment only).
+
+**Grading: `categories=full`**, graphics and no-graphics. The recompiler does not change.
+
+## Verdicts
+
+| item | verdict |
+|---|---|
+| 1. Radial scale in AVM2's `draw` | **GO, done.** Cells 0 to 4 and 7: 0 wrong pixels in all three spreads (121 to 768 before). |
+| 1. AVM1's `draw` and the stage shader | They had the 255/256 already. Both lacked the rounding to 1/256 px; they have it now. |
+| 2. Linear cells 11, 13, 14 | **GO, solved.** All 8 linear cells have 0 wrong pixels, and no row that was exact moved. |
+| 3. The 47 pixels of `lowq_gradient_orient_probe` | **45 closed**; 2 are left, both in the cell `focal_06`. |
+| Focal cells 5 and 6 | Pad is exact. **HOLD: 2 and 13 pixels are left with reflect, and the same with repeat.** So the **new row fails**, on 30 of 36,864 pixels. |
+
+**Your call:** the new row is red until the focal step is found. I kept the capture whole and did not edit the golden. If a red row is unwelcome, leave the fixture out; nothing else depends on it.
+
+## The rule (`gradient_ramp.h` `gradient_place`, one function for linear, radial and focal)
+
+1. The gradient's translation in whole twips, times 255/256 with reflect and repeat.
+2. The object's matrix.
+3. Plus the object's translation, snapped for the paint: at HIGH **cut toward zero to 1/4 px** (0.35 is 0.25, 3.35 is 3.25, -0.65 is -0.5, -1.05 is -1); at LOW rounded to a whole px, x.5 down.
+4. The sum to the nearest 1/256 px, ties to even. The first delivery did this before step 2.
+5. Radial and focal: the inverse matrix in single precision, its translation as `(c ty - d tx) / det`, then `a x + c y + t` (`gradient_radial_at`).
+
+Also: AVM2 rounds a script's focal ratio to the nearest 1/256 (0.5 is 128). AVM1 cuts it, as before.
+
+**How sure**
+- Step 3 at HIGH rests on cells 13, 14 and 15. Of five ways to snap, only the cut gives 0 in all three. Nearest and down miss 192 pixels in cell 13; no snap misses 24 to 42 in cells 13 and 14.
+- Step 3 at LOW comes from `lowq_gradient_orient_probe`, a Flash `draw()` at LOW. The shader had it; our CPU `draw` did not. A negative translation at LOW is in no capture.
+- Step 4 for radial ramps: without it cells 2 and 3 miss 13 and 21 pixels.
+- Step 5 was chosen from 576 combinations of inverse, translation, order, grid and unit. It gives 0 on the radial cells of the capture and of the probe, and 1 pixel on the radial of `avm2_timeline_gradients`. Other forms tie with it, so its exact order is not proven.
+- On the stage at HIGH the snap of step 3 is not known, and I did not change it.
+
+## Before and after, same box
+
+*Before* = clean `origin/master` at `86167da2`. *After* = this patch on it. Channels that differ from the golden / summed distance / largest distance.
+
+| row | before | after | status |
+|---|---|---|---|
+| `regression/avm2_gradient_radial_spread` (new, trace) | 10,496 px wrong | 30 px wrong | **fail -> fail** |
+| `regression/lowq_gradient_orient_probe` | 139 / 139 / 1 | 4 / 4 / 1 | pass |
+| `regression/lowq_sample_point_probe` | 62 / 3,110 / 255 | 12 / 3,060 / 255 | pass (12 outliers of 12, as before) |
+| `regression/avm2_timeline_gradients` | 30 / 30 / 1 | 26 / 26 / 1 | pass |
+| `visual/simple_shapes/gradients/radial` | 222 / 222 / 1 | 174 / 174 / 1 | pass |
+| `visual/filters/displacement_map` | 418 / 3,711 / 101 | 272 / 3,500 / 101 | pass (57 -> 56 outliers of 72) |
+| `from_shumway/gradient` | 36 / 36 / 1 | 8 / 8 / 1 | pass |
+| `avm1/movieclip_begin_gradient_fill` | 51 / 62 / 2 | 48 / 59 / 2 | pass |
+| `avm1/movieclip_line_gradient_style` | 17 / 20 / 2 | 18 / 20 / 2 | pass |
+| `visual/drawing_api/gradient_focal_point` | 179 / 623 / 12 | 179 / 622 / 12 | pass |
+| `visual/drawing_api/fills_and_lines` | 113,921 / 968,114 / 255 | 113,921 / 968,109 / 255 | picture fails before and after |
+| `from_gnash/misc-ming.all/GradientFillTest`, both variants | 37 outliers | 35 outliers | pass |
+| `from_shumway/3_joystick` | 67,193 / 78,944 / 52 | 67,200 / 78,953 / 52 | pass; 9 further away in sum |
+| `from_shumway/acid/acid-color-0` | 252,725 / 821,018 / 255 | 252,739 / 821,221 / 255 | picture fails before and after; 25,191 -> 25,217 outliers |
+
+The last two are the only rows whose summed distance grew. I did not check who recorded their goldens.
+
+## Checks
+
+- **Canary:** 80 rows, 66 pictures (every row with a gradient that I found, and the 9 control rows): 52 identical, 14 moved, all in the table. No trace or picture changed status. `away3d_advanced_shallow_water_demo` was run separately with a longer limit: identical. For the pictures that did not move, the *before* leg is the first delivery on its own base (`acd6e697`); the 25 that differed from it were rendered again on `86167da2`, and that is the leg in the table.
+- **Exact rows stay exact:** `gradients/gradients`, `reflect`, `repeat`, both turned rows, `blend_modes/add` and `subtract`, `avm2_timeline_stroke_gradient`, `avm2_graphics_runtime`.
+- **No-graphics** (*after* leg only), 18 rows pass: `avm2_gradient_ties`, `avm2_gradient_spread_ties`, `avm2_gradient_wide_ties`, `avm1_turned_gradient_ties`, `avm2_turned_gradient_ties`, `avm2_graphics_runtime`, `avm2_misc_rules`, `avm2_draw_translucent_gradient`, `movieclip_begin_gradient_fill`, `movieclip_line_gradient_style`, `graphics_gradients`, `graphics_draw_graphics_data`, `GradientFillTest`, `DrawingApiTest`, `BitmapDataDraw`, `bitmap_data_draw_cliprect`, `bitmap_data_draw_return_value`, `bitmap_data_draw_string_target`. The new row has the same 30 wrong pixels there.
+- **Regression suite:** only the rows named here; the rest is for CI.
+- **Not built here:** the browser arms. They share the changed shader.
+
+## EXPECTED-FLIP LEDGER
+
+| axis | flips |
+|---|---|
+| trace, fail -> pass | none |
+| trace, pass -> fail | none |
+| trace, new row | `regression/avm2_gradient_radial_spread`: **fails**, in both modes |
+| pixel, fail -> pass and pass -> fail | none |
+| pixel, moves without a flip | the other rows of the table |
+
+## Not finished
+
+1. **Focal ramps with reflect and repeat** (cells 5 and 6, `focal_06`; probably part of `gradient_focal_point`). What is known: Flash's value falls behind the exact one along the row, by about 0.0003 entries per pixel in cell 6. So it seems to add a rounded step from pixel to pixel, which radial ramps do not do. Adding a single-precision step in entries fixes cell 5 but leaves 16 pixels in cell 6. In a finer or coarser unit both can be made exact, but 5 of 150 random units did that too, so this capture cannot tell which is right. *Completion:* request 1, then the same search on 10 focal cells.
+2. **The snap on the stage at HIGH** (step 3). *Completion:* a picture of gradients in objects at fractional positions of both signs, taken at HIGH.
+3. **`avm2_timeline_gradients`:** one pixel of the radial is still one entry off, a tie of the `rcpps` table.
+
+## LOCAL ORACLE REQUEST
+
+1. FLASH: `w2-gradient-spread/focal_steps.swf` (source `focal_steps.as`; built by `make_focal_steps.py <repo root>`), trace, 2 frames, direct, Linux at HIGH; the movie switches to LOW itself. 161 lines. Lines `focal`: 10 focal ramps far from their middle and 2 radial ones as control. Lines `high` and `low`: 14 `draw` translations of both signs at each quality. It runs in our runtime.
+
+---
+
 # w2-gradient-spread: the translation and the steps of a linear gradient, exactly
 
 **FINAL.** Slot `w2-gradient-spread`, session 33, wave 2 (implementation).
