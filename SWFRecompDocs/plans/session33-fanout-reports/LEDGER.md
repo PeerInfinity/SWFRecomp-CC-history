@@ -46,7 +46,13 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 39 | w3-delete-property | `df075de6c` | none | none | speed: 3 to 100 times fewer instructions at 3,200 properties or clips |
 | 40 | w3-place-memory | `d0f9ae27c` | none | none | memory: `place_1600` flat at 94 MB instead of 29 MB more per frame |
 | 41 | w2-enterframe-goto | `6167daff9` | new `avm1_enterframe_handler_goto`, `avm1_loaded_holder_enterframe_order` pass | none | - |
-| 42 | w3-fill-paints, second delivery | `3bb72c77c` | **`regression/avm{1,2}_translucent_bitmap_{high,low}` fail to pass**; new `avm{1,2}_bitmap_above_alpha`, `avm{1,2}_invisible_paint_{high,low}` pass | the 16 fixtures and the four `invisible_paint` get Flash's pictures, new, pass | many bitmap rows at HIGH nearer to Flash, table in its report |
+| 42 | w3-fill-paints, second delivery | `3bb72c77c` | **`regression/avm{1,2}_translucent_bitmap_{high,low}` fail to pass**; new `avm{1,2}_bitmap_above_alpha`, `avm{1,2}_invisible_paint_{high,low}` pass | the 16 fixtures and the four `invisible_paint` get Flash's pictures, new, pass | many bitmap rows at HIGH nearer to Flash, table in its report. With a rule found while landing (only the place of a morph's bitmap is rounded), `avm{1,2}_morph_paints_*` go from 11,546, 11,545, 2 and 2 to 0 over 2 levels |
+| 43 | w4-scene-subpixels | `851fc30fc` | none | **`acid-mask` 01 and 10 fail to pass, `cache_as_bitmap/edittext_selection` 02 fail to pass**; `regression/avm{1,2}_edittext_placed_cxform` pass to **fail** (Ruffle exporter goldens; Flash's are captured, SECOND asked for) | 133 pictures at HIGH, mostly nearer; `acid-shapes` 709 to 36, `acid-video` 60,000 to about 100 |
+| 44 | w1-clip-masks, second delivery | `d10ed48d9` | six new rows pass | four new pictures pass | - |
+| 45 | w2-loaded-spawn, second delivery | `d9f4da8b2` | new `avm1_loaded_movie_spawn_deep` passes | the same row, new, pass | - |
+| 46 | w2-definefont4, fourth delivery | `8db0a63b1` | four new `avm2_textline_*` rows pass | the four, new, pass; `visual/definefont4` stays red (24 to 21) | - |
+
+**Merged by hand:** 42 and 36 both changed `morph_matrix`: neither rule fitted all pictures, "only the place of a bitmap is rounded" does (`0dfb5f230`). 41 and 45 both added a queue field `held`; the second is `wait_load` now.
 
 **Not landed yet:** `w1-avm2-ops` (delivered; no status moves expected). Its open point: clang does up to 12 % more work for the generated code. Time the browser build and the frame on a real GPU before deciding on the inline `add`.
 
@@ -89,7 +95,9 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
   Pictures: 758 pass / 55 fail / 9 ignored of 822. `from_shumway/bitmapbuttons` passes, six new ones pass, none lost. `edittext_selection` 02 still fails.
   Locally the rows `loader_jpegxr` and `loader_jpegxr_alpha` fail (no JPEG XR library on the maintainer's machine); CI has it.
 
-- #8: **running**, graphics (full, images) 51822222287 and no-graphics (full) 51822225276, both on `3974aed13`: landings 34 to 38.
+- #8: graphics (full, images) 51822222287 and no-graphics (full) 51822225276, both on `3974aed13`: landings 34 to 38 (results `d761fece2`, `e1009d825`; baselines `0054206b9`, `a369303d2`). **Ledger-exact, 0 regressions in either mode.**
+  Trace: graphics 5,318 pass / 81 ruffle_matched / 79 output_mismatch of 5,478 (5,304 of 5,469 before), no-graphics 5,316 / 81 / 81. The four gnash rows and `avm1_draw_blend_modes` pass, nine new rows pass.
+  Pictures: 786 pass / 44 fail / 9 ignored of 839 (758 / 55 / 9 of 822). Eleven fail to pass, all by the approved goldens; none lost.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 
