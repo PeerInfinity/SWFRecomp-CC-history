@@ -255,3 +255,9 @@ If a removal is really needed, leave it to the end and name it in the report for
 - Slugs start with `w3-`: the coordinator's watcher waits for `<slug>.patch` as well as for the report.
 - Captures of this wave appear in `wave-3-captures/`. Ask early: push an interim report with the SWF and the request in its first lines.
 - **On Dawn and rows:** `avm2/stage3d_texture_bytearray_compressed_alpha` differs on some GPUs and passes on CI; `regression/avm2_gradient_focal_steps` is red by one pixel on purpose.
+
+## Wave 4 addendum (2026-12-25)
+
+- Everything in the wave 2 and 3 addenda still holds. Landed since: `LEDGER.md` #23 to #33: the HIGH scan runs in the fragment shader, blend modes work in Flash's integers (`EXACT_BLEND`), morphs are scanned from paths, bitmap tables hold premultiplied colours.
+- **Still to land:** `w1-clip-masks`, `w3-draw-text`, `w3-morph-scan` SECOND, `w3-fill-paints` SECOND, `w2-definefont4` THIRD (all in or near the renderer), `w3-delete-property`, `w3-place-memory` (`action.c`, `object.c`, `tag.c`).
+- Captures of this wave appear in `wave-4-captures/`. Slugs start with `w4-`: deliver `<slug>.patch` as well.
