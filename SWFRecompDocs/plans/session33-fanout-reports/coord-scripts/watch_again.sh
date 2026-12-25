@@ -1,6 +1,6 @@
 #!/bin/bash
 # watch_again.sh: exits once a slug of $S/again (lines "slug ORDINAL") has a report whose first 3 lines say "<ORDINAL> DELIVERY" and are not interim; that line moves to $S/again.done
-S=/tmp/claude-1000/s/794361174158/scratchpad; R=SWFRecompDocs/plans/session33-fanout-reports; cd ~/CC/SWFRecomp-CC; touch $S/again.done
+S=/tmp/claude-1000/s/127315776907/scratchpad; R=SWFRecompDocs/plans/session33-fanout-reports; cd ~/CC/SWFRecomp-CC; touch $S/again.done
 while true; do hit=0
   while read s o; do grep -qxF "$s $o" $S/again.done && continue
     git fetch -q --no-write-fetch-head origin fanout/$s:refs/remotes/origin/fanout/$s 2>/dev/null

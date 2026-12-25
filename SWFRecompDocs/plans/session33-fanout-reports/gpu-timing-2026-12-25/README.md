@@ -49,3 +49,19 @@ The same machine, driver and movies; five interleaved rounds of 7 s after 4 s. B
 - A picture of the gradient page was taken with the scan off and on (`shot_pages.py`): both draw their 300 shapes.
 - These are CPU times of small test movies. No real game was timed with the scan on, and GPU time was not measured by itself.
 - **The mip numbers of the second window are void:** `mip_static_300` and `mip_dirty_10` show an empty white stage on the real GPU, so they timed nothing.
+
+## Fourth window: three real games, accurate against fast (13:15 to 13:25 PT)
+
+Real GPU (Intel, xe-3lpg), Windows Chrome, the box held for this run alone. Four rounds, the two modes in turn first; "fast" is `HIGH_SCAN=0`, "accurate" `HIGH_SCAN=2`, both from `127386131` (landing 51), `HIGH_SCENE` off. Two builds, not one with a switch.
+Script `game_ab_win.py` with `game_steps.json`, pages from `build_games.sh`, output `window_games.out`. The numbers are the medians of the rounds; CPU time of a frame in ms.
+
+| game | wanted | fast: p50 / p95 / fps / late | accurate: p50 / p95 / fps / late |
+|---|---|---|---|
+| N, playing a level | 120 | 6.4 / 8.2 / 86.6 / 14.5 % | 6.1 / 8.0 / 88.6 / 11.7 % |
+| Snake | 24 | 1.7 / 2.8 / 24.0 / 0 | 2.0 / 3.1 / 24.0 / 0 |
+| Doodle Jump | 20 | 2.1 / 4.2 / 20.0 / 0 | 2.4 / 4.3 / 19.6 / 0 |
+
+- **No game loses frames through accurate mode.** Doodle Jump's 19.6 is 78 to 80 frames counted in 4 s; none came late and the longest gap is the same. By the maintainer's rule (2026-12-25) accurate is then the default.
+- N does not reach its 120 frames per second on this machine **in either mode**. In its rounds accurate had 88.5 to 90.9 and fast 85.9 to 88.1.
+- The screenshots show play in both modes. In the accurate build N's menu lacked the letter "i"; the cause was in the recompiler's glyph outlines and is fixed since (landing 56). It does not touch the timing of the level.
+- **Not measured:** the menu of N, "fast" inside a build that holds both modes against today's build (slot `w6-edge-switch`), and any other machine.
