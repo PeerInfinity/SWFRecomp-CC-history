@@ -1,3 +1,5 @@
+SECOND DELIVERY: interim. Waiting unload handlers are held too; the AddressSanitizer rows and the gate are running. The text below is the first delivery.
+
 # s33 w2-enterframe-goto: a goto inside `onEnterFrame`, and the order after a load
 
 Base: `origin/master` `fb871270` (merged on 2026-12-25). Status: final.

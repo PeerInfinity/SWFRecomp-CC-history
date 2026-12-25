@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two AVM1 probes for a Flash capture (trace, direct, Linux).
+"""AVM1 probes for a Flash capture (trace, direct, Linux).
 
 load_order    enterFrame order after loads into: a createEmptyMovieClip clip (h),
               a clip of the timeline (t), a MovieClipLoader target (m), with a clip
@@ -7,6 +7,11 @@ load_order    enterFrame order after loads into: a createEmptyMovieClip clip (h)
 goto_in_queue h.gotoAndStop(2) on a loaded movie from the first of two root
               DoActions, and from the frame script of a sprite, with a script, an
               onUnload and an attached clip still waiting.
+goto_unloads  gotos forward and back on a loaded movie while removals of the parent's
+              and of its own clips wait for their unload handlers; one handler issues
+              a goto itself.
+load_ticks    the tick in which a loadMovie and a loadClip of one script run, in both
+              orders.
 
 Usage: make_variant_probes.py PROBEDIR OUTDIR
 PROBEDIR = session33-fanout-reports/browser-loaded-clicks (make_mouse_probes.py, avm1asm.py)
@@ -65,3 +70,47 @@ g[8] = (doaction(get('_root') + push('onEnterFrame') + deffunc1('', [], tr('root
 g[9] = doaction(tr('r10') + get('_root') + push('onEnterFrame') + push(UNDEF) + SETMEM)
 g[11] = doaction(tr('end') + STOP)
 save('goto_in_queue', swf(8, defs, g[:12]), child, 14)
+
+import struct  # noqa: E402
+
+
+def place_unload(depth, cid, name):
+    """PlaceObject2 with onClipEvent(unload)."""
+    act = trace_this(' unload event') + b'\0'
+    return tag(26, bytes([0x02 | 0x20 | 0x80]) + struct.pack('<HH', depth, cid) + name.encode() + b'\0'
+               + struct.pack('<HIII', 0, 4, 4, len(act)) + act + struct.pack('<I', 0))
+
+
+def remove(depth):
+    return tag(28, struct.pack('<H', depth))
+
+
+def on_unload(p, more=b''):
+    return get(p) + push('onUnload') + deffunc1('', [], trace_this(' onUnload') + more) + SETMEM
+
+
+goto = lambda n, k: callm(n, 'gotoAndStop', k)
+two = sprite(2, [place(1, 1, 'in')])
+child = swf(8, sprite(1, [b'']) + two, [
+    place_unload(1, 2, 'a') + place(2, 2, 'b') + doaction(trace_this(' c1') + STOP),
+    remove(1) + doaction(trace_this(' c2') + STOP),
+    place_unload(1, 1, 'a') + remove(2) + doaction(trace_this(' c3') + STOP),
+    place(2, 1, 'b') + doaction(trace_this(' c4') + STOP)], w=50, h=50)
+u = [b''] * 20
+u[0] = (place_unload(1, 2, 'x') + place(2, 2, 'y') + doaction(empty('h', 5) + empty('g', 6) + load('h') + load('g')))
+u[4] = doaction(on_unload('y') + on_unload('y.in') + on_unload('h.b') + on_unload('h.b.in') + on_unload('h.a.in'))
+u[5] = remove(1) + remove(2) + doaction(
+    tr('A') + goto('h', 3) + tr('A1') + goto('h', 1) + tr('A2') + on_unload('h.b') + goto('h', 4) + tr('A3')) + doaction(tr('B'))
+u[7] = place(3, 2, 'z') + doaction(on_unload('z', goto('_root.g', 3) + tr('in z')) + on_unload('h') + on_unload('g.b'))
+u[8] = remove(3) + doaction(tr('C') + goto('h', 1) + callm('h', 'removeMovieClip') + goto('g', 2) + tr('C1')) + doaction(tr('D'))
+u[10] = place(3, 2, 'z') + doaction(tr('E') + goto('g', 4) + callm('g', 'unloadMovie') + goto('g', 1) + tr('E1'))
+u[12] = doaction(tr('end') + STOP)
+save('goto_unloads', swf(8, sprite(1, [b'']) + two, u[:13]), child, 16)
+
+both = {'direct': load('t'), 'clip': get('m') + push('child.swf') + push(2) + get('l') + push('loadClip') + CALLM + POP}
+k = [doaction(tr('p%d' % (i + 1))) for i in range(18)]
+k[0] = doaction(empty('t', 5) + empty('m', 6) + push('l') + push(0, 'MovieClipLoader') + NEWOBJ + SETVAR + tr('p1'))
+k[3] = doaction(both['direct'] + both['clip'] + tr('p4'))
+k[9] = doaction(both['clip'] + both['direct'] + tr('p10'))
+k[16] = doaction(tr('end') + STOP)
+save('load_ticks', swf(8, b'', k[:17]), swf(8, b'', [doaction(trace_this(' c1') + STOP)], w=50, h=50), 18)
