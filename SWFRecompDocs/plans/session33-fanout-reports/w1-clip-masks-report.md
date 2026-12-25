@@ -1,3 +1,27 @@
+SECOND DELIVERY (**interim**): scrollRect in `BitmapData.draw()`, and text fields in scrolled clips
+
+## LOCAL ORACLE REQUESTS (second delivery, open)
+
+The movies are in `SWFRecompDocs/plans/session33-fanout-reports/w1-clip-masks-probes/<name>/test.swf`; the generator is `regression/_lib/scroll_rects.py`, whose head explains the cells.
+
+1. FLASH: `avm1_draw_scrollrect_edges`, image, frame 1, one picture (either tool; it shows an opaque bitmap at 1:1). Fractional, scaled, turned and nested crops in `draw()` at LOW, MEDIUM and HIGH.
+2. FLASH: `avm2_draw_scrollrect`, image, frame 1, one picture. The same for AVM2, plus a `Bitmap` with a `scrollRect`.
+3. FLASH: `avm1_scrollrect_text`, image, frame 1, `run_image.py`, once at LOW and once at HIGH. Fields in scrolled clips.
+4. FLASH: `avm1_attached_readback`, trace, frame 1, direct. Only to confirm lead 3, which our side refutes.
+
+## State
+
+- AVM1 `draw()` applies the scrollRect of the drawn clip and of the clips in it, not a parent's. It equals Flash's trace (`wave-3-captures/clip_masks/scrollrect_draw.lnx.txt`) in both build modes.
+- AVM2 `draw()` did not apply it at all. It now follows the same rule; no Flash capture of AVM2 yet.
+- How a crop on a fractional place is rounded and antialiased is a guess until requests 1 and 2 are answered.
+- `w3-draw-text` was not on master, so `origin/fanout/w3-draw-text` (`1f384038`) is merged into this branch.
+- Fields in scrolled clips: not started, waits for request 3.
+- `w1-clip-masks.patch` is still that of the first delivery.
+
+---
+
+The first delivery, as it was:
+
 # w1-clip-masks: crops and masks that Flash applies and we did not
 
 Status: **FINAL**. Measured on `origin/master` `fb871270`, merged into the branch. Both legs were rendered on the same box (lavapipe).
