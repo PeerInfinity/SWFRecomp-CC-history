@@ -38,6 +38,11 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 31 | w3-xml-enumerable, second delivery | `5c11161ae` | **`avm2/xml_property_is_enumerable` fail to pass**; new `avm2_xml_property_queries` passes | none | - |
 | 32 | w3-xml-enumerable, third delivery | `3b98f0ce9` | new `avm2_xml_default_ns_names` passes | none | - |
 | 33 | w3-fill-paints | `fb8712707` | twelve new rows pass; the four new `*_translucent_bitmap_*`: **output_mismatch** (12 lines each, golden = Flash; SECOND asked for) | **`from_shumway/bitmapbuttons` fail to pass** | `pixelbender_dithering` 27 to 26 |
+| 34 | approved goldens (coordinator) | `20a9d325c` | gnash `argstest-v6`, `-v7`, `KeyEventOrder`, `DefineTextTest` to pass | to pass, each with a `flash_fixes` golden: `avm2/loader_events`, `from_shumway/` `MaskTest-2`, `captions`, `hardwrap`, `stylesheet`, `flash_text_TextField`, `visual/filters/` `displacement_map`, `drop_shadow`, `blur` `_scales_with_screen`, `visual/fonts/` `device-font`, `font_lookup_as3` | - |
+| 35 | w1-clip-masks | `2ed752dc9` | six new rows pass | the six, new, pass (goldens Flash LNX; `avm1_scrollrect_made_clips` confirmed by a capture of 2026-12-25) | see its report |
+| 36 | w3-morph-scan, second delivery | `71ee370c3` | `avm2_morph` stays pass with Flash's trace | nine morph fixtures get a picture, new, pass | `avm1_child_shapes_low` 294 to 222, `avm2_child_shapes_low` 117 to 45 |
+| 37 | w3-draw-text | `3646b3cf2` | **`regression/avm1_draw_blend_modes` fail to pass**; new `avm1_draw_text`, `avm2_draw_text` pass | the two new ones pass | `away3d_advanced_shallow_water_demo` 3,082 to 2,547 |
+| 38 | w2-loaded-spawn | `e56e29afd` | new `avm1_loaded_movie_spawn` passes | none | - |
 
 **Not landed yet:** `w1-avm2-ops` (delivered; no status moves expected). Its open point: clang does up to 12 % more work for the generated code. Time the browser build and the frame on a real GPU before deciding on the inline `add`.
 

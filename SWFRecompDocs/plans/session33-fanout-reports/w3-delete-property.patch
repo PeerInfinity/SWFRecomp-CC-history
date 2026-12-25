@@ -1,0 +1,2107 @@
+diff --git a/SWFModernRuntime/include/actionmodern/object.h b/SWFModernRuntime/include/actionmodern/object.h
+index dabfc90f..7e1ab74c 100644
+--- a/SWFModernRuntime/include/actionmodern/object.h
++++ b/SWFModernRuntime/include/actionmodern/object.h
+@@ -80,7 +80,10 @@ typedef struct ASObject
+ {
+ 	u32 refcount;           // Reference count (starts at 1 on allocation)
+ 	u32 num_properties;     // Number of properties allocated
+-	u32 num_used;           // Number of properties actually used
++	u32 num_live;           // Number of properties
++	u32 num_slots;          // Slots of properties[] in use: the properties, in insertion
++	                        // order, and the holes that deletes left between them.
++	                        // Walk with propNext / propPrev, which pass over the holes.
+ 	ASProperty* properties; // Dynamic array of properties
+ 
+ 	// Optional open-addressing name_hash->slot index, built lazily once an
+@@ -135,6 +138,48 @@ struct ASProperty
+ 	                        // creates a new zeroed slot and therefore a fresh counter.
+ };
+ 
++/**
++ * Holes
++ *
++ * deleteProperty leaves a hole in a large object instead of moving every later
++ * property down, so a delete costs the same whatever the size. A hole has no name.
++ * The last slot in use is never a hole. setProperty closes the holes when the array
++ * is full, at the point where it may move the properties anyway. A delete in a small
++ * object (PROP_HOLE_MIN_SLOTS in object.c) still closes the gap at once.
++ *
++ * Every walk has this form, or the same with propPrev from num_slots:
++ *     for (u32 i = propNext(o, 0); i < o->num_slots; i = propNext(o, i + 1))
++ *
++ * -DSWF_PROP_HOLES_VERIFY=1 or =2 tests the walks: every new property gets a hole in
++ * front of it, in every object, and a hole holds a name that cannot be read. With =2
++ * the holes are closed as usual, with =1 never.
++ */
++#ifdef SWF_PROP_HOLES_VERIFY
++#define PROP_HOLE_NAME ((char*)(uintptr_t)0xDEAD000000000000ull)
++#else
++#define PROP_HOLE_NAME ((char*)0)
++#endif
++
++static inline int propIsHole(const ASObject* obj, u32 i)
++{
++	return obj->properties[i].name == PROP_HOLE_NAME;
++}
++
++// The first property at slot i or after it; num_slots (or i, if larger) if there is none.
++static inline u32 propNext(const ASObject* obj, u32 i)
++{
++	while (i < obj->num_slots && propIsHole(obj, i)) i++;
++	return i;
++}
++
++// The last property before slot i; -1 if there is none.
++static inline s32 propPrev(const ASObject* obj, u32 i)
++{
++	if (i > obj->num_slots) i = obj->num_slots;
++	while (i > 0 && propIsHole(obj, i - 1)) i--;
++	return (s32)i - 1;
++}
++
+ /**
+  * Global Objects
+  *
+@@ -241,6 +286,9 @@ ASProperty* findPropertyRaw(ASObject* obj, const char* name, u32 name_length);
+ // in obj->properties[] outside object.c (no-op if the object has no index).
+ void objectRehashIndex(ASObject* obj);
+ 
++// Close the holes, for code that moves the properties itself. Moves them.
++void objectCloseHoles(ASObject* obj);
++
+ // Check if a property with given flash_flags is hidden at the current SWF version
+ int isPropertyHiddenAtVersion(u16 flash_flags);
+ 
+diff --git a/SWFModernRuntime/include/avm2/avm2_object.h b/SWFModernRuntime/include/avm2/avm2_object.h
+index b817972e..2a2244ac 100644
+--- a/SWFModernRuntime/include/avm2/avm2_object.h
++++ b/SWFModernRuntime/include/avm2/avm2_object.h
+@@ -40,6 +40,7 @@ typedef struct Avm2DynProp
+ 	// enumeration cursor survives deletion, mirroring Ruffle's
+ 	// dynamic_map.rs stable bucket indices (dictionary_iter_modify).
+ 	uint8_t dead;
++	uint32_t hash;  // of the key, once the entry is in a dyn_index (in the padding)
+ 	// Dictionary object-space key (identity, no namespace). When set, the
+ 	// entry lives in "object space" (Ruffle dictionary_object.rs) and
+ 	// `name` is unused; string finders skip it. Interleaved in the same
+@@ -137,7 +138,15 @@ struct Avm2Object
+ 
+ 	// AVM2_OBJ_CLASS payload.
+ 	Avm2Class* class_ref;
++
++	// Where an entry of a long dyn_props list is (avm2_object.c, "Index of the dynamic
++	// properties"); NULL if there is no index, AVM2_DYN_NO_INDEX if there may be none.
++	struct Avm2DynIndex* dyn_index;
+ };
++#define AVM2_DYN_NO_INDEX ((struct Avm2DynIndex*) (uintptr_t) 1)
++
++// Must be called when entries of dyn_props are freed.
++void avm2_object_drop_dyn_index(Avm2Object* obj);
+ 
+ // Array storage (Ruffle array.rs ArrayStorage): a dense region with holes
+ // plus a sorted sparse overflow list for far indices (a[4294967294] must
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index cfc1eb89..9cdf5caa 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -5925,7 +5925,7 @@ static ActionVar builtin_object_isPropertyEnumerable(SWFAppContext* app_context,
+ 		if (prop_name != NULL && !avm1XmlOwnSlotIsNative(obj, prop_name, prop_name_len))
+ 		{
+ 			// Check own properties only (not prototype chain)
+-			for (u32 i = 0; i < obj->num_used; i++)
++			for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1))
+ 			{
+ 				if (obj->properties[i].name_length == prop_name_len &&
+ 				    strncmp(obj->properties[i].name, prop_name, prop_name_len) == 0)
+@@ -6137,7 +6137,7 @@ static ActionVar builtin_object_unwatch(SWFAppContext* app_context, ActionVar* a
+ 	// (installed via addProperty) cannot be unwatched — unwatch returns
+ 	// false and leaves the watcher in place. Object.as:846.
+ 	if (obj != NULL) {
+-		for (u32 i = 0; i < obj->num_used; i++) {
++		for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1)) {
+ 			if (obj->properties[i].name_length == prop_name_len &&
+ 			    strncmp(obj->properties[i].name, prop_name, prop_name_len) == 0) {
+ 				if (obj->properties[i].getter != NULL || obj->properties[i].setter != NULL)
+@@ -6155,7 +6155,7 @@ static ActionVar builtin_object_unwatch(SWFAppContext* app_context, ActionVar* a
+ 	else {
+ 		extern ASObject* global_object;
+ 		if (global_object != NULL) {
+-			for (u32 i = 0; i < global_object->num_used; i++) {
++			for (u32 i = propNext(global_object, 0); i < global_object->num_slots; i = propNext(global_object, i + 1)) {
+ 				if (global_object->properties[i].name_length == prop_name_len &&
+ 				    strncmp(global_object->properties[i].name, prop_name, prop_name_len) == 0) {
+ 					if (global_object->properties[i].getter != NULL ||
+@@ -6263,7 +6263,7 @@ static ActionVar builtin_object_addProperty(SWFAppContext* app_context, ActionVa
+ 
+ 	// Find or create property on the target object
+ 	ASProperty* prop = NULL;
+-	for (u32 i = 0; i < obj->num_used; i++) {
++	for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1)) {
+ 		if (obj->properties[i].name_length == prop_name_len &&
+ 		    strncmp(obj->properties[i].name, prop_name, prop_name_len) == 0) {
+ 			prop = &obj->properties[i];
+@@ -6276,7 +6276,7 @@ static ActionVar builtin_object_addProperty(SWFAppContext* app_context, ActionVa
+ 		ActionVar marker = {0};
+ 		marker.type = ACTION_STACK_VALUE_UNDEFINED;
+ 		setProperty(app_context, obj, prop_name, prop_name_len, &marker);
+-		for (u32 i = 0; i < obj->num_used; i++) {
++		for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1)) {
+ 			if (obj->properties[i].name_length == prop_name_len &&
+ 			    strncmp(obj->properties[i].name, prop_name, prop_name_len) == 0) {
+ 				prop = &obj->properties[i];
+@@ -6866,7 +6866,7 @@ static ActionVar actionASSetPropFlags_func2(SWFAppContext* app_context, ActionVa
+ 
+ 	int apply_all = (args[1].type == ACTION_STACK_VALUE_NULL);
+ 	if (apply_all) {
+-		for (u32 i = 0; i < obj->num_used; i++) {
++		for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1)) {
+ 			obj->properties[i].flags = (obj->properties[i].flags | ecma_set) & ~ecma_clear;
+ 			obj->properties[i].flash_flags = (u16)((obj->properties[i].flash_flags & ~clear_flags) | set_flags);
+ 		}
+@@ -6895,7 +6895,7 @@ static ActionVar actionASSetPropFlags_func2(SWFAppContext* app_context, ActionVa
+ 				}
+ 				if (name_str != NULL && name_len > 0) {
+ 					int found = 0;
+-					for (u32 i = 0; i < obj->num_used; i++) {
++					for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1)) {
+ 						if (obj->properties[i].name_length == name_len && strncmp(obj->properties[i].name, name_str, name_len) == 0) {
+ 							obj->properties[i].flags = (obj->properties[i].flags | ecma_set) & ~ecma_clear;
+ 							obj->properties[i].flash_flags = (u16)((obj->properties[i].flash_flags & ~clear_flags) | set_flags);
+@@ -6911,8 +6911,8 @@ static ActionVar actionASSetPropFlags_func2(SWFAppContext* app_context, ActionVa
+ 						ActionVar undef = {0};
+ 						undef.type = ACTION_STACK_VALUE_UNDEFINED;
+ 						setProperty(app_context, obj, name_str, name_len, &undef);
+-						if (obj->num_used > 0) {
+-							ASProperty* p = &obj->properties[obj->num_used - 1];
++						if (obj->num_live > 0) {
++							ASProperty* p = &obj->properties[obj->num_slots - 1];
+ 							p->flags = (p->flags | ecma_set) & ~ecma_clear;
+ 							p->flash_flags = (u16)((p->flash_flags & ~clear_flags) | set_flags);
+ 						}
+@@ -6945,7 +6945,7 @@ static ActionVar actionASSetPropFlags_func2(SWFAppContext* app_context, ActionVa
+ 				while (tlen > 0 && (token[tlen-1] == ' ' || token[tlen-1] == '\t')) tlen--;
+ 				if (tlen > 0) {
+ 					int found = 0;
+-					for (u32 i = 0; i < obj->num_used; i++) {
++					for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1)) {
+ 						if (obj->properties[i].name_length == tlen && strncmp(obj->properties[i].name, token, tlen) == 0) {
+ 							obj->properties[i].flags = (obj->properties[i].flags | ecma_set) & ~ecma_clear;
+ 							obj->properties[i].flash_flags = (u16)((obj->properties[i].flash_flags & ~clear_flags) | set_flags);
+@@ -6959,8 +6959,8 @@ static ActionVar actionASSetPropFlags_func2(SWFAppContext* app_context, ActionVa
+ 						ActionVar undef = {0};
+ 						undef.type = ACTION_STACK_VALUE_UNDEFINED;
+ 						setProperty(app_context, obj, token, tlen, &undef);
+-						if (obj->num_used > 0) {
+-							ASProperty* p = &obj->properties[obj->num_used - 1];
++						if (obj->num_live > 0) {
++							ASProperty* p = &obj->properties[obj->num_slots - 1];
+ 							p->flags = (p->flags | ecma_set) & ~ecma_clear;
+ 							p->flash_flags = (u16)((p->flash_flags & ~clear_flags) | set_flags);
+ 						}
+@@ -7306,7 +7306,7 @@ static int ei_objectToXML_buf(SWFAppContext* app_context, ActionVar* val, char*
+ 		while (cur != NULL && depth < 100 && n < EI_MAX_NAMES) {
+ 			depth++;
+ 			int hide_mask = avm1EnumHideMask(cur);
+-			for (u32 i = 0; i < cur->num_used && n < EI_MAX_NAMES; i++) {
++			for (u32 i = propNext(cur, 0); i < cur->num_slots && n < EI_MAX_NAMES; i = propNext(cur, i + 1)) {
+ 				const char* pn = cur->properties[i].name;
+ 				u32 pl = cur->properties[i].name_length;
+ 				if (pn == NULL || (uintptr_t)pn < 4096) continue;
+@@ -7344,7 +7344,7 @@ static int ei_objectToXML_buf(SWFAppContext* app_context, ActionVar* val, char*
+ 		ASObject* obj = (ASObject*) val->data.numeric_value;
+ 		if (obj) {
+ 			// Enumerate own properties in reverse (for-in order)
+-			for (int i = (int)obj->num_used - 1; i >= 0 && pos < buf_size - 200; i--) {
++			for (int i = propPrev(obj, obj->num_slots); i >= 0 && pos < buf_size - 200; i = propPrev(obj, i)) {
+ 				if (!(obj->properties[i].flags & PROPERTY_FLAG_ENUMERABLE)) continue;
+ 				const char* pn = obj->properties[i].name;
+ 				u32 pn_len = obj->properties[i].name_length;
+@@ -9950,7 +9950,7 @@ static ActionVar builtin_assetnativeaccessor(SWFAppContext* app_context, ActionV
+ 				// Clear any existing virtual getter/setter on the own property
+ 				// so plain reads return the new value.
+ 				ASProperty* existing = NULL;
+-				for (u32 ip = 0; ip < target->num_used; ip++) {
++				for (u32 ip = propNext(target, 0); ip < target->num_slots; ip = propNext(target, ip + 1)) {
+ 					if (target->properties[ip].name_length == (u32)n &&
+ 					    strncmp(target->properties[ip].name, name_buf, (u32)n) == 0) {
+ 						existing = &target->properties[ip];
+@@ -11067,7 +11067,7 @@ static ASObject* getObjectPrototype(SWFAppContext* app_context)
+ 		}
+ 
+ 		// Mark all built-in Object.prototype properties as non-enumerable (DontEnum)
+-		for (u32 i = 0; i < g_object_prototype->num_used; i++)
++		for (u32 i = propNext(g_object_prototype, 0); i < g_object_prototype->num_slots; i = propNext(g_object_prototype, i + 1))
+ 			g_object_prototype->properties[i].flags &= ~PROPERTY_FLAG_ENUMERABLE;
+ 
+ 		// Mark SWF6+ methods with flash_flags for version-based hiding.
+@@ -11079,7 +11079,7 @@ static ASObject* getObjectPrototype(SWFAppContext* app_context)
+ 		};
+ 		for (int m = 0; m < 6; m++) {
+ 			u32 mlen = (u32)strlen(swf6_methods[m]);
+-			for (u32 i = 0; i < g_object_prototype->num_used; i++) {
++			for (u32 i = propNext(g_object_prototype, 0); i < g_object_prototype->num_slots; i = propNext(g_object_prototype, i + 1)) {
+ 				if (g_object_prototype->properties[i].name_length == mlen &&
+ 				    memcmp(g_object_prototype->properties[i].name, swf6_methods[m], mlen) == 0) {
+ 					g_object_prototype->properties[i].flash_flags = 0x0080;
+@@ -11106,7 +11106,7 @@ void setObjectProto(SWFAppContext* app_context, ASObject* obj)
+ // Used for singleton globals (Accessibility, Key, Math, Mouse, Selection, etc.)
+ void makeProtoReadOnly(ASObject* obj)
+ {
+-	for (u32 i = 0; i < obj->num_used; i++) {
++	for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1)) {
+ 		if (obj->properties[i].name_length == 9 && strncmp(obj->properties[i].name, "__proto__", 9) == 0) {
+ 			obj->properties[i].flags = 0; // no ENUMERABLE, no WRITABLE, no CONFIGURABLE
+ 			break;
+@@ -11132,7 +11132,7 @@ static void setObjectProtoEnum(SWFAppContext* app_context, ASObject* obj)
+ static void fixBuiltinPrototypeFlags(ASObject* proto)
+ {
+ 	if (proto == NULL) return;
+-	for (u32 i = 0; i < proto->num_used; i++)
++	for (u32 i = propNext(proto, 0); i < proto->num_slots; i = propNext(proto, i + 1))
+ 	{
+ 		if ((proto->properties[i].name_length == 9 &&
+ 		     strncmp(proto->properties[i].name, "__proto__", 9) == 0) ||
+@@ -11169,15 +11169,17 @@ static void ensureBuiltinPrototypeProps(SWFAppContext* app_context, ASObject* pr
+ 			int proto_idx = -1;
+ 			ActionVar saved_proto = {0};
+ 			u8 saved_flags = 0;
+-			for (u32 i = 0; i < proto->num_used; i++) {
++			objectCloseHoles(proto);
++			for (u32 i = 0; i < proto->num_slots; i++) {
+ 				if (proto->properties[i].name_length == 9 &&
+ 				    strncmp(proto->properties[i].name, "__proto__", 9) == 0) {
+ 					proto_idx = (int)i;
+ 					saved_proto = proto->properties[i].value;
+ 					saved_flags = proto->properties[i].flags;
+-					for (u32 j = i; j + 1 < proto->num_used; j++)
++					for (u32 j = i; j + 1 < proto->num_slots; j++)
+ 						proto->properties[j] = proto->properties[j + 1];
+-					proto->num_used--;
++					proto->num_slots--;
++					proto->num_live--;
+ 					break;
+ 				}
+ 			}
+@@ -14858,7 +14860,7 @@ static void setAddProperty(SWFAppContext* app_context, ASObject* obj, const char
+ 	ActionVar marker = {0};
+ 	marker.type = ACTION_STACK_VALUE_UNDEFINED;
+ 	setProperty(app_context, obj, name, nlen, &marker);
+-	for (u32 i = 0; i < obj->num_used; i++)
++	for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1))
+ 	{
+ 		if (obj->properties[i].name_length == nlen &&
+ 		    strncmp(obj->properties[i].name, name, nlen) == 0)
+@@ -14877,7 +14879,7 @@ static void setAddPropertyWithFlags(SWFAppContext* app_context, ASObject* obj, c
+ 	ActionVar marker = {0};
+ 	marker.type = ACTION_STACK_VALUE_UNDEFINED;
+ 	setPropertyWithFlags(app_context, obj, name, nlen, &marker, flags);
+-	for (u32 i = 0; i < obj->num_used; i++)
++	for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1))
+ 	{
+ 		if (obj->properties[i].name_length == nlen &&
+ 		    strncmp(obj->properties[i].name, name, nlen) == 0)
+@@ -19717,15 +19719,15 @@ static void initMovieClipPrototype(SWFAppContext* app_context)
+ 		// Apply version gating via flash_flags.
+ 		for (int vi = 0; mc_swf6_methods[vi] != NULL; vi++) {
+ 			if (strcmp(mc_methods[i].name, mc_swf6_methods[vi]) == 0) {
+-				if (proto->num_used > 0)
+-					proto->properties[proto->num_used - 1].flash_flags = 0x0080;
++				if (proto->num_live > 0)
++					proto->properties[proto->num_slots - 1].flash_flags = 0x0080;
+ 				break;
+ 			}
+ 		}
+ 		for (int vi = 0; mc_swf7_methods[vi] != NULL; vi++) {
+ 			if (strcmp(mc_methods[i].name, mc_swf7_methods[vi]) == 0) {
+-				if (proto->num_used > 0)
+-					proto->properties[proto->num_used - 1].flash_flags = 0x0400;
++				if (proto->num_live > 0)
++					proto->properties[proto->num_slots - 1].flash_flags = 0x0400;
+ 				break;
+ 			}
+ 		}
+@@ -19813,7 +19815,7 @@ static void initMovieClipPrototype(SWFAppContext* app_context)
+ 	// (core/src/avm1/globals/movie_clip.rs:67); a regular MC's `for-in` should
+ 	// not yield `enabled`. Button.prototype.enabled remains enumerable
+ 	// separately (initButtonStubPrototype above).
+-	for (u32 i = 0; i < proto->num_used; i++)
++	for (u32 i = propNext(proto, 0); i < proto->num_slots; i = propNext(proto, i + 1))
+ 	{
+ 		proto->properties[i].flags &= ~PROPERTY_FLAG_ENUMERABLE;
+ 	}
+@@ -19949,7 +19951,7 @@ static ActionVar builtin_tf_getFontList(SWFAppContext* app_context, ActionVar* a
+ static int isTextFieldInstance(ASObject* obj) {
+ 	if (!g_textfield_constructor_init || g_textfield_constructor.prototype_obj == NULL) return 0;
+ 	// Safety: skip corrupt objects (NULL properties or unreasonable size)
+-	if (obj->properties == NULL || obj->num_used > 4096) return 0;
++	if (obj->properties == NULL || obj->num_live > 4096) return 0;
+ 	ActionVar* proto_var = getProperty(obj, "__proto__", 9);
+ 	if (proto_var == NULL || proto_var->type != ACTION_STACK_VALUE_OBJECT) return 0;
+ 	return isBuiltinProto((ASObject*)proto_var->data.numeric_value, &g_textfield_constructor);
+@@ -20195,7 +20197,7 @@ static void initTextFieldPrototype(SWFAppContext* app_context)
+ 	}
+ 
+ 	// Mark method properties and __proto__ as DontEnum
+-	for (u32 i = 0; i < proto->num_used; i++)
++	for (u32 i = propNext(proto, 0); i < proto->num_slots; i = propNext(proto, i + 1))
+ 	{
+ 		const char* pname = proto->properties[i].name;
+ 		if (strcmp(pname, "__proto__") == 0 ||
+@@ -20250,7 +20252,7 @@ static void initTextFieldPrototype(SWFAppContext* app_context)
+ 	gfl_val.type = ACTION_STACK_VALUE_FUNCTION;
+ 	VAL(u64, &gfl_val.data.numeric_value) = (u64)&g_tf_getFontList_func;
+ 	setProperty(app_context, g_textfield_constructor.own_props, "getFontList", 11, &gfl_val);
+-	for (u32 i = 0; i < g_textfield_constructor.own_props->num_used; i++) {
++	for (u32 i = propNext(g_textfield_constructor.own_props, 0); i < g_textfield_constructor.own_props->num_slots; i = propNext(g_textfield_constructor.own_props, i + 1)) {
+ 		if (strcmp(g_textfield_constructor.own_props->properties[i].name, "getFontList") == 0) {
+ 			g_textfield_constructor.own_props->properties[i].flags &= ~PROPERTY_FLAG_ENUMERABLE;
+ 			break;
+@@ -20335,7 +20337,7 @@ static void tfCallGlobalCtorOnField(SWFAppContext* app_context, MovieClip* field
+ 		proto_val.type = ACTION_STACK_VALUE_OBJECT;
+ 		proto_val.data.numeric_value = (u64)(uintptr_t) f->prototype_obj;
+ 		setProperty(app_context, props, "__proto__", 9, &proto_val);
+-		for (u32 pi = 0; pi < props->num_used; pi++) {
++		for (u32 pi = propNext(props, 0); pi < props->num_slots; pi = propNext(props, pi + 1)) {
+ 			if (props->properties[pi].name != NULL && strcmp(props->properties[pi].name, "__proto__") == 0) {
+ 				props->properties[pi].flags &= ~PROPERTY_FLAG_ENUMERABLE;
+ 				break;
+@@ -20449,7 +20451,7 @@ static ASObject* createBlankTextFormat(SWFAppContext* app_context) {
+ 		pv.type = ACTION_STACK_VALUE_OBJECT;
+ 		pv.data.numeric_value = (u64)g_textformat_constructor.prototype_obj;
+ 		setProperty(app_context, tf, "__proto__", 9, &pv);
+-		for (u32 i = 0; i < tf->num_used; i++) {
++		for (u32 i = propNext(tf, 0); i < tf->num_slots; i = propNext(tf, i + 1)) {
+ 			if (strcmp(tf->properties[i].name, "__proto__") == 0) {
+ 				tf->properties[i].flags &= ~PROPERTY_FLAG_ENUMERABLE;
+ 				break;
+@@ -20950,8 +20952,8 @@ static ActionVar stylesheetSetStyle(SWFAppContext* app_context, ActionVar* args,
+ 	if (value->type == ACTION_STACK_VALUE_OBJECT && value->data.numeric_value != 0) {
+ 		// Shallow clone the CSS object for _css storage
+ 		ASObject* orig = (ASObject*)value->data.numeric_value;
+-		ASObject* clone = allocObject(app_context, orig->num_used + 4);
+-		for (u32 ci = 0; ci < orig->num_used; ci++) {
++		ASObject* clone = allocObject(app_context, orig->num_live + 4);
++		for (u32 ci = propNext(orig, 0); ci < orig->num_slots; ci = propNext(orig, ci + 1)) {
+ 			ASProperty* sp = &orig->properties[ci];
+ 			setPropertyWithFlags(app_context, clone, sp->name, sp->name_length, &sp->value, sp->flags);
+ 		}
+@@ -21021,11 +21023,11 @@ static ActionVar stylesheetGetStyleNames(SWFAppContext* app_context, ActionVar*
+ 	ASObject* css_obj = (ASObject*)css_var->data.numeric_value;
+ 
+ 	// Create an array with all selector names
+-	ASObject* arr = allocObject(app_context, css_obj->num_used + 4);
++	ASObject* arr = allocObject(app_context, css_obj->num_live + 4);
+ 	arr->native_type = NATIVE_ARRAY;
+ 	setObjectProto(app_context, arr);
+ 	u32 idx = 0;
+-	for (u32 i = 0; i < css_obj->num_used; i++) {
++	for (u32 i = propNext(css_obj, 0); i < css_obj->num_slots; i = propNext(css_obj, i + 1)) {
+ 		if (css_obj->properties[i].name[0] == '\0') continue;
+ 		if (strcmp(css_obj->properties[i].name, "__proto__") == 0) continue;
+ 		char idx_str[12];
+@@ -21365,7 +21367,7 @@ static void initStyleSheetPrototype(SWFAppContext* app_context) {
+ 	registerGeomMethod(&g_ss_methods[7], "parse",         (Function2Ptr)stylesheetParseCSS,      app_context, g_stylesheet_prototype);
+ 
+ 	// Set flags to DONT_ENUM | DONT_DELETE | READ_ONLY (= 0, no flags set)
+-	for (u32 i = 0; i < g_stylesheet_prototype->num_used; i++) {
++	for (u32 i = propNext(g_stylesheet_prototype, 0); i < g_stylesheet_prototype->num_slots; i = propNext(g_stylesheet_prototype, i + 1)) {
+ 		char* pname = g_stylesheet_prototype->properties[i].name;
+ 		if (strcmp(pname, "__proto__") == 0) {
+ 			g_stylesheet_prototype->properties[i].flags &= ~PROPERTY_FLAG_ENUMERABLE;
+@@ -23634,7 +23636,7 @@ static void xml_parse_into(SWFAppContext* app_context, ASObject* doc, const char
+ 							if (a_prop == NULL || a_prop->type != ACTION_STACK_VALUE_OBJECT) continue;
+ 							ASObject* aobj = (ASObject*) a_prop->data.numeric_value;
+ 							if (aobj == NULL) continue;
+-							for (u32 i = 0; i < aobj->num_used && !resolved; i++) {
++							for (u32 i = propNext(aobj, 0); i < aobj->num_slots && !resolved; i = propNext(aobj, i + 1)) {
+ 								const char* aname = aobj->properties[i].name;
+ 								if (strncmp(aname, "xmlns", 5) != 0) continue;
+ 								if (aobj->properties[i].value.type != ACTION_STACK_VALUE_STRING) continue;
+@@ -23869,16 +23871,16 @@ static void xml_serialize_attrs(SWFAppContext* app_context, ASObject* node, XmlB
+ 	ActionVar* attrs_prop = getProperty(node, "attributes", 10);
+ 	if (attrs_prop == NULL || attrs_prop->type != ACTION_STACK_VALUE_OBJECT) return;
+ 	ASObject* attrs = (ASObject*) attrs_prop->data.numeric_value;
+-	if (attrs == NULL || attrs->num_used == 0) return;
++	if (attrs == NULL || attrs->num_live == 0) return;
+ 
+ 	// Snapshot first: a toString called below may add or delete attributes.
+-	u32 count = attrs->num_used;
++	u32 count = attrs->num_slots;
+ 	ActionVar* values = (ActionVar*) malloc(sizeof(ActionVar) * count);
+ 	char** names = (char**) calloc(count, sizeof(char*));
+ 	if (values != NULL && names != NULL) {
+ 		for (u32 i = 0; i < count; i++) {
+ 			const char* name = attrs->properties[i].name;
+-			if (name == NULL || name[0] == '\0' || strcmp(name, "__proto__") == 0) continue;
++			if (propIsHole(attrs, i) || name == NULL || name[0] == '\0' || strcmp(name, "__proto__") == 0) continue;
+ 			names[i] = strdup(name);
+ 			values[i] = attrs->properties[i].value;
+ 		}
+@@ -24241,7 +24243,7 @@ static ActionVar builtin_xml_cloneNode(SWFAppContext* app_context, ActionVar* ar
+ 		if (sa && dst_attrs && dst_attrs->type == ACTION_STACK_VALUE_OBJECT) {
+ 			ASObject* da = (ASObject*) dst_attrs->data.numeric_value;
+ 			if (da) {
+-				for (u32 i = 0; i < sa->num_used; i++) {
++				for (u32 i = propNext(sa, 0); i < sa->num_slots; i = propNext(sa, i + 1)) {
+ 					if (sa->properties[i].name[0] == '\0') continue;
+ 					if (strcmp(sa->properties[i].name, "__proto__") == 0) continue;
+ 					setProperty(app_context, da, sa->properties[i].name,
+@@ -24303,7 +24305,7 @@ static ActionVar builtin_xml_getNamespaceForPrefix(SWFAppContext* app_context, A
+ 		if (attrs_prop && attrs_prop->type == ACTION_STACK_VALUE_OBJECT) {
+ 			ASObject* attrs = (ASObject*) attrs_prop->data.numeric_value;
+ 			if (attrs) {
+-				for (u32 i = 0; i < attrs->num_used; i++) {
++				for (u32 i = propNext(attrs, 0); i < attrs->num_slots; i = propNext(attrs, i + 1)) {
+ 					const char* aname = attrs->properties[i].name;
+ 					if (strncmp(aname, "xmlns", 5) != 0) continue;
+ 					if (attrs->properties[i].value.type != ACTION_STACK_VALUE_STRING) continue;
+@@ -24350,7 +24352,7 @@ static ActionVar builtin_xml_getPrefixForNamespace(SWFAppContext* app_context, A
+ 		if (attrs_prop && attrs_prop->type == ACTION_STACK_VALUE_OBJECT) {
+ 			ASObject* attrs = (ASObject*) attrs_prop->data.numeric_value;
+ 			if (attrs) {
+-				for (u32 i = 0; i < attrs->num_used; i++) {
++				for (u32 i = propNext(attrs, 0); i < attrs->num_slots; i = propNext(attrs, i + 1)) {
+ 					const char* aname = attrs->properties[i].name;
+ 					if (strncmp(aname, "xmlns", 5) != 0) continue;
+ 					if (attrs->properties[i].value.type != ACTION_STACK_VALUE_STRING) continue;
+@@ -32736,12 +32738,10 @@ void actionFirePendingUnloads(SWFAppContext* app_context)
+ // Recursively rebuild target paths of all descendants of `mc` after `mc->target`
+ // changed (e.g. via `mc._name = "newname"` or tagSetInstanceName). Each direct
+ // child gets `mc->target + "/" + child->name`; recurse into grandchildren.
+-// Walks child_mc_cache linearly per recursion level — O(N * depth) but N is
+-// bounded by MAX_CHILD_MOVIECLIPS (128) and depths are typically small.
+ static void propagateTargetToDescendants(MovieClip* mc)
+ {
+ 	if (mc == NULL) return;
+-	for (int i = 0; i < child_mc_count; i++) {
++	for (int i = clipChildNext(mc, -1); i >= 0; i = clipChildNext(mc, i)) {
+ 		MovieClip* child = child_mc_cache[i];
+ 		if (child == NULL) continue;
+ 		if (child->parent != mc) continue;
+@@ -33326,7 +33326,7 @@ static ASObject* g_tf_parse_css_styles = NULL;
+ static void tf_css_apply(TFRun* f, const char* sel, u32 sel_len) {
+ 	ASObject* so = g_tf_parse_css_styles;
+ 	if (so == NULL || sel_len == 0) return;
+-	for (u32 pi = 0; pi < so->num_used; pi++) {
++	for (u32 pi = propNext(so, 0); pi < so->num_slots; pi = propNext(so, pi + 1)) {
+ 		ASProperty* p = &so->properties[pi];
+ 		if (p->name_length != sel_len || strncasecmp(p->name, sel, sel_len) != 0) continue;
+ 		if (p->value.type != ACTION_STACK_VALUE_OBJECT || p->value.data.numeric_value == 0) return;
+@@ -35819,7 +35819,7 @@ static void ng_syncTextToVar(SWFAppContext* app_context, MovieClip* mc, ActionVa
+ 	int writable_ok = 1;
+ 	{
+ 		ASObject* _bp = (ASObject*) binding_mc->dynamic_props;
+-		for (u32 _i = 0; _i < _bp->num_used; _i++) {
++		for (u32 _i = propNext(_bp, 0); _i < _bp->num_slots; _i = propNext(_bp, _i + 1)) {
+ 			if (_bp->properties[_i].name == NULL) continue;
+ 			if (_bp->properties[_i].name_length == var_name_simple_len &&
+ 			    strncmp(_bp->properties[_i].name, var_name, var_name_simple_len) == 0) {
+@@ -36793,7 +36793,7 @@ static u32 tf_styled_runs_from_html(SWFAppContext* app_context, MovieClip* mc,
+ 					#define APPLY_STYLE(_selector, _sel_len) do { \
+ 						if (styles_obj != NULL) { \
+ 							ASObject* _so = styles_obj; \
+-							for (u32 _pi = 0; _pi < _so->num_used; _pi++) { \
++							for (u32 _pi = propNext(_so, 0); _pi < _so->num_slots; _pi = propNext(_so, _pi + 1)) { \
+ 								ASProperty* _p = &_so->properties[_pi]; \
+ 								if (_p->name_length == (u32)(_sel_len) && \
+ 								    strncasecmp(_p->name, (_selector), (size_t)(_sel_len)) == 0 && \
+@@ -43752,7 +43752,7 @@ static int enum_varmap_callback(const void *key, size_t ksize, uintptr_t value,
+ 	extern MovieClip root_movieclip;
+ 	if (root_movieclip.dynamic_props != NULL) {
+ 		ASObject* _rdp = (ASObject*) root_movieclip.dynamic_props;
+-		for (u32 _vi = 0; _vi < _rdp->num_used; _vi++) {
++		for (u32 _vi = propNext(_rdp, 0); _vi < _rdp->num_slots; _vi = propNext(_rdp, _vi + 1)) {
+ 			if (_rdp->properties[_vi].name_length == (u32)ksize &&
+ 			    memcmp(_rdp->properties[_vi].name, key, ksize) == 0) {
+ 				if (!(_rdp->properties[_vi].flags & PROPERTY_FLAG_ENUMERABLE))
+@@ -44007,9 +44007,9 @@ void actionEnumerate(SWFAppContext* app_context, char* str_buffer)
+ 				PUSH_STR(idx_buf, len);
+ 			}
+ 			// Push non-index properties
+-			if (arr->props != NULL && arr->props->num_used > 0)
++			if (arr->props != NULL && arr->props->num_live > 0)
+ 			{
+-				for (u32 i = 0; i < arr->props->num_used; i++)
++				for (u32 i = propNext(arr->props, 0); i < arr->props->num_slots; i = propNext(arr->props, i + 1))
+ 				{
+ 					const char* pn = arr->props->properties[i].name;
+ 					u32 pn_len = arr->props->properties[i].name_length;
+@@ -44060,7 +44060,7 @@ void actionEnumerate(SWFAppContext* app_context, char* str_buffer)
+ 		chain_depth++;
+ 		int _hide_mask = (mc == NULL) ? avm1EnumHideMask(current_obj) : 0;
+ 
+-		for (u32 i = 0; i < current_obj->num_used; i++)
++		for (u32 i = propNext(current_obj, 0); i < current_obj->num_slots; i = propNext(current_obj, i + 1))
+ 		{
+ 			const char* prop_name = current_obj->properties[i].name;
+ 			u32 prop_name_len = current_obj->properties[i].name_length;
+@@ -46340,7 +46340,7 @@ static int avm1_root_var_enumerable(const char* name, u32 name_len)
+ 	extern MovieClip root_movieclip;
+ 	ASObject* rdp = (ASObject*) root_movieclip.dynamic_props;
+ 	if (rdp == NULL) return 1;
+-	for (u32 i = 0; i < rdp->num_used; i++)
++	for (u32 i = propNext(rdp, 0); i < rdp->num_slots; i = propNext(rdp, i + 1))
+ 	{
+ 		if (rdp->properties[i].name != NULL &&
+ 		    rdp->properties[i].name_length == name_len &&
+@@ -46439,7 +46439,7 @@ static size_t avm1_collect_form_values(SWFAppContext* app_context, MovieClip* mc
+ 
+ 	if (mc->dynamic_props == NULL) return n;
+ 	ASObject* obj = (ASObject*) mc->dynamic_props;
+-	for (int i = (int) obj->num_used - 1; i >= 0 && n < max; i--)
++	for (int i = propPrev(obj, obj->num_slots); i >= 0 && n < max; i = propPrev(obj, i))
+ 	{
+ 		ASProperty* p = &obj->properties[i];
+ 		if (!(p->flags & PROPERTY_FLAG_ENUMERABLE)) continue;
+@@ -49959,7 +49959,7 @@ static void markAsBroadcasterSWF6(ASObject* obj)
+     const char* names[] = {"addListener", "removeListener", "broadcastMessage", "_listeners"};
+     const u32 lens[] = {11, 14, 16, 10};
+     for (int i = 0; i < 4; i++) {
+-        for (u32 j = 0; j < obj->num_used; j++) {
++        for (u32 j = propNext(obj, 0); j < obj->num_slots; j = propNext(obj, j + 1)) {
+             if (obj->properties[j].name_length == lens[i] &&
+                 strncmp(obj->properties[j].name, names[i], lens[i]) == 0) {
+                 obj->properties[j].flash_flags = 0x0080;
+@@ -50597,13 +50597,13 @@ static void initTextSnapshotPrototype(SWFAppContext* app_context, ASFunction* ct
+ 			if (function_count < MAX_FUNCTIONS) function_registry[function_count++] = fn; \
+ 			ActionVar fv = {0}; fv.type = ACTION_STACK_VALUE_FUNCTION; fv.data.numeric_value = (u64) fn; \
+ 			setPropertyWithFlags(app_context, proto, name_str, name_len, &fv, mflags); \
+-			if (proto->num_used > 0) proto->properties[proto->num_used - 1].flash_flags = 0x0080; \
++			if (proto->num_live > 0) proto->properties[proto->num_slots - 1].flash_flags = 0x0080; \
+ 		} \
+ 	} while(0)
+ 
+ 	#define TS_STUB_METHOD(name_str, name_len) do { \
+ 		addStubMethodToProto(app_context, proto, name_str, name_len, mflags); \
+-		if (proto->num_used > 0) proto->properties[proto->num_used - 1].flash_flags = 0x0080; \
++		if (proto->num_live > 0) proto->properties[proto->num_slots - 1].flash_flags = 0x0080; \
+ 	} while(0)
+ 
+ 	TS_REAL_METHOD("getCount",           8, builtin_ts_getCount);
+@@ -53321,7 +53321,7 @@ static ActionVar builtin_loadvars_toString(SWFAppContext* app_context, ActionVar
+ 	int first = 1;
+ 
+ 	// LIFO enumeration: iterate own_props from end to start.
+-	for (int32_t i = (int32_t)lv->num_used - 1; i >= 0; i--) {
++	for (int32_t i = propPrev(lv, lv->num_slots); i >= 0; i = propPrev(lv, i)) {
+ 		ASProperty* p = &lv->properties[i];
+ 		if (p->name == NULL || p->name_length == 0) continue;
+ 		if (!(p->flags & PROPERTY_FLAG_ENUMERABLE)) continue;
+@@ -53438,15 +53438,14 @@ static void lvResetLoadState(SWFAppContext* app_context, ASObject* obj)
+ static SwfLogPair* lvCollectFormValues(SWFAppContext* app_context, ASObject* obj, size_t* out_n)
+ {
+ 	*out_n = 0;
+-	if (obj == NULL || obj->num_used == 0) return NULL;
+-	size_t max = obj->num_used;
++	if (obj == NULL || obj->num_live == 0) return NULL;
++	size_t max = obj->num_live;
+ 	SwfLogPair* out = (SwfLogPair*) calloc(max, sizeof(SwfLogPair));
+ 	if (out == NULL) return NULL;
+ 	size_t n = 0;
+-	for (int32_t i = (int32_t) obj->num_used - 1; i >= 0 && n < max; i--)
++	// A getter may delete properties; propPrev looks at the bound every time.
++	for (int32_t i = propPrev(obj, obj->num_slots); i >= 0 && n < max; i = propPrev(obj, i))
+ 	{
+-		// A getter may delete properties, so the bound is checked every time.
+-		if ((u32) i >= obj->num_used) continue;
+ 		ASProperty* p = &obj->properties[i];
+ 		if (p->name == NULL || p->name_length == 0) continue;
+ 		if (!(p->flags & PROPERTY_FLAG_ENUMERABLE)) continue;
+@@ -54341,7 +54340,7 @@ static void initSystemObject(SWFAppContext* app_context)
+ 		ActionVar sandbox_val = builtin_security_sandboxType(app_context, NULL, 0, NULL, NULL);
+ 		setPropertyWithFlags(app_context, security_obj, "sandboxType", 11, &sandbox_val,
+ 			PROPERTY_FLAG_ENUMERABLE | PROPERTY_FLAG_CONFIGURABLE); // READ_ONLY (no WRITABLE)
+-		for (u32 i = 0; i < security_obj->num_used; i++) {
++		for (u32 i = propNext(security_obj, 0); i < security_obj->num_slots; i = propNext(security_obj, i + 1)) {
+ 			if (security_obj->properties[i].name_length == 11 &&
+ 			    strncmp(security_obj->properties[i].name, "sandboxType", 11) == 0)
+ 				security_obj->properties[i].getter = (void*) &sandbox_getter;
+@@ -54436,7 +54435,7 @@ static void initSystemObject(SWFAppContext* app_context)
+ 	}
+ 	setObjectProto(app_context, ime_obj);
+ 	// Make __proto__ READ_ONLY on IME
+-	for (u32 i = 0; i < ime_obj->num_used; i++) {
++	for (u32 i = propNext(ime_obj, 0); i < ime_obj->num_slots; i = propNext(ime_obj, i + 1)) {
+ 		if (ime_obj->properties[i].name_length == 9 && strncmp(ime_obj->properties[i].name, "__proto__", 9) == 0) {
+ 			ime_obj->properties[i].flags = 0; // no ENUMERABLE, no WRITABLE, no CONFIGURABLE
+ 			break;
+@@ -54564,7 +54563,7 @@ static ActionVar filterClone(SWFAppContext* app_context, ActionVar* args, u32 ar
+     ActionVar r = {0}; r.type = ACTION_STACK_VALUE_UNDEFINED;
+     if (!obj || obj->native_type != NATIVE_FILTER) return r;
+ 
+-    ASObject* clone = allocObject(app_context, obj->num_used + 4);
++    ASObject* clone = allocObject(app_context, obj->num_live + 4);
+     clone->native_type = NATIVE_FILTER;
+ 
+     // Copy __proto__ and __constructor__ from original (both DontEnum)
+@@ -54574,7 +54573,7 @@ static ActionVar filterClone(SWFAppContext* app_context, ActionVar* args, u32 ar
+     if (ctor) setPropertyWithFlags(app_context, clone, "__constructor__", 15, ctor, PROPERTY_FLAGS_DONTENUM);
+ 
+     // Copy all own properties (skip __proto__, __constructor__)
+-    for (u32 i = 0; i < obj->num_used; i++) {
++    for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1)) {
+         const char* name = obj->properties[i].name;
+         u32 nlen = obj->properties[i].name_length;
+         if (nlen == 9 && memcmp(name, "__proto__", 9) == 0) continue;
+@@ -55701,7 +55700,7 @@ static void initFlashPackage(SWFAppContext* app_context)
+ 			bp.data.numeric_value = (u64)fc_BitmapFilter.prototype_obj;
+ 			setProperty(app_context, fp, "__proto__", 9, &bp);
+ 			// Remove constructor own property (now inherited from BitmapFilter.prototype)
+-			for (u32 j = 0; j < fp->num_used; j++) {
++			for (u32 j = propNext(fp, 0); j < fp->num_slots; j = propNext(fp, j + 1)) {
+ 				if (fp->properties[j].name_length == 11 &&
+ 				    strncmp(fp->properties[j].name, "constructor", 11) == 0) {
+ 					fp->properties[j].flags |= PROPERTY_FLAG_CONFIGURABLE;
+@@ -56145,7 +56144,7 @@ static void ensureGlobalInit(SWFAppContext* app_context)
+ 	// must be the per-access version check, not g_swf_version at init time. FP32
+ 	// avm1/global_proto_decls lists them at SWF 6/7/8/15 (own, READ_ONLY, enumerable).
+ 	installAccessibilityMethods(app_context, g_accessibility_obj);
+-	for (u32 _ai = 0; _ai < g_accessibility_obj->num_used; _ai++) {
++	for (u32 _ai = propNext(g_accessibility_obj, 0); _ai < g_accessibility_obj->num_slots; _ai = propNext(g_accessibility_obj, _ai + 1)) {
+ 		ASProperty* _ap = &g_accessibility_obj->properties[_ai];
+ 		if ((_ap->name_length == 8 && strncmp(_ap->name, "isActive", 8) == 0) ||
+ 		    (_ap->name_length == 16 && strncmp(_ap->name, "updateProperties", 16) == 0) ||
+@@ -56466,8 +56465,8 @@ static void ensureGlobalInit(SWFAppContext* app_context)
+ 	REG_FUNC("Function", 8, &g_ctors[5]);
+ 	// Mark Function as SWF6+ (flash_flags 0x0080: hidden in SWF5, visible in SWF6+)
+ 	// Always registered to prevent singleton poison, but invisible to SWF5 lookups.
+-	if (global_object->num_used > 0)
+-		global_object->properties[global_object->num_used - 1].flash_flags = 0x0080;
++	if (global_object->num_live > 0)
++		global_object->properties[global_object->num_slots - 1].flash_flags = 0x0080;
+ 	REG_FUNC("enableDebugConsole", 18, &g_enableDebugConsole_func);
+ 	// NaN and Infinity as properties on _global.
+ 	// flash_flags=0x8000: hidden in SWF4 (mask 0xFFFF catches it),
+@@ -56600,7 +56599,7 @@ static void ensureGlobalInit(SWFAppContext* app_context)
+ 	// `for (k in _global)` in avm1/global_proto_decls lists none of them.
+ 	// Script-added globals (set after this point) stay enumerable.
+ 	// s29 w1-disposition-audit L5 / w2-disposition-land.
+-	for (u32 i = 0; i < global_object->num_used; i++)
++	for (u32 i = propNext(global_object, 0); i < global_object->num_slots; i = propNext(global_object, i + 1))
+ 		global_object->properties[i].flags &= (u8) ~PROPERTY_FLAG_ENUMERABLE;
+ 
+ 	g_global_init_done = 1;
+@@ -56685,7 +56684,7 @@ static void ensureGlobalInit(SWFAppContext* app_context)
+ 		// visible in SWF6+ mask 0x7500). Function.apply/call were introduced in SWF6 —
+ 		// installing them unconditionally prevents singleton poison but they must be
+ 		// invisible to SWF5 code (matches Gnash/Flash observed behavior).
+-		for (u32 i = 0; i < fn_proto->num_used; i++) {
++		for (u32 i = propNext(fn_proto, 0); i < fn_proto->num_slots; i = propNext(fn_proto, i + 1)) {
+ 			ASProperty* p = &fn_proto->properties[i];
+ 			if ((p->name_length == 5 && memcmp(p->name, "apply", 5) == 0) ||
+ 			    (p->name_length == 4 && memcmp(p->name, "call",  4) == 0)) {
+@@ -56906,7 +56905,7 @@ static void ensureGlobalInit(SWFAppContext* app_context)
+ 			obj_ctor_val.data.numeric_value = (u64) &g_ctors[0];
+ 			setProperty(app_context, g_object_prototype, "constructor", 11, &obj_ctor_val);
+ 			// Mark as non-enumerable (like other Object.prototype methods)
+-			for (u32 i = 0; i < g_object_prototype->num_used; i++) {
++			for (u32 i = propNext(g_object_prototype, 0); i < g_object_prototype->num_slots; i = propNext(g_object_prototype, i + 1)) {
+ 				if (g_object_prototype->properties[i].name_length == 11 &&
+ 				    strncmp(g_object_prototype->properties[i].name, "constructor", 11) == 0) {
+ 					g_object_prototype->properties[i].flags &= ~PROPERTY_FLAG_ENUMERABLE;
+@@ -57023,7 +57022,7 @@ static void ensureGlobalInit(SWFAppContext* app_context)
+ 			// Skip g_flash_object itself (it has constructor = Function which we don't want to re-process).
+ 			ASObject* packages[8];
+ 			int num_packages = 0;
+-			for (u32 i = 0; i < g_flash_object->num_used && num_packages < 8; i++) {
++			for (u32 i = propNext(g_flash_object, 0); i < g_flash_object->num_slots && num_packages < 8; i = propNext(g_flash_object, i + 1)) {
+ 				ASProperty* p = &g_flash_object->properties[i];
+ 				if (p->value.type == ACTION_STACK_VALUE_OBJECT &&
+ 				    !(p->name_length == 9 && strncmp(p->name, "__proto__", 9) == 0) &&
+@@ -57050,7 +57049,7 @@ static void ensureGlobalInit(SWFAppContext* app_context)
+ 			for (int pi = 0; pi < num_packages; pi++) {
+ 				ASObject* pkg = packages[pi];
+ 				if (pkg == NULL) continue;
+-				for (u32 i = 0; i < pkg->num_used; i++) {
++				for (u32 i = propNext(pkg, 0); i < pkg->num_slots; i = propNext(pkg, i + 1)) {
+ 					if (pkg->properties[i].value.type == ACTION_STACK_VALUE_FUNCTION) {
+ 						ASFunction* ctor = (ASFunction*) pkg->properties[i].value.data.numeric_value;
+ 						if (ctor->name[0] == '\0') continue; // skip unnamed
+@@ -57369,8 +57368,9 @@ static void avm1NativeTableApply(SWFAppContext* app_context)
+ 		// they enumerate FIRST (for..in pops newest first). s30 coordinator: FP32 gnash
+ 		// ButtonEventsTest lists a button's tabIndex (absent from the SWF15 table) BEFORE blendMode;
+ 		// the unlisted-first order made it enumerate after useHandCursor (rm -> mismatch at interim #2).
+-		if (o->num_used > 1) {
+-			u32 nu = o->num_used;
++		objectCloseHoles(o);
++		if (o->num_slots > 1) {
++			u32 nu = o->num_slots;
+ 			ASProperty* np = (ASProperty*) malloc(sizeof(ASProperty) * nu);
+ 			u8* listed = (u8*) calloc(nu, 1);
+ 			int* slot = (int*) malloc(sizeof(int) * (ob->count + 1));
+@@ -57628,7 +57628,7 @@ static void avm1MinSwfApply(ASObject* global)
+ static void copyObjectProperties(SWFAppContext* app_context, ASObject* dst, ASObject* src)
+ {
+ 	if (src == NULL || dst == NULL) return;
+-	for (u32 i = 0; i < src->num_used; i++)
++	for (u32 i = propNext(src, 0); i < src->num_slots; i = propNext(src, i + 1))
+ 	{
+ 		ASProperty* p = &src->properties[i];
+ 		setPropertyWithFlags(app_context, dst, p->name, p->name_length, &p->value, p->flags);
+@@ -57824,7 +57824,7 @@ static void secondaryGlobalFill(SWFAppContext* app_context, ASObject* pri_global
+ 	}
+ 	secMapPut(g_system_object, g_sec_system_object);
+ 	if (g_function_constructor != NULL) secMapPut(g_function_constructor->prototype_obj, sec_fn_proto);
+-	for (u32 i = 0; i < sec_global->num_used; i++) {
++	for (u32 i = propNext(sec_global, 0); i < sec_global->num_slots; i = propNext(sec_global, i + 1)) {
+ 		ASProperty* sp = &sec_global->properties[i];
+ 		ASProperty* pp = findPropertyRaw(pri_global, sp->name, sp->name_length);
+ 		if (pp == NULL || sp->value.type != ACTION_STACK_VALUE_FUNCTION ||
+@@ -57903,7 +57903,7 @@ static void secondaryGlobalFill(SWFAppContext* app_context, ASObject* pri_global
+ 	}
+ 	global_object = saved;
+ 	for (int i = 0; i < g_sec_map_n; i++) {
+-		for (u32 k = 0; k < pri_global->num_used; k++) {
++		for (u32 k = propNext(pri_global, 0); k < pri_global->num_slots; k = propNext(pri_global, k + 1)) {
+ 			ASProperty* pp = &pri_global->properties[k];
+ 			if (pp->value.type != ACTION_STACK_VALUE_FUNCTION ||
+ 			    (const void*)(uintptr_t) pp->value.data.numeric_value != g_sec_map[i].pri) continue;
+@@ -58135,7 +58135,7 @@ static void ensureSecondaryGlobalInit(SWFAppContext* app_context, int target_ver
+ 		setPropertyWithFlags(app_context, sec_fn_proto, "apply", 5, &av, PROPERTY_FLAG_WRITABLE);
+ 		// Hide apply/call in SWF5 (flash_flags 0x0080 — same version-mask scheme used
+ 		// for SWF6+ Object.prototype methods and AsBroadcaster methods).
+-		for (u32 i = 0; i < sec_fn_proto->num_used; i++) {
++		for (u32 i = propNext(sec_fn_proto, 0); i < sec_fn_proto->num_slots; i = propNext(sec_fn_proto, i + 1)) {
+ 			ASProperty* p = &sec_fn_proto->properties[i];
+ 			if ((p->name_length == 5 && memcmp(p->name, "apply", 5) == 0) ||
+ 			    (p->name_length == 4 && memcmp(p->name, "call",  4) == 0)) {
+@@ -62434,7 +62434,7 @@ void actionDelete2(SWFAppContext* app_context, char* str_buffer)
+ 				}
+ 				// SWF6 case-insensitive: `delete color` should also find `_global.Color`
+ 				if (g_swf_version == 6) {
+-					for (u32 gi = 0; gi < _dg->num_used; gi++) {
++					for (u32 gi = propNext(_dg, 0); gi < _dg->num_slots; gi = propNext(_dg, gi + 1)) {
+ 						if (_dg->properties[gi].name_length == var_name_len &&
+ 						    strncasecmp(_dg->properties[gi].name, var_name, var_name_len) == 0) {
+ 							success = deleteProperty(app_context, _dg,
+@@ -63228,7 +63228,7 @@ static void arrayForinPushInherited(SWFAppContext* app_context, ASArray* arr)
+ 	while (current_obj != NULL && chain_depth < 100)
+ 	{
+ 		chain_depth++;
+-		for (u32 i = 0; i < current_obj->num_used; i++)
++		for (u32 i = propNext(current_obj, 0); i < current_obj->num_slots; i = propNext(current_obj, i + 1))
+ 		{
+ 			const char* pn = current_obj->properties[i].name;
+ 			u32 pnl = current_obj->properties[i].name_length;
+@@ -63282,7 +63282,7 @@ void actionEnumerate2(SWFAppContext* app_context, char* str_buffer)
+ 				chain_depth++;
+ 				int _hide_mask = avm1EnumHideMask(current_obj);
+ 
+-				for (u32 i = 0; i < current_obj->num_used; i++)
++				for (u32 i = propNext(current_obj, 0); i < current_obj->num_slots; i = propNext(current_obj, i + 1))
+ 				{
+ 					const char* prop_name = current_obj->properties[i].name;
+ 					u32 prop_name_len = current_obj->properties[i].name_length;
+@@ -63427,9 +63427,9 @@ void actionEnumerate2(SWFAppContext* app_context, char* str_buffer)
+ 				// already emitted by the element loop above (ASSetPropFlags
+ 				// creates an arr->props entry for them); skip those here to
+ 				// avoid duplicates.
+-				if (arr->props != NULL && arr->props->num_used > 0)
++				if (arr->props != NULL && arr->props->num_live > 0)
+ 				{
+-					for (u32 i = 0; i < arr->props->num_used; i++)
++					for (u32 i = propNext(arr->props, 0); i < arr->props->num_slots; i = propNext(arr->props, i + 1))
+ 					{
+ 						const char* pn = arr->props->properties[i].name;
+ 						u32 pn_len = arr->props->properties[i].name_length;
+@@ -63567,7 +63567,7 @@ void actionEnumerate2(SWFAppContext* app_context, char* str_buffer)
+ 				{
+ 					chain_depth++;
+ 
+-					for (u32 i = 0; i < current_obj->num_used; i++)
++					for (u32 i = propNext(current_obj, 0); i < current_obj->num_slots; i = propNext(current_obj, i + 1))
+ 					{
+ 						const char* prop_name = current_obj->properties[i].name;
+ 						u32 prop_name_len = current_obj->properties[i].name_length;
+@@ -63607,7 +63607,7 @@ void actionEnumerate2(SWFAppContext* app_context, char* str_buffer)
+ 					while (current_obj != NULL && chain_depth < MAX_CHAIN_DEPTH)
+ 					{
+ 						chain_depth++;
+-						for (u32 i = 0; i < current_obj->num_used; i++)
++						for (u32 i = propNext(current_obj, 0); i < current_obj->num_slots; i = propNext(current_obj, i + 1))
+ 						{
+ 							const char* prop_name = current_obj->properties[i].name;
+ 							u32 prop_name_len = current_obj->properties[i].name_length;
+@@ -63637,7 +63637,7 @@ void actionEnumerate2(SWFAppContext* app_context, char* str_buffer)
+ 					{
+ 						chain_depth++;
+ 
+-						for (u32 i = 0; i < current_obj->num_used; i++)
++						for (u32 i = propNext(current_obj, 0); i < current_obj->num_slots; i = propNext(current_obj, i + 1))
+ 						{
+ 							const char* prop_name = current_obj->properties[i].name;
+ 							u32 prop_name_len = current_obj->properties[i].name_length;
+@@ -63679,7 +63679,7 @@ void actionEnumerate2(SWFAppContext* app_context, char* str_buffer)
+ 			while (current_obj != NULL && chain_depth < MAX_CHAIN)
+ 			{
+ 				chain_depth++;
+-				for (u32 i = 0; i < current_obj->num_used; i++)
++				for (u32 i = propNext(current_obj, 0); i < current_obj->num_slots; i = propNext(current_obj, i + 1))
+ 				{
+ 					if (!(current_obj->properties[i].flags & PROPERTY_FLAG_ENUMERABLE))
+ 						continue;
+@@ -65626,9 +65626,9 @@ static void asArrayObjectAfterSet(SWFAppContext* app_context, ASObject* obj,
+ 		double nl = varToDoubleSimple(lp);
+ 		if (!(nl >= 0.0)) nl = 0.0;
+ 		// Backwards so removals cannot skip an entry.
+-		for (u32 i = obj->num_used; i > 0; i--)
++		for (s32 i = propPrev(obj, obj->num_slots); i >= 0; i = propPrev(obj, i))
+ 		{
+-			ASProperty* pr = &obj->properties[i - 1];
++			ASProperty* pr = &obj->properties[i];
+ 			if (pr->name == NULL || (uintptr_t) pr->name < 4096) continue;
+ 			unsigned long pidx;
+ 			if (!asArrayIndexName(pr->name, pr->name_length, &pidx)) continue;
+@@ -65857,7 +65857,7 @@ void actionSetMember(SWFAppContext* app_context)
+ 	if (obj_var.type == ACTION_STACK_VALUE_OBJECT)
+ 	{
+ 		ASObject* obj = (ASObject*) obj_var.data.numeric_value;
+-		if (obj != NULL && obj->properties != NULL && obj->num_used <= 16384)
++		if (obj != NULL && obj->properties != NULL && obj->num_live <= 16384)
+ 		{
+ 			// Bare TextField instances (from new TextField()) reject sets on native properties
+ 			if (isTextFieldInstance(obj) && isNativeTextFieldProperty(prop_name, prop_name_len))
+@@ -66767,7 +66767,7 @@ void actionSetMember(SWFAppContext* app_context)
+ 			if (arr->props != NULL)
+ 			{
+ 				ASProperty* _ap = NULL;
+-				for (u32 i = 0; i < arr->props->num_used; i++) {
++				for (u32 i = propNext(arr->props, 0); i < arr->props->num_slots; i = propNext(arr->props, i + 1)) {
+ 					if (arr->props->properties[i].name_length == prop_name_len &&
+ 					    strncmp(arr->props->properties[i].name, prop_name, prop_name_len) == 0) {
+ 						_ap = &arr->props->properties[i];
+@@ -67402,7 +67402,7 @@ void actionSetMember(SWFAppContext* app_context)
+ 							// lowest-depth-wins rescan path (gnash MovieClip.as:806-812).
+ 							if (!g_mc_dup_names_seen && mc->parent != NULL)
+ 							{
+-								for (int _rn_i = 0; _rn_i < child_mc_count; _rn_i++) {
++								for (int _rn_i = clipNamedChildNext(mc->name, mc->parent, -1); _rn_i >= 0; _rn_i = clipNamedChildNext(mc->name, mc->parent, _rn_i)) {
+ 									MovieClip* _rn_c = child_mc_cache[_rn_i];
+ 									if (_rn_c == NULL || _rn_c == mc || _rn_c->depth == INT_MIN) continue;
+ 									if (_rn_c->name_displaced) continue;
+@@ -67584,7 +67584,7 @@ void actionSetMember(SWFAppContext* app_context)
+ 					// Array-like / plain object: every own property value that is
+ 					// a filter (gnash MovieClip.as:1180, `fake` with length 3).
+ 					ASObject* _so = (ASObject*)(uintptr_t) value_var.data.numeric_value;
+-					for (u32 _pi = 0; _pi < _so->num_used; _pi++) {
++					for (u32 _pi = propNext(_so, 0); _pi < _so->num_slots; _pi = propNext(_so, _pi + 1)) {
+ 						u32 _nl = _so->properties[_pi].name_length;
+ 						const char* _nm = _so->properties[_pi].name;
+ 						if ((_nl == 9 && memcmp(_nm, "__proto__", 9) == 0)
+@@ -69157,7 +69157,7 @@ void actionInitObject(SWFAppContext* app_context)
+ 	else
+ 	{
+ 		// User set __proto__ manually — mark it as non-enumerable
+-		for (u32 i = 0; i < obj->num_used; i++)
++		for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1))
+ 		{
+ 			if (obj->properties[i].name_length == 9 &&
+ 			    strncmp(obj->properties[i].name, "__proto__", 9) == 0)
+@@ -70743,7 +70743,7 @@ static void actionGetMemberImpl(SWFAppContext* app_context)
+ 		if (arr->props != NULL)
+ 		{
+ 			ASProperty* _ap = NULL;
+-			for (u32 i = 0; i < arr->props->num_used; i++) {
++			for (u32 i = propNext(arr->props, 0); i < arr->props->num_slots; i = propNext(arr->props, i + 1)) {
+ 				if (arr->props->properties[i].name_length == prop_name_len &&
+ 				    strncmp(arr->props->properties[i].name, prop_name, prop_name_len) == 0) {
+ 					_ap = &arr->props->properties[i];
+@@ -72679,7 +72679,7 @@ static void actionNewObjectImpl(SWFAppContext* app_context)
+ 	// setVariableByName -> setProperty) uses to HALLOC the property name.
+ 	// actionNewObject did not, so when the first user code in a movie is a
+ 	// `new`-invoked constructor the static was still NULL, heap_alloc(NULL, ..)
+-	// failed, and object.c silently DROPPED the property (`num_used--`) — every
++	// failed, and object.c silently DROPPED the property (`num_live--`) — every
+ 	// named parameter and `var` in that constructor read back as undefined,
+ 	// with nothing but a stderr line to show for it. (The s18 lead filed this
+ 	// as "heap_alloc() called before heap_init()"; the heap is fine, the
+@@ -73019,8 +73019,8 @@ static void actionNewObjectImpl(SWFAppContext* app_context)
+ 				setPropertyWithFlags(app_context, obj, "constructor", 11, &_ctor_var, PROPERTY_FLAGS_DONTENUM);
+ 			}
+ 			setPropertyWithFlags(app_context, obj, "__constructor__", 15, &_ctor_var, PROPERTY_FLAGS_DONTENUM);
+-			if (obj->num_used > 0) {
+-				ASProperty* _p = &obj->properties[obj->num_used - 1];
++			if (obj->num_live > 0) {
++				ASProperty* _p = &obj->properties[obj->num_slots - 1];
+ 				if (_p->name_length == 15 && strncmp(_p->name, "__constructor__", 15) == 0) {
+ 					_p->flash_flags = 0x0080;
+ 				}
+@@ -74564,8 +74564,8 @@ void actionNewMethod(SWFAppContext* app_context)
+ 				setPropertyWithFlags(app_context, obj, "constructor", 11, &_ctor_var, PROPERTY_FLAGS_DONTENUM);
+ 			}
+ 			setPropertyWithFlags(app_context, obj, "__constructor__", 15, &_ctor_var, PROPERTY_FLAGS_DONTENUM);
+-			if (obj->num_used > 0) {
+-				ASProperty* _p = &obj->properties[obj->num_used - 1];
++			if (obj->num_live > 0) {
++				ASProperty* _p = &obj->properties[obj->num_slots - 1];
+ 				if (_p->name_length == 15 && strncmp(_p->name, "__constructor__", 15) == 0) {
+ 					_p->flash_flags = 0x0080;
+ 				}
+@@ -79039,7 +79039,7 @@ static void actionCallFunctionImpl(SWFAppContext* app_context, char* str_buffer)
+ 			// Store getter/setter directly on the global object's property
+ 			ASObject* target = global_object;
+ 			ASProperty* prop = NULL;
+-			for (u32 i = 0; i < target->num_used; i++)
++			for (u32 i = propNext(target, 0); i < target->num_slots; i = propNext(target, i + 1))
+ 			{
+ 				if (target->properties[i].name_length == prop_name_len &&
+ 				    strncmp(target->properties[i].name, prop_name, prop_name_len) == 0)
+@@ -79053,7 +79053,7 @@ static void actionCallFunctionImpl(SWFAppContext* app_context, char* str_buffer)
+ 				ActionVar marker = {0};
+ 				marker.type = ACTION_STACK_VALUE_UNDEFINED;
+ 				setProperty(app_context, target, prop_name, prop_name_len, &marker);
+-				for (u32 i = 0; i < target->num_used; i++)
++				for (u32 i = propNext(target, 0); i < target->num_slots; i = propNext(target, i + 1))
+ 				{
+ 					if (target->properties[i].name_length == prop_name_len &&
+ 					    strncmp(target->properties[i].name, prop_name, prop_name_len) == 0)
+@@ -79580,7 +79580,7 @@ static void actionCallFunctionImpl(SWFAppContext* app_context, char* str_buffer)
+ 					if (num_args >= 4 && args[3].type == ACTION_STACK_VALUE_OBJECT && !attached->is_button_mc) {
+ 						ASObject* init_obj = (ASObject*)(uintptr_t)args[3].data.numeric_value;
+ 						if (init_obj != NULL) {
+-							for (u32 pi = 0; pi < init_obj->num_used; pi++) {
++							for (u32 pi = propNext(init_obj, 0); pi < init_obj->num_slots; pi = propNext(init_obj, pi + 1)) {
+ 								if (init_obj->properties[pi].name_length > 0) {
+ 									applyInitObjectPropToMC(app_context, attached,
+ 										init_obj->properties[pi].name,
+@@ -82588,7 +82588,7 @@ static int callArrayMethod(SWFAppContext* app_context,
+ 				/* Only own properties (no prototype chain), no getter invocation. */ \
+ 				/* SWF<=6 resolves property names case-insensitively, so */ \
+ 				/* `sortOn("name")` matches a "Name" field (gnash array.as). */ \
+-				for (u32 _sopi = 0; _sopi < _o->num_used; _sopi++) { \
++				for (u32 _sopi = propNext(_o, 0); _sopi < _o->num_slots; _sopi = propNext(_o, _sopi + 1)) { \
+ 					if (_o->properties[_sopi].name_length == _fnl && \
+ 					    (g_swf_version <= 6 \
+ 					        ? strncasecmp(_o->properties[_sopi].name, _fn, _fnl) \
+@@ -85080,7 +85080,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 				// Store getter/setter directly on the target object's property
+ 				// Find or create the property, then set its getter/setter pointers
+ 				ASProperty* prop = NULL;
+-				for (u32 i = 0; i < obj->num_used; i++)
++				for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1))
+ 				{
+ 					if (obj->properties[i].name_length == prop_name_len &&
+ 					    strncmp(obj->properties[i].name, prop_name, prop_name_len) == 0)
+@@ -85098,7 +85098,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 					marker.type = ACTION_STACK_VALUE_UNDEFINED;
+ 					setProperty(app_context, obj, prop_name, prop_name_len, &marker);
+ 					// Find it again after setProperty (may have reallocated)
+-					for (u32 i = 0; i < obj->num_used; i++)
++					for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1))
+ 					{
+ 						if (obj->properties[i].name_length == prop_name_len &&
+ 						    strncmp(obj->properties[i].name, prop_name, prop_name_len) == 0)
+@@ -85592,7 +85592,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 				}
+ 				ASObject* obj = arr->props;
+ 				ASProperty* prop = NULL;
+-				for (u32 i = 0; i < obj->num_used; i++) {
++				for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1)) {
+ 					if (obj->properties[i].name_length == prop_name_ap_len &&
+ 					    strncmp(obj->properties[i].name, prop_name_ap, prop_name_ap_len) == 0) {
+ 						prop = &obj->properties[i];
+@@ -85605,7 +85605,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 					ActionVar marker = {0};
+ 					marker.type = ACTION_STACK_VALUE_UNDEFINED;
+ 					setProperty(app_context, obj, prop_name_ap, prop_name_ap_len, &marker);
+-					for (u32 i = 0; i < obj->num_used; i++) {
++					for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1)) {
+ 						if (obj->properties[i].name_length == prop_name_ap_len &&
+ 						    strncmp(obj->properties[i].name, prop_name_ap, prop_name_ap_len) == 0) {
+ 							prop = &obj->properties[i];
+@@ -87887,7 +87887,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 						if (num_args >= 4 && args[3].type == ACTION_STACK_VALUE_OBJECT && !attached->is_button_mc) {
+ 							ASObject* init_obj = (ASObject*) args[3].data.numeric_value;
+ 							if (init_obj != NULL) {
+-								for (u32 pi = 0; pi < init_obj->num_used; pi++) {
++								for (u32 pi = propNext(init_obj, 0); pi < init_obj->num_slots; pi = propNext(init_obj, pi + 1)) {
+ 									if (init_obj->properties[pi].name_length > 0) {
+ 										applyInitObjectPropToMC(app_context, attached,
+ 											init_obj->properties[pi].name,
+@@ -88224,7 +88224,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 				if (clone_mc != NULL && !_dmc_button && num_args >= 3 &&
+ 				    args[2].type == ACTION_STACK_VALUE_OBJECT && args[2].data.numeric_value != 0) {
+ 					ASObject* init_obj = (ASObject*)(uintptr_t)args[2].data.numeric_value;
+-					for (u32 _ip = 0; _ip < init_obj->num_used; _ip++) {
++					for (u32 _ip = propNext(init_obj, 0); _ip < init_obj->num_slots; _ip = propNext(init_obj, _ip + 1)) {
+ 						ASProperty* _prop = &init_obj->properties[_ip];
+ 						if (_prop->name && (_prop->flags & PROPERTY_FLAG_ENUMERABLE)) {
+ 							applyInitObjectPropToMC(app_context, clone_mc,
+@@ -89489,7 +89489,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 					// "../sibling" — find sibling relative to parent
+ 					const char* _sibling = _sd_path + 3;
+ 					MovieClip* _parent_mc = mc->parent ? mc->parent : &root_movieclip;
+-					for (int _i = 0; _i < child_mc_count && !_target_mc; _i++) {
++					for (int _i = clipNamedChildNext(_sibling, _parent_mc, -1); _i >= 0 && !_target_mc; _i = clipNamedChildNext(_sibling, _parent_mc, _i)) {
+ 						MovieClip* _ch = child_mc_cache[_i];
+ 						if (_ch != NULL && _ch->parent == _parent_mc &&
+ 						    strcmp(_ch->name, _sibling) == 0)
+@@ -89497,7 +89497,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 					}
+ 				} else if (_sd_path[0] != '\0') {
+ 					// Plain name — find child of current mc
+-					for (int _i = 0; _i < child_mc_count && !_target_mc; _i++) {
++					for (int _i = clipNamedChildNext(_sd_path, mc, -1); _i >= 0 && !_target_mc; _i = clipNamedChildNext(_sd_path, mc, _i)) {
+ 						MovieClip* _ch = child_mc_cache[_i];
+ 						if (_ch != NULL && _ch->parent == mc &&
+ 						    strcmp(_ch->name, _sd_path) == 0)
+@@ -91364,7 +91364,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 				}
+ 				ASObject* _ap_obj = (ASObject*) mc->dynamic_props;
+ 				ASProperty* _ap_prop = NULL;
+-				for (u32 i = 0; i < _ap_obj->num_used; i++) {
++				for (u32 i = propNext(_ap_obj, 0); i < _ap_obj->num_slots; i = propNext(_ap_obj, i + 1)) {
+ 					if (_ap_obj->properties[i].name_length == _ap_name_len &&
+ 					    strncmp(_ap_obj->properties[i].name, _ap_name, _ap_name_len) == 0) {
+ 						_ap_prop = &_ap_obj->properties[i];
+@@ -91375,7 +91375,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 					ActionVar marker = {0};
+ 					marker.type = ACTION_STACK_VALUE_UNDEFINED;
+ 					setProperty(app_context, _ap_obj, _ap_name, _ap_name_len, &marker);
+-					for (u32 i = 0; i < _ap_obj->num_used; i++) {
++					for (u32 i = propNext(_ap_obj, 0); i < _ap_obj->num_slots; i = propNext(_ap_obj, i + 1)) {
+ 						if (_ap_obj->properties[i].name_length == _ap_name_len &&
+ 						    strncmp(_ap_obj->properties[i].name, _ap_name, _ap_name_len) == 0) {
+ 							_ap_prop = &_ap_obj->properties[i];
+diff --git a/SWFModernRuntime/src/actionmodern/avm1_amf.c b/SWFModernRuntime/src/actionmodern/avm1_amf.c
+index 9b649d4e..cd0423ee 100644
+--- a/SWFModernRuntime/src/actionmodern/avm1_amf.c
++++ b/SWFModernRuntime/src/actionmodern/avm1_amf.c
+@@ -443,7 +443,7 @@ static void av_note_key(AmfView* v, const AmfEntry* e);
+ 
+ static void view_add_level(AmfView* v, ASObject* cur, int is_inherited, int is_array)
+ {
+-	for (u32 i = 0; i < cur->num_used; i++)
++	for (u32 i = propNext(cur, 0); i < cur->num_slots; i = propNext(cur, i + 1))
+ 	{
+ 		const ASProperty* p = &cur->properties[i];
+ 		const char* name = p->name;
+@@ -1805,9 +1805,9 @@ static ActionVar builtin_so_clear(SWFAppContext* app_context, ActionVar* args,
+ 	if (data == NULL) return ret;
+ 	// Emptied IN PLACE: script references to so.data keep pointing at the same
+ 	// bag, which is what Flash does.
+-	for (u32 i = data->num_used; i > 0; i--)
++	for (s32 i = propPrev(data, data->num_slots); i >= 0; i = propPrev(data, i))
+ 	{
+-		ASProperty* p = &data->properties[i - 1];
++		ASProperty* p = &data->properties[i];
+ 		if (p->name == NULL || (uintptr_t) p->name < 4096) continue;
+ 		if (amf_name_eq(p->name, p->name_length, "__proto__")) continue;
+ 		deleteProperty(app_context, data, p->name, p->name_length);
+diff --git a/SWFModernRuntime/src/actionmodern/date.c b/SWFModernRuntime/src/actionmodern/date.c
+index a7313698..619f0f39 100644
+--- a/SWFModernRuntime/src/actionmodern/date.c
++++ b/SWFModernRuntime/src/actionmodern/date.c
+@@ -889,9 +889,9 @@ void initDatePrototype(SWFAppContext* app_context) {
+ 		VAL(u64, &fv.data.numeric_value) = (u64)&g_date_funcs[i];
+ 		// All hidden, toString and valueOf too: an instance does not list them (avm1/global_instance_decls).
+ 		// (The flags go on the slot just added: a second lookup per method is not needed at start-up.)
+-		u32 slot = g_date_prototype->num_used;
++		u32 before = g_date_prototype->num_live;
+ 		setProperty(app_context, g_date_prototype, date_methods[i].name, date_methods[i].name_len, &fv);
+-		if (g_date_prototype->num_used > slot) g_date_prototype->properties[slot].flags = PROPERTY_FLAGS_DONTENUM;
++		if (g_date_prototype->num_live > before) g_date_prototype->properties[g_date_prototype->num_slots - 1].flags = PROPERTY_FLAGS_DONTENUM;
+ 	}
+ 
+ 	// Register Date.UTC as a static method on the constructor
+diff --git a/SWFModernRuntime/src/actionmodern/math.c b/SWFModernRuntime/src/actionmodern/math.c
+index 35772e5b..7f2c0416 100644
+--- a/SWFModernRuntime/src/actionmodern/math.c
++++ b/SWFModernRuntime/src/actionmodern/math.c
+@@ -427,7 +427,7 @@ void initMathObject(SWFAppContext* app_context)
+ 	// Math properties (constants + methods) are DONT_ENUM in Flash/Ruffle.
+ 	// setProperty defaults to ENUMERABLE, so clear the flag after init.
+ 	// Gnash Math-v6/v7/v8 tests expect `for (m in Math) count++; count == 0`.
+-	for (u32 i = 0; i < g_math_object->num_used; i++)
++	for (u32 i = propNext(g_math_object, 0); i < g_math_object->num_slots; i = propNext(g_math_object, i + 1))
+ 		g_math_object->properties[i].flags &= ~PROPERTY_FLAG_ENUMERABLE;
+ 
+ 	g_math_init_done = 1;
+diff --git a/SWFModernRuntime/src/actionmodern/object.c b/SWFModernRuntime/src/actionmodern/object.c
+index 57eee5b0..74e00d5a 100644
+--- a/SWFModernRuntime/src/actionmodern/object.c
++++ b/SWFModernRuntime/src/actionmodern/object.c
+@@ -132,12 +132,19 @@ static u32 name_fold_hash(const char* name, u32 len)
+ // Large objects (mainly prototypes and _global) get an open-addressing index
+ // mapping name_fold_hash -> slot in properties[], so lookups jump to the entry
+ // instead of scanning. Small objects keep the hash-gated linear scan (index
+-// stays NULL). The index stores slot indices into properties[]; since
+-// deleteProperty compacts the array (shifting indices), the index is rebuilt
+-// after a delete (deletes are rare). Array growth via realloc keeps slot
+-// indices valid (logical positions don't move), so it needs no index update.
++// stays NULL). The index stores slot indices into properties[]. In a large object
++// deleteProperty leaves a hole there, so no slot moves and one entry leaves the
++// index; a small one closes the gap and rebuilds the index. Array growth via
++// realloc keeps slot indices valid (logical positions don't move), so it needs
++// no index update.
+ #define PROP_HASH_EMPTY     0xFFFFFFFFu
+ #define PROP_HASH_THRESHOLD 12   // build an index once an object has >= this many props
++// A delete in an object with fewer slots in use than this closes the gap.
++#ifdef SWF_PROP_HOLES_VERIFY
++#define PROP_HOLE_MIN_SLOTS 0    // =1: never close the holes; =2: close them as usual
++#else
++#define PROP_HOLE_MIN_SLOTS 32
++#endif
+ 
+ static void prop_hash_insert(u32* table, u32 cap, u32 hash, u32 slot)
+ {
+@@ -148,7 +155,7 @@ static void prop_hash_insert(u32* table, u32 cap, u32 hash, u32 slot)
+ 	table[probe] = slot;
+ }
+ 
+-// (Re)build the index sized for the current num_used. On allocation failure the
++// (Re)build the index sized for the current num_live. On allocation failure the
+ // index is left NULL and callers transparently fall back to the linear scan.
+ static void rebuildHashIndex(ASObject* obj)
+ {
+@@ -159,11 +166,11 @@ static void rebuildHashIndex(ASObject* obj)
+ 		obj->hash_capacity = 0;
+ 	}
+ 	u32 cap = 16;
+-	while (cap < obj->num_used * 2) cap <<= 1;   // keep load factor <= 0.5
++	while (cap < obj->num_live * 2) cap <<= 1;   // keep load factor <= 0.5
+ 	u32* table = (u32*) malloc(sizeof(u32) * cap);
+ 	if (table == NULL) return;                    // fall back to linear scan
+ 	for (u32 i = 0; i < cap; i++) table[i] = PROP_HASH_EMPTY;
+-	for (u32 i = 0; i < obj->num_used; i++)
++	for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1))
+ 	{
+ 		if (obj->properties[i].name == NULL || (uintptr_t)obj->properties[i].name < 4096)
+ 			continue;
+@@ -180,18 +187,49 @@ static void hashIndexOnInsert(ASObject* obj, u32 slot)
+ {
+ 	if (obj->hash_index != NULL)
+ 	{
+-		if (obj->num_used * 2 > obj->hash_capacity)
++		if (obj->num_live * 2 > obj->hash_capacity)
+ 			rebuildHashIndex(obj);   // grow + reinsert all (incl. the new slot)
+ 		else
+ 			prop_hash_insert(obj->hash_index, obj->hash_capacity,
+ 			                 obj->properties[slot].name_hash, slot);
+ 	}
+-	else if (obj->num_used >= PROP_HASH_THRESHOLD)
++	else if (obj->num_live >= PROP_HASH_THRESHOLD)
+ 	{
+ 		rebuildHashIndex(obj);
+ 	}
+ }
+ 
++// Take `slot` out of the index. The entries after it move up, each no further than
++// its own first place, so equal hashes stay in insertion order, as a rebuild has them.
++static void hashIndexRemove(ASObject* obj, u32 slot)
++{
++	u32* table = obj->hash_index;
++	if (table == NULL) return;
++	u32 mask = obj->hash_capacity - 1;
++	u32 gap = obj->properties[slot].name_hash & mask;
++	while (table[gap] != slot)
++	{
++		if (table[gap] == PROP_HASH_EMPTY) return;
++		gap = (gap + 1) & mask;
++	}
++	for (u32 k = (gap + 1) & mask; table[k] != PROP_HASH_EMPTY; k = (k + 1) & mask)
++	{
++		u32 home = obj->properties[table[k]].name_hash & mask;
++		if (((k - home) & mask) >= ((k - gap) & mask))
++		{
++			table[gap] = table[k];
++			gap = k;
++		}
++	}
++	table[gap] = PROP_HASH_EMPTY;
++}
++
++static void makeHole(ASProperty* p)
++{
++	memset(p, 0, sizeof(*p));
++	p->name = PROP_HOLE_NAME;
++}
++
+ static u32 proto_name_hash(void)
+ {
+ 	static u32 h = 0;
+@@ -217,7 +255,7 @@ static u32 findPropertySlot(ASObject* obj, const char* name, u32 name_length, u3
+ 				return slot;
+ 		}
+ 	}
+-	for (u32 i = 0; i < obj->num_used; i++)
++	for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1))
+ 	{
+ 		if (obj->properties[i].name == NULL || (uintptr_t)obj->properties[i].name < 4096)
+ 			continue;
+@@ -238,6 +276,20 @@ void objectRehashIndex(ASObject* obj)
+ 		rebuildHashIndex(obj);
+ }
+ 
++void objectCloseHoles(ASObject* obj)
++{
++	if (obj == NULL || obj->num_live == obj->num_slots) return;
++	u32 w = 0;
++	for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1))
++	{
++		if (w != i) obj->properties[w] = obj->properties[i];
++		w++;
++	}
++	memset(&obj->properties[w], 0, sizeof(ASProperty) * (obj->num_slots - w));
++	obj->num_slots = w;
++	if (obj->hash_index != NULL) rebuildHashIndex(obj);
++}
++
+ // Null-terminated SWF version-aware name comparison (exposed for tag_stubs.c)
+ // Returns 1 if names match, 0 if they don't
+ int swf_name_match(const char* a, const char* b)
+@@ -395,7 +447,7 @@ void swfMemReport(void)
+ 	for (ASObject* o = g_mt_obj_head; o != NULL; o = o->mt_next) o->mt_mark = 0;
+ 	for (ASObject* o = g_mt_obj_head; o != NULL; o = o->mt_next)
+ 	{
+-		for (u32 i = 0; i < o->num_used; i++)
++		for (u32 i = propNext(o, 0); i < o->num_slots; i = propNext(o, i + 1))
+ 		{
+ 			if (o->properties == NULL) break;
+ 			if (o->properties[i].value.type == ACTION_STACK_VALUE_ARRAY)
+@@ -502,7 +554,8 @@ ASObject* allocObject(SWFAppContext* app_context, u32 initial_capacity)
+ 
+ 	obj->refcount = 1;  // Initial reference owned by caller
+ 	obj->num_properties = initial_capacity;
+-	obj->num_used = 0;
++	obj->num_live = 0;
++	obj->num_slots = 0;
+ 	obj->hash_index = NULL;
+ 	obj->hash_capacity = 0;
+ 
+@@ -736,7 +789,7 @@ void releaseObject(SWFAppContext* app_context, ASObject* obj)
+ #endif
+ 
+ 		// Release all property values
+-		for (u32 i = 0; i < obj->num_used; i++)
++		for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1))
+ 		{
+ 			// Free property name (always heap-allocated)
+ 			if (obj->properties[i].name != NULL)
+@@ -805,7 +858,7 @@ ASProperty* findPropertyRaw(ASObject* obj, const char* name, u32 name_length)
+ {
+ 	if (obj == NULL || name == NULL) return NULL;
+ 	GC_POISON_OBJ(obj, "findPropertyRaw");
+-	if (obj->num_used > 16384 || (obj->num_used > 0 && obj->properties == NULL)) return NULL;
++	if (obj->num_live > 16384 || (obj->num_live > 0 && obj->properties == NULL)) return NULL;
+ 	u32 s = findPropertySlot(obj, name, name_length, name_fold_hash(name, name_length));
+ 	return (s == PROP_HASH_EMPTY) ? NULL : &obj->properties[s];
+ }
+@@ -815,7 +868,7 @@ ASProperty* findPropertyRaw(ASObject* obj, const char* name, u32 name_length)
+ static ASProperty* findPropertyRawH(ASObject* obj, const char* name, u32 name_length, u32 qhash)
+ {
+ 	if (obj == NULL || name == NULL) return NULL;
+-	if (obj->num_used > 16384 || (obj->num_used > 0 && obj->properties == NULL)) return NULL;
++	if (obj->num_live > 16384 || (obj->num_live > 0 && obj->properties == NULL)) return NULL;
+ 	u32 s = findPropertySlot(obj, name, name_length, qhash);
+ 	return (s == PROP_HASH_EMPTY) ? NULL : &obj->properties[s];
+ }
+@@ -844,8 +897,8 @@ ActionVar* getPropertyHashed(ASObject* obj, const char* name, u32 name_length, u
+ 	}
+ 	GC_POISON_OBJ(obj, "getProperty");
+ 
+-	// Safety: reject obviously corrupt objects (garbage num_used or NULL properties with nonzero count)
+-	if (obj->num_used > 16384 || (obj->num_used > 0 && obj->properties == NULL))
++	// Safety: reject obviously corrupt objects (garbage num_live or NULL properties with nonzero count)
++	if (obj->num_live > 16384 || (obj->num_live > 0 && obj->properties == NULL))
+ 	{
+ 		return NULL;
+ 	}
+@@ -876,7 +929,7 @@ ActionVar* getPropertyWithPrototype(ASObject* obj, const char* name, u32 name_le
+ 	GC_POISON_OBJ(obj, "getPropertyWithPrototype");
+ 
+ 	// Safety: reject obviously corrupt objects
+-	if (obj->num_used > 16384 || (obj->num_used > 0 && obj->properties == NULL))
++	if (obj->num_live > 16384 || (obj->num_live > 0 && obj->properties == NULL))
+ 		return NULL;
+ 
+ 	ASObject* current = obj;
+@@ -889,7 +942,7 @@ ActionVar* getPropertyWithPrototype(ASObject* obj, const char* name, u32 name_le
+ 	{
+ 		depth++;
+ 
+-		if (current->num_used > 16384 || (current->num_used > 0 && current->properties == NULL))
++		if (current->num_live > 16384 || (current->num_live > 0 && current->properties == NULL))
+ 			break;
+ 
+ 		// Search own properties first (mirrors getProperty, incl. version hiding)
+@@ -954,7 +1007,7 @@ ASProperty* findPropertyStructWithPrototype(ASObject* obj, const char* name, u32
+ 	{
+ 		depth++;
+ 
+-		if (current->num_used > 16384 || (current->num_used > 0 && current->properties == NULL))
++		if (current->num_live > 16384 || (current->num_live > 0 && current->properties == NULL))
+ 			break;
+ 
+ 		// Search own properties
+@@ -1055,8 +1108,29 @@ void setProperty(SWFAppContext* app_context, ASObject* obj, const char* name, u3
+ 
+ 	// Property doesn't exist - create new one
+ 
+-	// Check if we need to grow the property array
+-	if (obj->num_used >= obj->num_properties)
++#ifdef SWF_PROP_HOLES_VERIFY
++	const u32 need = 2;  // a hole, and the property
++#else
++	const u32 need = 1;
++#endif
++
++	// Check if we need to grow the property array. If a quarter of it is holes,
++	// closing them makes the room. Both can move the properties, and `value` may
++	// point at one of them.
++	ActionVar held;
++	if (obj->num_slots + need > obj->num_properties)
++	{
++		held = *value;
++		value = &held;
++	}
++	if (obj->num_slots + need > obj->num_properties && obj->num_slots >= 4 &&
++	    (obj->num_slots - obj->num_live) >= obj->num_slots / 4
++#ifdef SWF_PROP_HOLES_VERIFY
++	    && SWF_PROP_HOLES_VERIFY == 2
++#endif
++	    )
++		objectCloseHoles(obj);
++	if (obj->num_slots + need > obj->num_properties)
+ 	{
+ 		// Grow by 50% or at least 4 slots, ensuring at least +1
+ 		u32 grow = (obj->num_properties * 3) / 2;
+@@ -1073,8 +1147,8 @@ void setProperty(SWFAppContext* app_context, ASObject* obj, const char* name, u3
+ 		obj->num_properties = new_capacity;
+ 
+ 		// Zero out new slots
+-		memset(&obj->properties[obj->num_used], 0,
+-		       sizeof(ASProperty) * (new_capacity - obj->num_used));
++		memset(&obj->properties[obj->num_slots], 0,
++		       sizeof(ASProperty) * (new_capacity - obj->num_slots));
+ 	}
+ 
+ 	// Placed clips look for an inherited onConstruct only once one exists.
+@@ -1082,15 +1156,21 @@ void setProperty(SWFAppContext* app_context, ASObject* obj, const char* name, u3
+ 		g_onconstruct_defined = 1;
+ 
+ 	// Add new property
+-	u32 index = obj->num_used;
+-	obj->num_used++;
++#ifdef SWF_PROP_HOLES_VERIFY
++	makeHole(&obj->properties[obj->num_slots++]);
++#endif
++	u32 index = obj->num_slots;
++	obj->num_slots++;
++	obj->num_live++;
+ 
+ 	// Allocate and copy property name
+ 	obj->properties[index].name = (char*) HALLOC(name_length + 1);
+ 	if (obj->properties[index].name == NULL)
+ 	{
+ 		fprintf(stderr, "ERROR: Failed to allocate property name\n");
+-		obj->num_used--;
++		obj->num_slots--;
++		obj->num_live--;
++		while (obj->num_slots > 0 && propIsHole(obj, obj->num_slots - 1)) obj->num_slots--;
+ 		return;
+ 	}
+ 	memcpy(obj->properties[index].name, name, name_length);
+@@ -1131,8 +1211,8 @@ void setProperty(SWFAppContext* app_context, ASObject* obj, const char* name, u3
+ 	hashIndexOnInsert(obj, index);
+ 
+ #ifdef DEBUG
+-	printf("[DEBUG] setProperty: obj=%p, created property '%.*s', num_used=%u\n",
+-		(void*)obj, name_length, name, obj->num_used);
++	printf("[DEBUG] setProperty: obj=%p, created property '%.*s', num_live=%u\n",
++		(void*)obj, name_length, name, obj->num_live);
+ #endif
+ }
+ 
+@@ -1177,9 +1257,9 @@ void setPropertyWithFlags(SWFAppContext* app_context, ASObject* obj, const char*
+ 	setProperty(app_context, obj, name, name_length, value);
+ 
+ 	// Override flags on the newly created property (last in array)
+-	if (obj->num_used > 0)
++	if (obj->num_live > 0)
+ 	{
+-		ASProperty* new_prop = &obj->properties[obj->num_used - 1];
++		ASProperty* new_prop = &obj->properties[obj->num_slots - 1];
+ 		if (prop_name_match(new_prop->name, new_prop->name_length, name, name_length))
+ 		{
+ 			new_prop->flags = flags;
+@@ -1232,25 +1312,37 @@ bool deleteProperty(SWFAppContext* app_context, ASObject* obj, const char* name,
+ 			free(obj->properties[i].value.data.string_data.heap_ptr);
+ 		}
+ 
+-		// 2. Free the property name
++		// 2. Take it out of the lookup index, which needs its hash
++		int leave_hole = obj->num_slots >= PROP_HOLE_MIN_SLOTS || obj->num_live != obj->num_slots;
++		if (leave_hole) hashIndexRemove(obj, i);
++
++		// 3. Free the property name
+ 		if (obj->properties[i].name != NULL)
+ 		{
+ 			FREE(obj->properties[i].name);
+ 		}
+ 
+-		// 3. Shift remaining properties down to fill the gap
+-		for (u32 j = i; j < obj->num_used - 1; j++)
++		// 4. Leave a hole (large objects: nothing moves), or shift the later
++		// properties down over the gap
++		obj->num_live--;
++		if (leave_hole)
++		{
++			makeHole(&obj->properties[i]);
++			while (obj->num_slots > 0 && propIsHole(obj, obj->num_slots - 1))
++			{
++				obj->num_slots--;
++				memset(&obj->properties[obj->num_slots], 0, sizeof(ASProperty));
++			}
++			return true;
++		}
++		for (u32 j = i; j < obj->num_slots - 1; j++)
+ 		{
+ 			obj->properties[j] = obj->properties[j + 1];
+ 		}
++		obj->num_slots--;
++		memset(&obj->properties[obj->num_slots], 0, sizeof(ASProperty));
+ 
+-		// 4. Decrement the number of used slots
+-		obj->num_used--;
+-
+-		// 5. Zero out the last slot
+-		memset(&obj->properties[obj->num_used], 0, sizeof(ASProperty));
+-
+-		// 6. Compaction shifted slot indices — rebuild the lookup index.
++		// 5. The shift changed slot indices — rebuild the lookup index.
+ 		if (obj->hash_index != NULL)
+ 			rebuildHashIndex(obj);
+ 
+@@ -1422,10 +1514,10 @@ void printObject(ASObject* obj)
+ 	printf("Object: %p\n", (void*)obj);
+ 	printf("  refcount: %u\n", obj->refcount);
+ 	printf("  num_properties: %u\n", obj->num_properties);
+-	printf("  num_used: %u\n", obj->num_used);
++	printf("  num_live: %u\n", obj->num_live);
+ 	printf("  properties:\n");
+ 
+-	for (u32 i = 0; i < obj->num_used; i++)
++	for (u32 i = propNext(obj, 0); i < obj->num_slots; i = propNext(obj, i + 1))
+ 	{
+ 		printf("    [%u] '%.*s' = ",
+ 			i, obj->properties[i].name_length, obj->properties[i].name);
+@@ -1951,7 +2043,7 @@ static void gcPush(void* p, u8 is_array)
+ // Enrollment filter: the clear pass stamps bit 1 ("member of the live list
+ // this cycle") on every listed object/array; marking requires it. OBJECT/
+ // ARRAY-typed edges can dangle at freed memory (the runtime's own
+-// num_used>16384 corruption guards exist for the same reason), and a garbage
++// num_live>16384 corruption guards exist for the same reason), and a garbage
+ // pointer that merely LOOKS like an object must be neither traced nor swept
+ // (first observed: N title tick 60, a property whose ASProperty bytes were
+ // recycled heap garbage — tracing its "getter" segfaulted).
+@@ -2003,8 +2095,8 @@ void swfGcMarkVar(ActionVar* v)
+ // Trace one object's outgoing edges (same corruption guards as getProperty).
+ static void gcTraceObject(ASObject* o)
+ {
+-	if (o->num_used <= 16384 && o->properties != NULL) {
+-		for (u32 i = 0; i < o->num_used; i++) {
++	if (o->num_live <= 16384 && o->properties != NULL) {
++		for (u32 i = propNext(o, 0); i < o->num_slots; i = propNext(o, i + 1)) {
+ 			swfGcMarkVar(&o->properties[i].value);
+ 			if (o->properties[i].getter != NULL)
+ 				swfGcMarkFunctionPtr(o->properties[i].getter);
+@@ -2062,8 +2154,8 @@ static void gcReleaseIfLiveArray(ASArray* a)
+ 
+ static void gcNeutralizeObject(ASObject* o)
+ {
+-	if (o->num_used <= 16384 && o->properties != NULL) {
+-		for (u32 i = 0; i < o->num_used; i++) {
++	if (o->num_live <= 16384 && o->properties != NULL) {
++		for (u32 i = propNext(o, 0); i < o->num_slots; i = propNext(o, i + 1)) {
+ 			ActionVar* v = &o->properties[i].value;
+ 			if (v->type == ACTION_STACK_VALUE_OBJECT)
+ 				gcReleaseIfLiveObject((ASObject*)(uintptr_t)v->data.numeric_value);
+@@ -2099,8 +2191,8 @@ static void gcNeutralizeArray(ASArray* a)
+ // struct itself for the caller (free now, or poison + park in quarantine).
+ static void gcFreeObjectInnards(SWFAppContext* app_context, ASObject* o)
+ {
+-	if (o->num_used <= 16384 && o->properties != NULL) {
+-		for (u32 i = 0; i < o->num_used; i++) {
++	if (o->num_live <= 16384 && o->properties != NULL) {
++		for (u32 i = propNext(o, 0); i < o->num_slots; i = propNext(o, i + 1)) {
+ 			if (o->properties[i].name != NULL)
+ 				FREE(o->properties[i].name);
+ 			if (o->properties[i].value.type == ACTION_STACK_VALUE_STRING &&
+@@ -2115,7 +2207,8 @@ static void gcFreeObjectInnards(SWFAppContext* app_context, ASObject* o)
+ 	o->hash_index = NULL;
+ 	o->interfaces = NULL;
+ 	o->interface_count = 0;
+-	o->num_used = 0;
++	o->num_live = 0;
++	o->num_slots = 0;
+ 	o->num_properties = 0;
+ }
+ 
+diff --git a/SWFModernRuntime/src/avm2/avm2_function.c b/SWFModernRuntime/src/avm2/avm2_function.c
+index c9dad3a3..3b5324c0 100644
+--- a/SWFModernRuntime/src/avm2/avm2_function.c
++++ b/SWFModernRuntime/src/avm2/avm2_function.c
+@@ -395,6 +395,9 @@ void avm2_register_function_builtins(Avm2Context* ctx)
+ 		if (cls->prototype_obj != NULL)
+ 		{
+ 			// Preserve the constructor link created by builtin_class.
++			// Two objects with one list: an index of one would miss what the other adds.
++			avm2_object_drop_dyn_index(cls->prototype_obj);
++			cls->prototype_obj->dyn_index = fproto->dyn_index = AVM2_DYN_NO_INDEX;
+ 			fproto->dyn_props = cls->prototype_obj->dyn_props;
+ 			fproto->dyn_tail = cls->prototype_obj->dyn_tail;
+ 		}
+diff --git a/SWFModernRuntime/src/avm2/avm2_gc.c b/SWFModernRuntime/src/avm2/avm2_gc.c
+index 230043bb..aa9f5881 100644
+--- a/SWFModernRuntime/src/avm2/avm2_gc.c
++++ b/SWFModernRuntime/src/avm2/avm2_gc.c
+@@ -769,6 +769,7 @@ static void purge_dead_dyn_props(Avm2Context* ctx, Avm2Object* o)
+ 	}
+ 	if (purged)
+ 	{
++		avm2_object_drop_dyn_index(o);
+ 		o->dyn_tail = tail;
+ 		o->dyn_enum_pos = NULL;
+ 		o->dyn_enum_public = 0;
+@@ -779,6 +780,7 @@ static void free_innards(Avm2Context* ctx, Avm2Object* o)
+ {
+ 	SWFAppContext* app = ctx->app;
+ 	if (o->slots != NULL) heap_free(app, o->slots);
++	avm2_object_drop_dyn_index(o);
+ 	for (Avm2DynProp* p = o->dyn_props; p != NULL; )
+ 	{
+ 		Avm2DynProp* next = p->next;
+diff --git a/SWFModernRuntime/src/avm2/avm2_object.c b/SWFModernRuntime/src/avm2/avm2_object.c
+index bf7794fc..4fbf6d7c 100644
+--- a/SWFModernRuntime/src/avm2/avm2_object.c
++++ b/SWFModernRuntime/src/avm2/avm2_object.c
+@@ -8,6 +8,7 @@
+ // persistent root graph between ticks and sweeps the rest. See avm2_gc.h.
+ 
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include <avm2/avm2_gc.h>
+@@ -22,8 +23,8 @@
+ // free per construction (o1heapAllocate 2.60% -> 1.48% Ir, -489M) but grew the
+ // live heap 22% (138 -> 169 MB at 1560 ticks) and cut GC=0 headroom ~17%.
+ // Cause: o1heap bins by `roundUpToPowerOf2(amount + O1HEAP_ALIGNMENT)` with
+-// ALIGNMENT 32, and sizeof(Avm2Object) is 208 -> a 256-byte fragment with only
+-// 16 bytes of slack. Combining crosses a power of 2 for every class with more
++// ALIGNMENT 32, and sizeof(Avm2Object) is 216 -> a 256-byte fragment with only
++// 8 bytes of slack. Combining crosses a power of 2 for every class with more
+ // than one slot: FlxList (2 slots, 64% of constructions) 320 -> 512 bytes,
+ // FlxQuadTree (21 slots, 30%) 768 -> 1024. It only pays above ~57 slots, i.e.
+ // on classes with negligible construction volume. Do not retry without first
+@@ -45,18 +46,170 @@ Avm2Object* avm2_object_alloc(Avm2Context* ctx, uint8_t kind, uint32_t slot_coun
+ 	return obj;
+ }
+ 
+-Avm2DynProp* avm2_object_find_dynamic_entry(Avm2Object* obj, const char* name,
+-                                            uint32_t name_len)
++// ---------------------------------------------------------------------------
++// Index of the dynamic properties
++//
++// dyn_props is a list in enumeration order, and finding a key was a walk of it:
++// an object with n members cost n for every read, write and delete. Once a walk
++// passes more than DYN_INDEX_MIN entries, the object gets an open-addressing
++// table of its live entries by key. The list, and with it the order of for..in,
++// is the same with and without a table.
++//
++// A deleted entry stays in the table, as in the list; a lookup passes over
++// it because it is dead, so whoever sets `dead` need not know of the table. When
++// the collector frees entries it drops the table, and the next long walk builds
++// a new one. Two live entries never have the same key.
++//
++// -DAVM2_DYN_INDEX_VERIFY gives every object a table and compares each answer
++// with the walk.
++// ---------------------------------------------------------------------------
++#ifdef AVM2_DYN_INDEX_VERIFY
++#define DYN_INDEX_MIN 0
++#else
++#define DYN_INDEX_MIN 32
++#endif
++typedef struct Avm2DynIndex
++{
++	uint32_t cap, used;       // a power of two; entries in it, dead ones included
++	Avm2DynProp* last_int;    // the last of the integer-spelled keys that lead the list
++	Avm2DynProp* slots[];
++} Avm2DynIndex;
++
++static int dyn_key_is_index(const char* name, uint32_t name_len);
++
++static uint32_t dyn_hash(const char* name, uint32_t name_len, const Avm2Object* key)
++{
++	if (key != NULL)
++	{
++		uint64_t v = (uint64_t) (uintptr_t) key * 0x9E3779B97F4A7C15ull;
++		return (uint32_t) (v >> 32);
++	}
++	uint32_t h = 2166136261u;
++	for (uint32_t i = 0; i < name_len; i++) h = (h ^ (uint8_t) name[i]) * 16777619u;
++	return h ^ (h >> 15);
++}
++
++static int dyn_is(const Avm2DynProp* p, const char* name, uint32_t name_len,
++                  const Avm2Object* key)
++{
++	if (p->dead || p->key_obj != key) return 0;
++	return key != NULL
++	       || (p->name.len == name_len && memcmp(p->name.utf8, name, name_len) == 0);
++}
++
++void avm2_object_drop_dyn_index(Avm2Object* obj)
++{
++	if (obj->dyn_index == NULL || obj->dyn_index == AVM2_DYN_NO_INDEX) return;
++	free(obj->dyn_index);
++	obj->dyn_index = NULL;
++}
++
++static Avm2DynIndex* dyn_index_new(uint32_t live)
++{
++	uint32_t cap = 64;
++	while (cap < live * 4) cap <<= 1;
++	Avm2DynIndex* x = calloc(1, sizeof(Avm2DynIndex) + cap * sizeof(Avm2DynProp*));
++	if (x != NULL) x->cap = cap;
++	return x;
++}
++
++static void dyn_index_put(Avm2DynIndex* x, Avm2DynProp* p)
++{
++	uint32_t i = p->hash & (x->cap - 1);
++	while (x->slots[i] != NULL) i = (i + 1) & (x->cap - 1);
++	x->slots[i] = p;
++	x->used++;
++}
++
++static void dyn_index_build(Avm2Object* obj)
+ {
++	uint32_t live = 0;
++	for (Avm2DynProp* p = obj->dyn_props; p != NULL; p = p->next) live += !p->dead;
++	Avm2DynIndex* x = dyn_index_new(live);
++	if (x == NULL) return;  // the walk stays
++	int leading = 1;
+ 	for (Avm2DynProp* p = obj->dyn_props; p != NULL; p = p->next)
+ 	{
+-		if (!p->dead && p->key_obj == NULL && p->name.len == name_len
+-		    && memcmp(p->name.utf8, name, name_len) == 0)
++		leading = leading && p->key_obj == NULL
++		          && dyn_key_is_index(p->name.utf8, p->name.len);
++		if (leading) x->last_int = p;
++		if (p->dead) continue;
++		p->hash = dyn_hash(p->name.utf8, p->name.len, p->key_obj);
++		dyn_index_put(x, p);
++	}
++	obj->dyn_index = x;
++}
++
++// The entry just linked into the list.
++static void dyn_index_add(Avm2Object* obj, Avm2DynProp* p)
++{
++	Avm2DynIndex* x = obj->dyn_index;
++	if (x == NULL || x == AVM2_DYN_NO_INDEX) return;
++	p->hash = dyn_hash(p->name.utf8, p->name.len, p->key_obj);
++	if ((x->used + 1) * 2 > x->cap)
++	{
++		uint32_t live = 1;
++		for (uint32_t i = 0; i < x->cap; i++) live += x->slots[i] != NULL && !x->slots[i]->dead;
++		Avm2DynIndex* n = dyn_index_new(live);
++		if (n == NULL)
+ 		{
+-			return p;
++			avm2_object_drop_dyn_index(obj);
++			return;
+ 		}
++		for (uint32_t i = 0; i < x->cap; i++)
++			if (x->slots[i] != NULL && !x->slots[i]->dead) dyn_index_put(n, x->slots[i]);
++		n->last_int = x->last_int;
++		free(x);
++		obj->dyn_index = x = n;
+ 	}
+-	return NULL;
++	dyn_index_put(x, p);
++}
++
++static Avm2DynProp* dyn_walk(Avm2Object* obj, const char* name, uint32_t name_len,
++                             const Avm2Object* key, uint32_t* passed)
++{
++	uint32_t n = 0;
++	Avm2DynProp* p = obj->dyn_props;
++	for (; p != NULL; p = p->next, n++)
++	{
++		if (dyn_is(p, name, name_len, key)) break;
++	}
++	*passed = n;
++	return p;
++}
++
++// The live entry of a name (key NULL) or of an object key, or NULL.
++static Avm2DynProp* dyn_find(Avm2Object* obj, const char* name, uint32_t name_len,
++                             const Avm2Object* key)
++{
++	uint32_t passed;
++	Avm2DynIndex* x = obj->dyn_index;
++	if (x == NULL || x == AVM2_DYN_NO_INDEX)
++	{
++		Avm2DynProp* p = dyn_walk(obj, name, name_len, key, &passed);
++		if (passed > DYN_INDEX_MIN && x == NULL) dyn_index_build(obj);
++		return p;
++	}
++	const uint32_t h = dyn_hash(name, name_len, key);
++	Avm2DynProp* p = NULL;
++	for (uint32_t i = h & (x->cap - 1); (p = x->slots[i]) != NULL; i = (i + 1) & (x->cap - 1))
++	{
++		if (p->hash == h && dyn_is(p, name, name_len, key)) break;
++	}
++#ifdef AVM2_DYN_INDEX_VERIFY
++	if (p != dyn_walk(obj, name, name_len, key, &passed))
++	{
++		fprintf(stderr, "dynamic property index: wrong entry\n");
++		abort();
++	}
++#endif
++	return p;
++}
++
++Avm2DynProp* avm2_object_find_dynamic_entry(Avm2Object* obj, const char* name,
++                                            uint32_t name_len)
++{
++	return dyn_find(obj, name, name_len, NULL);
+ }
+ 
+ Avm2Value* avm2_object_find_dynamic(Avm2Object* obj, const char* name, uint32_t name_len)
+@@ -67,11 +220,8 @@ Avm2Value* avm2_object_find_dynamic(Avm2Object* obj, const char* name, uint32_t
+ 
+ Avm2Value* avm2_object_find_dynamic_obj(Avm2Object* obj, Avm2Object* key)
+ {
+-	for (Avm2DynProp* p = obj->dyn_props; p != NULL; p = p->next)
+-	{
+-		if (!p->dead && p->key_obj == key) return &p->value;
+-	}
+-	return NULL;
++	Avm2DynProp* p = dyn_find(obj, "", 0, key);
++	return (p != NULL) ? &p->value : NULL;
+ }
+ 
+ void avm2_object_set_dynamic_obj(Avm2Context* ctx, Avm2Object* obj, Avm2Object* key,
+@@ -90,19 +240,15 @@ void avm2_object_set_dynamic_obj(Avm2Context* ctx, Avm2Object* obj, Avm2Object*
+ 	if (obj->dyn_tail != NULL) obj->dyn_tail->next = p;
+ 	else obj->dyn_props = p;
+ 	obj->dyn_tail = p;
++	dyn_index_add(obj, p);
+ }
+ 
+ int avm2_object_delete_dynamic_obj(Avm2Object* obj, Avm2Object* key)
+ {
+-	for (Avm2DynProp* p = obj->dyn_props; p != NULL; p = p->next)
+-	{
+-		if (!p->dead && p->key_obj == key)
+-		{
+-			p->dead = 1;  // tombstone (see Avm2DynProp.dead)
+-			return 1;
+-		}
+-	}
+-	return 0;
++	Avm2DynProp* p = dyn_find(obj, "", 0, key);
++	if (p == NULL) return 0;
++	p->dead = 1;  // tombstone (see Avm2DynProp.dead)
++	return 1;
+ }
+ 
+ // Is this name the CANONICAL spelling of a dynamic INTEGER key? ("0" yes, "00"
+@@ -142,16 +288,13 @@ static int dyn_key_is_index(const char* name, uint32_t name_len)
+ Avm2DynProp* avm2_object_set_dynamic(Avm2Context* ctx, Avm2Object* obj, const char* name,
+                                      uint32_t name_len, Avm2Value value)
+ {
+-	for (Avm2DynProp* p = obj->dyn_props; p != NULL; p = p->next)
++	Avm2DynProp* p = dyn_find(obj, name, name_len, NULL);
++	if (p != NULL)
+ 	{
+-		if (!p->dead && p->key_obj == NULL && p->name.len == name_len
+-		    && memcmp(p->name.utf8, name, name_len) == 0)
+-		{
+-			p->value = value;
+-			return p;
+-		}
++		p->value = value;
++		return p;
+ 	}
+-	Avm2DynProp* p = avm2_alloc(ctx, sizeof(Avm2DynProp));
++	p = avm2_alloc(ctx, sizeof(Avm2DynProp));
+ 	memset(p, 0, sizeof(*p));  // key_obj/dead MUST start 0 — string finders skip
+ 	                           // non-NULL key_obj, and the GC traces key_obj; an
+ 	                           // uninitialized value (o1heap reuses freed memory
+@@ -176,9 +319,10 @@ Avm2DynProp* avm2_object_set_dynamic(Avm2Context* ctx, Avm2Object* obj, const ch
+ 	if (dyn_key_is_index(name, name_len))
+ 	{
+ 		// Insert after the last integer-like entry: the list stays partitioned,
+-		// so that entry is always found by scanning from the head.
+-		Avm2DynProp* prev = NULL;
+-		for (Avm2DynProp* q = obj->dyn_props; q != NULL; q = q->next)
++		// so that entry is always found by scanning from the head. An index keeps it.
++		const int indexed = obj->dyn_index != NULL && obj->dyn_index != AVM2_DYN_NO_INDEX;
++		Avm2DynProp* prev = indexed ? obj->dyn_index->last_int : NULL;
++		for (Avm2DynProp* q = indexed ? NULL : obj->dyn_props; q != NULL; q = q->next)
+ 		{
+ 			if (q->key_obj != NULL
+ 			    || !dyn_key_is_index(q->name.utf8, q->name.len)) break;
+@@ -195,6 +339,8 @@ Avm2DynProp* avm2_object_set_dynamic(Avm2Context* ctx, Avm2Object* obj, const ch
+ 			prev->next = p;
+ 		}
+ 		if (p->next == NULL) obj->dyn_tail = p;
++		if (indexed) obj->dyn_index->last_int = p;
++		dyn_index_add(obj, p);
+ 		return p;
+ 	}
+ 	if (obj->dyn_tail != NULL)
+@@ -206,23 +352,18 @@ Avm2DynProp* avm2_object_set_dynamic(Avm2Context* ctx, Avm2Object* obj, const ch
+ 		obj->dyn_props = p;
+ 	}
+ 	obj->dyn_tail = p;
++	dyn_index_add(obj, p);
+ 	return p;
+ }
+ 
+ int avm2_object_delete_dynamic(Avm2Object* obj, const char* name, uint32_t name_len)
+ {
+-	for (Avm2DynProp* p = obj->dyn_props; p != NULL; p = p->next)
+-	{
+-		if (!p->dead && p->key_obj == NULL && p->name.len == name_len
+-		    && memcmp(p->name.utf8, name, name_len) == 0)
+-		{
+-			// A `static const` value prop is DontDelete (see read_only).
+-			if (p->read_only) return -1;
+-			p->dead = 1;  // tombstone (see Avm2DynProp.dead)
+-			return 1;
+-		}
+-	}
+-	return 0;
++	Avm2DynProp* p = dyn_find(obj, name, name_len, NULL);
++	if (p == NULL) return 0;
++	// A `static const` value prop is DontDelete (see read_only).
++	if (p->read_only) return -1;
++	p->dead = 1;  // tombstone (see Avm2DynProp.dead)
++	return 1;
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/SWFModernRuntime/src/libswf/tag_stubs.c b/SWFModernRuntime/src/libswf/tag_stubs.c
+index 17e79ead..83d9b4b3 100644
+--- a/SWFModernRuntime/src/libswf/tag_stubs.c
++++ b/SWFModernRuntime/src/libswf/tag_stubs.c
+@@ -2341,22 +2341,25 @@ int ng_hitTestShapeFromDL(DisplayObject* dl, size_t dl_max,
+ // Depth manipulation (swapDepths, updateDepth)
+ // ---------------------------------------------------------------------------
+ 
++// Re-aim every cached clip's display_obj that pointed at entry a to b, and at b to a.
++static void retargetEntryClips(DisplayObject* a, DisplayObject* b)
++{
++	extern MovieClip* child_mc_cache[];
++	static DisplayObject parked;  // no list, no name: where a's clips wait
++	DisplayObject* const from[3] = { a, b, &parked };
++	DisplayObject* const to[3] = { &parked, a, b };
++	for (int k = 0; k < 3; k++)
++		for (int i = clipEntryNext(from[k], -1); i >= 0; i = clipEntryNext(from[k], i))
++			if (child_mc_cache[i] != NULL && child_mc_cache[i]->display_obj == (void*)from[k])
++				mcSetDisplayObj(child_mc_cache[i], to[k]);
++}
++
+ void ng_updateDisplayDepth(SWFAppContext* app_context, const char* name, int new_as_depth)
+ {
+ 	size_t new_swf_depth = (size_t)(new_as_depth + 16384);
+ 
+ 	// Find the entry by name
+-	size_t old_depth = SIZE_MAX;
+-	for (size_t d = 0; d <= max_depth; d++)
+-	{
+-		if (display_list[d].char_id == 0) continue;
+-		if (display_list[d].instance_name != NULL &&
+-		    strcmp(display_list[d].instance_name, name) == 0)
+-		{
+-			old_depth = d;
+-			break;
+-		}
+-	}
++	size_t old_depth = clipIndexNamedEntry(display_list, 0, max_depth, name, 1);
+ 	if (old_depth == SIZE_MAX || old_depth == new_swf_depth) return;
+ 
+ 	// Ensure display_list is large enough for new_swf_depth
+@@ -2418,10 +2421,9 @@ void ng_updateDisplayDepth(SWFAppContext* app_context, const char* name, int new
+ 		// Update the other MC's cached depth (AS depth = SWF depth - 16384)
+ 		if (display_list[old_depth].instance_name != NULL)
+ 		{
+-			extern int child_mc_count;
+ 			extern MovieClip* child_mc_cache[];
+ 			const char* other_name = display_list[old_depth].instance_name;
+-			for (int _ci = 0; _ci < child_mc_count; _ci++)
++			for (int _ci = clipAnyNameNext(other_name, -1); _ci >= 0; _ci = clipAnyNameNext(other_name, _ci))
+ 			{
+ 				if (child_mc_cache[_ci] != NULL &&
+ 				    strcmp(child_mc_cache[_ci]->name, other_name) == 0)
+@@ -2452,19 +2454,7 @@ void ng_updateDisplayDepth(SWFAppContext* app_context, const char* name, int new
+ 	// a move past the capacity left these pointing into the leaked pre-grow
+ 	// buffer, which still held the entry at its old slot -- right by accident
+ 	// for the mover, and still wrong for in-capacity moves (negative depths).
+-	{
+-		extern int child_mc_count;
+-		extern MovieClip* child_mc_cache[];
+-		DisplayObject* udd_a = &display_list[old_depth];
+-		DisplayObject* udd_b = &display_list[new_swf_depth];
+-		for (int _ci = 0; _ci < child_mc_count; _ci++)
+-		{
+-			MovieClip* _m = child_mc_cache[_ci];
+-			if (_m == NULL) continue;
+-			if (_m->display_obj == (void*)udd_a) mcSetDisplayObj(_m, udd_b);
+-			else if (_m->display_obj == (void*)udd_b) mcSetDisplayObj(_m, udd_a);
+-		}
+-	}
++	retargetEntryClips(&display_list[old_depth], &display_list[new_swf_depth]);
+ 
+ 	// Update max_depth
+ 	if (new_swf_depth > max_depth) max_depth = new_swf_depth;
+@@ -2541,20 +2531,6 @@ DisplayObject* ng_nestedDLSlotOf(MovieClip* mc, size_t* out_idx)
+ 	return holder;
+ }
+ 
+-// Re-aim every cached clip's display_obj that pointed at slot a/b of `base`.
+-static void nested_dl_retarget(DisplayObject* a, DisplayObject* b)
+-{
+-	extern int child_mc_count;
+-	extern MovieClip* child_mc_cache[];
+-	for (int _ci = 0; _ci < child_mc_count; _ci++)
+-	{
+-		MovieClip* _m = child_mc_cache[_ci];
+-		if (_m == NULL) continue;
+-		if (_m->display_obj == (void*)a) mcSetDisplayObj(_m, b);
+-		else if (_m->display_obj == (void*)b) mcSetDisplayObj(_m, a);
+-	}
+-}
+-
+ // swapDepths(number) for a non-root clip. Returns 1 when handled (the caller
+ // must NOT also run the global by-name ng_updateDisplayDepth), 0 to fall back.
+ // Same slot semantics as ng_updateDisplayDepth: placed_at_frame / place_gen
+@@ -2589,9 +2565,8 @@ int ng_nestedUpdateDisplayDepth(SWFAppContext* app_context, MovieClip* mc, int n
+ 		dl[old_idx].depth_swapped = 1;
+ 		dl[new_idx].depth_swapped = 1;
+ 		// The displaced clip (same parent) takes mc's old depth.
+-		extern int child_mc_count;
+ 		extern MovieClip* child_mc_cache[];
+-		for (int _ci = 0; _ci < child_mc_count; _ci++)
++		for (int _ci = clipEntryNext(&dl[new_idx], -1); _ci >= 0; _ci = clipEntryNext(&dl[new_idx], _ci))
+ 		{
+ 			MovieClip* _m = child_mc_cache[_ci];
+ 			if (_m != NULL && _m != mc && _m->parent == mc->parent &&
+@@ -2610,7 +2585,7 @@ int ng_nestedUpdateDisplayDepth(SWFAppContext* app_context, MovieClip* mc, int n
+ 		dl[new_idx].depth_swapped = 1;
+ 		memset(&dl[old_idx], 0, sizeof(DisplayObject));
+ 	}
+-	nested_dl_retarget(&dl[old_idx], &dl[new_idx]);
++	retargetEntryClips(&dl[old_idx], &dl[new_idx]);
+ 	if (new_idx > holder->sprite_max_depth) holder->sprite_max_depth = new_idx;
+ 	while (holder->sprite_max_depth > 0 && dl[holder->sprite_max_depth].char_id == 0)
+ 		holder->sprite_max_depth--;
+@@ -2638,16 +2613,11 @@ int ng_nestedRemoveDisplayEntry(MovieClip* mc)
+ 
+ void ng_swapDisplayDepths(const char* name1, const char* name2)
+ {
++	// The highest depth of each name; one name for both finds no second entry.
+ 	size_t d1 = SIZE_MAX, d2 = SIZE_MAX;
+-	for (size_t d = 0; d <= max_depth; d++)
+-	{
+-		if (display_list[d].char_id == 0) continue;
+-		if (display_list[d].instance_name != NULL)
+-		{
+-			if (strcmp(display_list[d].instance_name, name1) == 0) d1 = d;
+-			else if (strcmp(display_list[d].instance_name, name2) == 0) d2 = d;
+-		}
+-	}
++	for (size_t d = 0; (d = clipIndexNamedEntry(display_list, d, max_depth, name1, 1)) != SIZE_MAX; d++) d1 = d;
++	if (strcmp(name1, name2) != 0)
++		for (size_t d = 0; (d = clipIndexNamedEntry(display_list, d, max_depth, name2, 1)) != SIZE_MAX; d++) d2 = d;
+ 	if (d1 != SIZE_MAX && d2 != SIZE_MAX)
+ 	{
+ 		// Swap the entire display entries (including their transform_ids etc.).
+@@ -2676,23 +2646,16 @@ void ng_swapDisplayDepths(const char* name1, const char* name2)
+ 
+ void ng_renameDisplayEntry(const char* old_name, const char* new_name)
+ {
+-	for (size_t d = 0; d <= max_depth; d++)
++	const size_t d = clipIndexNamedEntry(display_list, 0, max_depth, old_name, 1);
++	if (d == SIZE_MAX) return;
++	// If we own the old name, free it
++	if (display_list[d].instance_name_owned)
+ 	{
+-		if (display_list[d].char_id == 0) continue;
+-		if (display_list[d].instance_name != NULL &&
+-		    strcmp(display_list[d].instance_name, old_name) == 0)
+-		{
+-			// If we own the old name, free it
+-			if (display_list[d].instance_name_owned)
+-			{
+-				free(display_list[d].instance_name);
+-			}
+-			// Must strdup since new_name may point to a stack buffer
+-			dlSetName(&display_list[d], strdup(new_name));
+-			display_list[d].instance_name_owned = 1;
+-			return;
+-		}
++		free(display_list[d].instance_name);
+ 	}
++	// Must strdup since new_name may point to a stack buffer
++	dlSetName(&display_list[d], strdup(new_name));
++	display_list[d].instance_name_owned = 1;
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/demos/runtime-swf/loadmovie_c_inspect/test_harness.c b/demos/runtime-swf/loadmovie_c_inspect/test_harness.c
+index ad2c33b9..4290ccaf 100644
+--- a/demos/runtime-swf/loadmovie_c_inspect/test_harness.c
++++ b/demos/runtime-swf/loadmovie_c_inspect/test_harness.c
+@@ -53,18 +53,18 @@ static void format_value(ActionVar* v, char* buf, int buf_size)
+ static void dump_object_props(ASObject* obj, const char* label, int max_show)
+ {
+ 	if (obj == NULL) { printf("  %s: (null)\n", label); return; }
+-	printf("  %s: %u used / %u allocated\n", label, obj->num_used, obj->num_properties);
++	printf("  %s: %u used / %u allocated\n", label, obj->num_live, obj->num_properties);
+ 	int shown = 0;
+ 	for (u32 i = 0; i < obj->num_properties && shown < max_show; i++) {
+ 		ASProperty* p = &obj->properties[i];
+-		if (p->name == NULL) continue;
++		if (i >= obj->num_slots || propIsHole(obj, i)) continue;
+ 		char val_buf[256];
+ 		format_value(&p->value, val_buf, sizeof(val_buf));
+ 		printf("    %s = %s\n", p->name, val_buf);
+ 		shown++;
+ 	}
+-	if (shown < (int)obj->num_used)
+-		printf("    ... and %d more\n", (int)obj->num_used - shown);
++	if (shown < (int)obj->num_live)
++		printf("    ... and %d more\n", (int)obj->num_live - shown);
+ }
+ 
+ static void after_tick(SWFAppContext* ctx, int tick)
+@@ -98,7 +98,7 @@ static void after_tick(SWFAppContext* ctx, int tick)
+ 			printf("  value: %s\n", buf);
+ 		}
+ 		/* Show a few _global properties to see what's there */
+-		printf("  _global property count: %u\n", global_object->num_used);
++		printf("  _global property count: %u\n", global_object->num_live);
+ 	}
+ 
+ 	/* 4. var_array scan */
+diff --git a/ruffle-tests/tests/swfs/avm1/external_interface/test_harness.c b/ruffle-tests/tests/swfs/avm1/external_interface/test_harness.c
+index 8a778e2c..7f405abb 100644
+--- a/ruffle-tests/tests/swfs/avm1/external_interface/test_harness.c
++++ b/ruffle-tests/tests/swfs/avm1/external_interface/test_harness.c
+@@ -171,7 +171,7 @@ static int ev_format(SWFAppContext* ctx, ActionVar* v, char* buf, int sz, int de
+ 		/* Collect enumerable properties, sort by key */
+ 		KeyVal kvs[128];
+ 		int kv_count = 0;
+-		for (u32 i = 0; i < obj->num_used && kv_count < 128; i++)
++		for (u32 i = propNext(obj, 0); i < obj->num_slots && kv_count < 128; i = propNext(obj, i + 1))
+ 		{
+ 			if (!(obj->properties[i].flags & 0x01)) continue; /* skip non-enumerable */
+ 			char name_buf[256];
