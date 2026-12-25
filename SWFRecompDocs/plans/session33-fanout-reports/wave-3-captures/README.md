@@ -12,3 +12,4 @@
 `avm1_morph_shapes_*`: the movie as delivered crashes Flash Player, because one morph edge has FillStyle1 only (seen before in landing 2). It was captured after that edge was turned around so that it has FillStyle0; the corrected generator goes in with the landing.
 
 `avm1_draw_blend_modes` was captured twice: with `null` for the matrix `BitmapData.draw` returns -4 and draws nothing, so the movie now passes `new Matrix()`; the trace kept here is the second one.
+| `fill_paints/` | requests 1 to 5 of `w3-fill-paints` | `direct_shot.py`, `run_trace.py` | the four `translucent_bitmap` traces differ from ours in the JPEG with alpha (`src3`: Flash cuts `c * a / 255`); `avm2_child_bitmap_fill_*`: the two halves of `draw()` differ in Flash |

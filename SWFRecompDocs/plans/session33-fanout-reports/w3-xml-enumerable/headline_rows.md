@@ -1,6 +1,6 @@
 # Every headline row, before and after
 
-Before = clean master `a41ad895`; after = the second delivery on `67753e2e`, `--recompile`. Same box.
+Before = clean master `a41ad895`; after = the third delivery, `--recompile`. Same box.
 
 | row | graphics before | graphics after | no-graphics before | no-graphics after |
 |---|---|---|---|---|
