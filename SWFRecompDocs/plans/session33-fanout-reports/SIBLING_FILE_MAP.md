@@ -26,6 +26,7 @@
 | slot | files / functions |
 |---|---|
 | w2-gradient-spread | `gradient_ramp.h` and its WGSL twin |
+| w2-stage3d-tail | `avm2_stage3d.c`; `BitmapData.draw` of blurred sprites (`avm2_bitmap.c`, `avm2_filters.c`) |
 | w2-arc-joins | `render_webgpu.c`: `lqs_join`, `lqs_bent`, caps, stroke widths |
 | w2-loaded-spawn | `action.c` `actionCloneSprite`, attach and duplicate; `tag.c` `ng_cloneSprite` |
 | w2-enterframe-goto | `action_queue.c`, goto drains in `swf.c`, `swf_core.c`, `tag.c` |

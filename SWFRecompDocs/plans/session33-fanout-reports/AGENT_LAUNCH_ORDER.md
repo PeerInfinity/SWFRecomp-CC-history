@@ -35,7 +35,7 @@ Slots 1 to 12 launched 2026-12-25 00:01 PT (base: master `2ebe3ad2e`, code `d69e
 | 4 | w2-enterframe-goto | session_018CoDi4NWt8Z1Er57BASp9E |
 | 5 | w2-definefont4 | session_018CoDi5Wb6RwqbnQc3ecm3W |
 | 6 | w2-clip-tables | session_018CoDi7dzeXdmgjbsicZp5b |
-| 7 | w2-stage3d-tail | @ID@ |
+| 7 | w2-stage3d-tail | session_018CoDi3QWB32jLW1V6nKtJT (03:35 PT, base `8af362056`) |
 
 Launched 2026-12-25 02:26 PT, base master `acd6e697e`. More follow once the four open renderer slots of wave 1 have landed.
 
