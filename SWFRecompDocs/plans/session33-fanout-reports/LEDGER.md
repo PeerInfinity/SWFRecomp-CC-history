@@ -15,7 +15,9 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 9 | browser-loaded-clicks, branch 2 (bare properties in `tellTarget`) | `d57c4b43f` | new `regression/avm1_clip_state_reads` | none | reaches every AVM1 row that writes a bare property; a moved AVM1 trace row is first suspected here |
 | 10 | w1-text-rows | `62f86f0c2` | none | pass: `text/style_changes_in_html` (new golden); 8 `air` pictures of `visual/edittext/edittext_selection_color`, missing before | `visual/definefont4` 15,975 to 3,474; `from_shumway/captions` 6,528 to 8,820 until its swap |
 | 11 | w1-stage3d | `62c45e3ef` | none | `avm2/stage3d_raytrace` pass | table in its report; `avm2/stage3d_ignore_sampler_override` sits exactly on its limit (1,935) |
-| 12 | w1-pixel-tail, second delivery | the commit after #11 | new `regression/cached_disc_low`, `lowq_twip_round`, `lowq_avm2_twip_round` | the 3 new rows pass; **pass to fail: `visual/filters/displacement_map_scales_with_screen`** (2,609; 0 from Flash LNX, golden swap asked for) | `visual/filters/blur_size_grows` 45 to 27 |
+| 12 | w1-pixel-tail, second delivery | `7e439eec3` | new `regression/cached_disc_low`, `lowq_twip_round`, `lowq_avm2_twip_round` | the 3 new rows pass; **pass to fail: `visual/filters/displacement_map_scales_with_screen`** (2,609; 0 from Flash LNX, golden swap asked for) | `visual/filters/blur_size_grows` 45 to 27 |
+| 13 | w1-frame-loop | `acd6e697e` | none | none | instructions only; `MovieClip` name, parent, depth, display_obj read-only from here on |
+| | coordinator | `0b350c182` | none | none | browser only: the first Stage3D readback gave up after 3 s without a word |
 
 **Not landed yet:** `w1-avm2-ops` (delivered; no status moves expected). Its open point: clang does up to 12 % more work for the generated code. Time the browser build and the frame on a real GPU before deciding on the inline `add`.
 
@@ -26,12 +28,16 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 **Second deliveries** (seen by `archive_branch.sh -n`, 2026-12-25): `w1-trace-small`, `w1-text-rows` and `w1-high-curves` only remade their patch against newer master; a 3-way merge adds nothing to master. `w1-pixel-tail` brought new code (#12).
 **Archive one slug at a time:** a branch that merged another slot's work carries an old copy of that slot's report. Take only files whose name starts with the slug.
 
+**Browser checks, 2026-12-25** (Chrome, software GPU; correctness only): `stage3d_rotating_cube` draws and its loop runs on; `context3d_draw_to_bitmap_data` prints Flash's values after `0b350c182`; AVM1 child-movie builds link with the frame loop in and `avm1_list_growth_queued_constructor` prints its golden. `away3d` not run.
+
 ## Interim gradings
 
 - #1: run 51757031786 (graphics, full, images) on `e30d52b7d`: landings 1 and 2. Pictures 712 pass / 70 fail, 0 regressions, gain `regression/avm2_turned_vary_low`. Trace: one move, `from_shumway/as3-loader/bug1157243/empty` pass to output_mismatch; it also failed at `57908c1e2` and then passed, and passes locally: a row that is not deterministic, cause not found.
 - After #1: three rows get a picture golden, all pass: `regression/avm2_graphics_runtime` (20), `avm2_morph` (0), `avm2_timeline_solid` (604).
-- #2: graphics (full, images) 51765437653 and no-graphics (full) 51765450802, both on `3a8fbcfd0`: landings 3 to 6. NOT GRADED YET.
-- #3 will hold landings 7 to 10 and what follows.
+- #2: graphics (full, images) 51765437653 and no-graphics (full) 51765450802, both on `3a8fbcfd0`: landings 3 to 6 (results `bf8c0f10f`, `f2e3b6e56`, merged). **0 regressions on both axes, every predicted flip there.**
+  Trace: graphics 5,255 pass / 85 / 74 of 5,414, no-graphics 5,253 / 85 / 76. One old row gained (`avm2/sprite_dropTarget`); `bug1157243/empty` passes again. Pictures: 726 pass / 64 fail.
+  Failing pictures that moved: `acid-mask` 01, 05, 10 by -76 %; `shape_test` -16 %; `fills_and_lines` +4 % and `acid-color-0` +3 %, whose goldens are not Flash's.
+- #3: graphics (full, images) 51771155180 and no-graphics (full) 51771157730, both on `0b350c182`: landings 7 to 13. NOT GRADED YET. (Check which id is which mode.)
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 
