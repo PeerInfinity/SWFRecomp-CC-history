@@ -86,3 +86,13 @@ Launched 2026-12-25 10:46 PT, base master `b0b826f6c`.
 | 1 | w6-edge-switch | session_018CoDi5bfhBVRQyuv6f4epi |
 
 Maintainer's ruling behind it (⚖ the maintainer 2026-12-25, 12:00 PT, through the decisions liaison; record checked in its transcript): a Fast / Accurate switch in browser builds, accurate by default if real games (N, Snake, Doodle Jump) stay smooth, otherwise fast.
+
+## Wave 7 (cloud)
+
+| # | slug | session id / outcome |
+|---|---|---|
+| 1 | w7-field-variables | session_018CoDi5Wmm5NGkMDXFqZHcM |
+| 2 | w7-align-zones | session_018CoDi6ZevV62ucqKEqd2Uf |
+| 3 | w7-event-order | session_018CoDi6eSQaPQ4jWwAjkAGx |
+
+Launched 2026-12-25 about 14:00 PT, base master `0d31a7b94`.
