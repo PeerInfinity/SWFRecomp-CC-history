@@ -138,6 +138,7 @@ Pictures `<name>.{lnx,win}.png`, at the quality of the test; traces `<name>.lnx.
 | `drop_target` | Flash logs `TypeError: Error #1009` and `at MethodInfo-2()` once, which the golden of `avm2/sprite_dropTarget` does not have |
 | `child_goto_alone` | `gotoAndStop(1)` from `_root.onEnterFrame` in a main movie: the next tick is `tick 7 in 1`, as in a child; ours goes on to frame 2 |
 | `file_cancel`, `file_select` | the first line is `fileList = ` with nothing after it; then the player waits in its file dialog |
+| `file_cancel_dialog` | the same with the dialog cancelled (`run_trace.py --type` with an Escape character, two equal runs): `target.fileList = ` is empty too |
 | `applyfilter_kernels` | line 4 is `false`: a blur from an opaque source into a transparent target follows the rule of the other pairs |
 | `applyfilter_convolution` | `applyFilter` with a plain object returns -5, not -1 |
 | `filter_list_overflow`, `bevel_sample`, `glow_kernels`, `gradient_opaque`, `draw_filtered` | equal to the goldens of their `regression` rows |
