@@ -1,6 +1,131 @@
+**FIFTH DELIVERY, final.** Apply `w2-definefont4-5.patch` to master `b0b826f6c` with `git apply --binary`. The fourth delivery is on master (`8db0a63b1`); this patch is only what comes on top.
+
+# w2-definefont4: DefineFont4 text, `cff` text on a surface with an alpha
+
+Status: final. The slot is finished.
+
+## Verdicts
+
+1. **The capture `textline_cff_layer` showed one difference, and it is fixed:** 43,403 to 11,309 channels off, 24,332 to 379 of them by more than 2 levels. What is left is mostly one level, on curves, as in the other captures.
+2. **The rule:** a transparent BitmapData, a LAYER, a filter and `cacheAsBitmap` all look the same in Flash. There the coverage `c` becomes an alpha through one of five fixed curves, chosen by the luminance of the ink. My interpolated curve was wrong.
+
+   | ink | luminance | alpha |
+   |---|---|---|
+   | black | 0 | `1 - (1 - c)^(1/1.8)` |
+   | blue; red at alpha 0.5 | 29; 38 | `1 - (1 - c)^(1/1.6)` |
+   | red; 0x666666 | 76; 102 | `1 - (1 - c)^(1/1.1)` |
+   | green | 150 | `c^(1/1.22)` |
+   | white | 255 | `c^(1/1.525)` |
+
+   With Flash's own coverage as the input, each of the five colours of the capture is met at all of its 209 levels but the full one, which is one lower: Flash cuts the ink (`colour a >> 8`) there too.
+3. **`cacheAsBitmap` was wrong in kind:** we blended such a line with the stage. It now counts as a surface with an alpha, also when the property is set on a parent.
+4. **Two assumptions of the fourth delivery are confirmed and unchanged:** `draw()` into an opaque bitmap, and an ink of any colour at alpha 0.5, blend as on the stage.
+5. **Still a guess: where one curve ends and the next begins.** The steps are known at seven inks only; I put the bounds halfway between them. A colour near a bound can get its neighbour's curve.
+
+## Before landing
+
+- Changed: `cff_raster.h`, `avm2_abc.h`, `avm2_text.c`, `avm2_bitmap.c`, `avm2_display.c`. The recompiler and `render_webgpu.c` are untouched, and only `cff` TextLines reach the changed code.
+- Grade as an AVM2 runtime change: `categories=full`, graphics, `images=true`, plus no-graphics.
+- I could not build the browser arms (no Emscripten here).
+
+## New files
+
+- `ruffle-tests/tests/swfs/regression/avm2_textline_cff_layer/{create_test_swf.py,output.expected.png,output.txt,test.swf,test.toml}`, also in `render_canary_tests.txt` and in the suite's README.
+
+Beside this report, not graded: `w2-definefont4/textline_cff_layer/` and `w2-definefont4/textline_cff_steps/`, each `create_test_swf.py` and `test.toml`.
+
+## Before and after
+
+Same box, `--mode=graphics --recompile`; before is a clean `b0b826f6c`. No shared row moves.
+
+| row | trace before | trace after | picture before (channels) | picture after |
+|---|---|---|---|---|
+| `visual/definefont4` | pass | pass | fail, 21 (limit 0) | fail, 21 (limit 0) |
+| `avm2/font_enumeratefonts` | pass | pass | none | none |
+| `avm2/textblock_createline_errors` | pass | pass | none | none |
+| `avm2/textblock_createline_fte` | pass | pass | none | none |
+| `avm2/textblock_line_changes` | pass | pass | none | none |
+| `avm2/textblock_properties` | pass | pass | none | none |
+| `avm2/textblock_recreate_text_line_width` | pass | pass | none | none |
+| `avm2/textblock_recreateline` | pass | pass | none | none |
+| `avm2/textblock_releaselines` | pass | pass | none | none |
+| `avm2/textline_atom_index_at_char_index` | pass | pass | none | none |
+| `avm2/textline_has_tabs` | pass | pass | none | none |
+| `avm2/textline_inapplicable_properties` | pass | pass | none | none |
+| `avm2/textline_metrics` | pass | pass | none | none |
+| `avm2/textline_name` | pass | pass | none | none |
+| `avm2/textline_raw_text_length` | pass | pass | none | none |
+| `avm2/textline_splitting_basic` | pass | pass | none | none |
+| `avm2/textline_throwerror` | pass | pass | none | none |
+| `avm2/textline_validity` | pass | pass | none | none |
+| `regression/avm1_bitmapdata_draw_edittext` | pass | pass | none | none |
+| `regression/avm1_bitmapdata_draw_text_glyph_cx` | pass | pass | none | none |
+| `regression/avm1_draw_text` | pass | pass | pass, 0 (limit 0) | pass, 0 (limit 0) |
+| `regression/avm1_edittext_rotated_glyphs` | pass | pass | pass, 0 (limit 24) | pass, 0 (limit 24) |
+| `regression/avm1_edittext_scaled_glyphs` | pass | pass | pass, 3 (limit 9) | pass, 3 (limit 9) |
+| `regression/avm2_bitmapdata_draw_edittext_box` | pass | pass | none | none |
+| `regression/avm2_bitmapdata_draw_text_glyph_cx` | pass | pass | none | none |
+| `regression/avm2_bitmapdata_draw_textfield` | pass | pass | none | none |
+| `regression/avm2_draw_text` | pass | pass | pass, 0 (limit 0) | pass, 0 (limit 0) |
+| `regression/avm2_text_high` | pass | pass | pass, 3,687 (limit 4,136) | pass, 3,687 (limit 4,136) |
+| `regression/avm2_textline_cff_color` | pass | pass | pass, 1,074 (limit 1,074) | pass, 1,074 (limit 1,074) |
+| `regression/avm2_textline_normal` | pass | pass | pass, 450 (limit 450) | pass, 450 (limit 450) |
+| `regression/avm2_textline_normal_high` | pass | pass | pass, 1,404 (limit 1,404) | pass, 1,404 (limit 1,404) |
+| `regression/avm2_textline_recreate_reset` | pass | pass | none | none |
+| `regression/avm2_textline_shaping` | pass | pass | pass, 367 (limit 367) | pass, 367 (limit 367) |
+| `regression/lowq_avm2_text` | pass | pass | pass, 24 (limit 24) | pass, 24 (limit 24) |
+| `regression/lowq_glyph_probe_df2` | pass | pass | pass, 4,767 (limit 4,800) | pass, 4,767 (limit 4,800) |
+| `regression/lowq_glyph_probe_df3` | pass | pass | pass, 84 (limit 100) | pass, 84 (limit 100) |
+| `regression/lowq_static_text` | pass | pass | pass, 6,195 (limit 6,195) | pass, 6,195 (limit 6,195) |
+| `text/auto_size/height` | pass | pass | pass, 3 (limit 3) | pass, 3 (limit 3) |
+| `text/auto_size/return` | pass | pass | pass, 12 (limit 18) | pass, 12 (limit 18) |
+| `text/auto_size/width` | pass | pass | pass, 18 (limit 18) | pass, 18 (limit 18) |
+| `text/br_at_start` | pass | pass | pass, 0 (limit 8) | pass, 0 (limit 8) |
+| `text/html_entity_parsing` | pass | pass | none | none |
+| `text/html_entity_whitespace` | pass | pass | none | none |
+| `text/links_in_scrolled_text` | pass | pass | none | none |
+| `text/style_changes_in_html` | pass | pass | pass, 0 (limit 0) | pass, 0 (limit 0) |
+| `text/text_caret_placement_align` | pass | pass | none | none |
+| `text/text_caret_placement_leading` | pass | pass | none | none |
+| `text/text_caret_placement_scroll` | pass | pass | none | none |
+| `text/text_caret_placement_translated_bounds` | pass | pass | none | none |
+| `visual/edittext/edittext_justify` | pass | pass | pass, 0 (limit 0) | pass, 0 (limit 0) |
+| `visual/fonts/device-font` | pass | pass | fail, 3,720 (limit 3) | fail, 3,720 (limit 3) |
+| `regression/avm2_textline_cff_layer` | new | pass | new | pass, 379 (limit 379, tolerance 2) |
+
+**No-graphics, after only:** all 18 pass: `avm2/textline_metrics`, `avm2/textblock_recreate_text_line_width`, `avm2/textline_atom_index_at_char_index`, `avm2/textline_splitting_basic`, `avm2/textline_validity`, `avm2/textblock_createline_fte`, `avm2/bitmapdata_draw`, `visual/definefont4`, `regression/avm2_textline_recreate_reset`, `regression/avm2_bitmapdata_draw_textfield`, `regression/avm2_bitmapdata_draw_text_glyph_cx`, `regression/avm2_textline_shaping`, `regression/avm2_textline_normal`, `regression/avm2_textline_normal_high`, `regression/avm2_textline_cff_color`, `regression/avm2_textline_cff_layer`, `regression/avm1_draw_text`, `regression/avm2_draw_text`.
+
+**Not run:** the render canary (only `cff` TextLines reach this change, and every row with one is in the table) and the whole `regression` suite.
+
+## EXPECTED-FLIP LEDGER
+
+| row | trace | pixels |
+|---|---|---|
+| `regression/avm2_textline_cff_layer` | new, pass | new, pass at its budget |
+
+Nothing else should move on either axis. `visual/definefont4` stays failing at 21 channels.
+
+## Unfinished
+
+- The bounds of the five curves. *Completion mechanism:* the oracle request below; only the five numbers in `cff_curve` (`cff_raster.h`) would change.
+- **Many colours in one frame.** On a surface with an alpha each colour of `cff` text takes up to 255 of the frame's 4,096 colour slots. My first version ran out after 58 short lines of different colours and drew the rest with the old jagged outline, which clean master does not do for `cacheAsBitmap`; no graded row showed it, `textline_cff_steps` did. Now, once half the pool is gone, lines share white slots and a colour transform tints them: all 224 lines of that movie are smooth. Forced on all of `textline_cff_layer`, this path is at most 2 levels from the exact one and leaves 559 channels more than 2 levels from Flash instead of 379. Each such line takes one of the frame's 256 spare colour transform slots. *Completion mechanism:* the texture path named in the fourth delivery.
+- Grey ink in a LAYER or under a filter is one level off at 54 more pixels than in a cached bitmap: a colour of 8 bits times an alpha does not reach every level.
+- `draw()` of a line with `cacheAsBitmap` into an opaque bitmap: not captured, treated as without it.
+
+## New unclaimed leads
+
+None.
+
+## LOCAL ORACLE REQUESTS
+
+1. **FLASH**, the movie of `w2-definefont4/textline_cff_steps/`, picture, LOW, 960 x 420. Make it with `python3 create_test_swf.py` in that directory (needs the downloaded `visual` and `avm2` mirrors); `test.swf` must have md5 `9aac769dbeadd7ff189d276a965d5b4d`. 64 greys and 16 steps each of red, green and blue, with `cacheAsBitmap`, on white and on black. It gives the bounds and shows whether they go by this luminance.
+
+---
+
+# The fourth delivery, as landed
+
 **FOURTH DELIVERY, final.** Apply `w2-definefont4-4.patch` to master `3974aed13` with `git apply --binary`. It replaces `w2-definefont4-3.patch`; do not use that one.
 
-# w2-definefont4: DefineFont4 text
 
 Status: final, merged with master `3974aed13` (`w3-draw-text` included). The first patch is already on master (`c373b97fa`).
 
