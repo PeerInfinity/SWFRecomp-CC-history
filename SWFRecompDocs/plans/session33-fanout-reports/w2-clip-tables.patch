@@ -1,0 +1,2287 @@
+diff --git a/SWFModernRuntime/include/actionmodern/action.h b/SWFModernRuntime/include/actionmodern/action.h
+index 8bc7f8b4..8bd2d334 100644
+--- a/SWFModernRuntime/include/actionmodern/action.h
++++ b/SWFModernRuntime/include/actionmodern/action.h
+@@ -330,6 +330,10 @@ int clipNameNext(const char* name, int i);   // live clips only
+ int clipNamedChildNext(const char* name, const MovieClip* parent, int i);
+ int clipChildNext(const MovieClip* parent, int i);
+ int clipEntryNext(const void* entry, int i);
++int clipListNext(const DisplayObject* list, int i);   // its entry's child list is `list`
++int clipDepthNext(const MovieClip* parent, int depth, int i);
++int clipAnyNameNext(const char* name, int i);   // removed clips too
++int clipSlotOf(const MovieClip* mc);            // or -1
+ int* clipSlotsInList(const DisplayObject* base, size_t cap, int* n);
+ int clipParentsCached(void);
+ int* clipSlotsBelow(const MovieClip* top, int* n);
+diff --git a/SWFModernRuntime/include/libswf/swf.h b/SWFModernRuntime/include/libswf/swf.h
+index 8e410d8e..e8618c8b 100644
+--- a/SWFModernRuntime/include/libswf/swf.h
++++ b/SWFModernRuntime/include/libswf/swf.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <string.h>
+ #include <stackvalue.h>
+ 
+ // Forward declaration for o1heap
+@@ -199,7 +200,8 @@ typedef struct DisplayObject
+ 	// freed through — the buffer is aliased by the CI-mode attachMovie
+ 	// registration entry AND the attached clip's own standalone display_obj,
+ 	// and freeing through one alias must not leave the other dangling.
+-	struct DisplayObject* sprite_display_list;
++	// Read-only here: written with dlSetList (see below the struct).
++	union { struct DisplayObject* const sprite_display_list; struct DisplayObject* sprite_display_list_rw; };
+ 	size_t sprite_max_depth;
+ 	size_t sprite_dl_capacity;
+ 	size_t sprite_current_frame;
+@@ -207,7 +209,7 @@ typedef struct DisplayObject
+ 	u8 attach_registration;       // CI modes: this entry is ng_attachMovie's REGISTRATION copy of a non-root attached clip in its parent's sprite_display_list (lookup/render alias sharing the clip's child-list buffer). Its timeline is owned by ng_advance_attached_clip_playheads, so the timeline advance walks skip it (else its children double-advance). Cleared by tagPlaceObject2.
+ 	int sprite_manual_next_frame;  // pending manual frame nav
+ 	size_t sprite_next_frame;      // target frame
+-	char* instance_name;           // from PlaceObject2 HasName (or NULL)
++	union { char* const instance_name; char* instance_name_rw; };  // from PlaceObject2 HasName (or NULL); written with dlSetName
+ 	u8 instance_name_owned;        // 1 if instance_name was malloc'd (auto-assigned), 0 if pointer to static string
+ 	// Clip actions (PlaceObject2 HasClipActions)
+ 	ClipAction* clip_actions;
+@@ -402,6 +404,30 @@ typedef struct DisplayObject
+ 	u32 ts_sel_id;
+ } DisplayObject;
+ 
++// Two indexes (action.c, "List names" and the clip registry) know which entries
++// have a name and which clips' entries hold a list. So these are the only ways to
++// write DisplayObject's two const fields. The const members also make `*a = *b` a
++// compile error, and the macros below do the same for memcpy onto an entry.
++// Zeroing an entry with memset is allowed: the indexes may know too much, never
++// too little, because every hit is tested again.
++void dlSetName(DisplayObject* e, char* name);
++void dlEntryListChanged(DisplayObject* e);
++static inline void dlSetList(DisplayObject* e, DisplayObject* list)
++{
++	if (e->sprite_display_list == list) return;
++	e->sprite_display_list_rw = list;
++	dlEntryListChanged(e);
++}
++void dlEntryCopy(DisplayObject* dst, const DisplayObject* src);
++void dlGrowChildList(SWFAppContext* app_context, DisplayObject* e, size_t new_cap);
++// Copies the first `n` entries of a list to a new one that no clip points at yet.
++void dlEntriesMove(DisplayObject* dst, const DisplayObject* src, size_t n);
++#if !defined(__cplusplus) && !defined(DL_RAW_COPY)
++void dl_copy_entries_with_dlEntryCopy(void);
++#define memcpy(dst, ...)  _Generic((dst), DisplayObject*: dl_copy_entries_with_dlEntryCopy, default: memcpy)(dst, __VA_ARGS__)
++#define memmove(dst, ...) _Generic((dst), DisplayObject*: dl_copy_entries_with_dlEntryCopy, default: memmove)(dst, __VA_ARGS__)
++#endif
++
+ typedef struct KeyState {
+ 	uint8_t down[256];     // 1 if key currently held (indexed by ASCII/keyCode)
+ 	uint8_t toggled[256];  // toggle state for lock keys (CapsLock=20, NumLock=144, ScrollLock=145)
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index 925f7148..ad7748a2 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -26335,7 +26335,7 @@ int child_mc_count = 0;
+ //
+ // -DSWF_CLIP_INDEX_VERIFY checks at each step that no slot was passed over.
+ // ---------------------------------------------------------------------------
+-enum { CR_NAME, CR_NAMED_CHILD, CR_CHILD, CR_ENTRY, CR_KINDS };
++enum { CR_NAME, CR_ANY_NAME, CR_NAMED_CHILD, CR_CHILD, CR_ENTRY, CR_LIST, CR_DEPTH, CR_KINDS };
+ #define CR_BUCKETS 16384       // a power of two
+ typedef struct {               // slot numbers are stored + 1, so 0 is none
+ 	u16 head[CR_BUCKETS], tail[CR_BUCKETS], last[CR_BUCKETS];   // last: the newest link
+@@ -26415,8 +26415,20 @@ static void crLinkName(int i)
+ 	g_cr_odd_names += !plain - g_cr_odd_name[i];
+ 	g_cr_odd_name[i] = !plain;
+ 	crLink(CR_NAMED_CHILD, i, crBucket(h ^ ciPtrHash(mc->parent)));
++	crLink(CR_ANY_NAME, i, crBucket(h));
+ 	if (mc->depth != INT_MIN) crLink(CR_NAME, i, crBucket(h)); else crUnlink(CR_NAME, i);
+ }
++static u32 crDepthBucket(const MovieClip* parent, int depth)
++{
++	return crBucket(ciPtrHash(parent) ^ ((u32) depth * 0x9E3779B1u));
++}
++static void crLinkDepth(int i)
++{
++	const MovieClip* mc = child_mc_cache[i];
++	const u32 b = crDepthBucket(mc->parent, mc->depth);
++	if (mc->depth == INT_MIN) crUnlink(CR_DEPTH, i);
++	else if (g_cr[CR_DEPTH].bucket[i] != b + 1) crLink(CR_DEPTH, i, b);
++}
+ static void crSetStray(int i, int stray)
+ {
+ 	g_cr_strays += stray - g_cr_stray[i];
+@@ -26428,10 +26440,19 @@ static void crLinkParent(int i)
+ 	crLink(CR_CHILD, i, crBucket(ciPtrHash(p)));
+ 	crSetStray(i, p != NULL && p != &root_movieclip && p->cache_slot == 0);
+ }
++static void crLinkList(int i)
++{
++	const DisplayObject* e = (const DisplayObject*) child_mc_cache[i]->display_obj;
++	const DisplayObject* l = e != NULL ? e->sprite_display_list : NULL;
++	const u32 b = crBucket(ciPtrHash(l));
++	if (l == NULL) crUnlink(CR_LIST, i);
++	else if (g_cr[CR_LIST].bucket[i] != b + 1) crLink(CR_LIST, i, b);
++}
+ static void crLinkEntry(int i)
+ {
+ 	const void* e = child_mc_cache[i]->display_obj;
+ 	if (e != NULL) crLink(CR_ENTRY, i, crBucket(ciPtrHash(e))); else crUnlink(CR_ENTRY, i);
++	crLinkList(i);
+ }
+ static void crMarkChildren(const MovieClip* parent, int stray)
+ {
+@@ -26465,6 +26486,7 @@ void clipSlotSet(int i, MovieClip* mc)
+ 	mc->cache_slot = i + 1;
+ 	crLinkName(i);
+ 	crLinkParent(i);
++	crLinkDepth(i);
+ 	crLinkEntry(i);
+ 	crMarkChildren(mc, 0);
+ }
+@@ -26490,14 +26512,16 @@ void mcSetParent(MovieClip* mc, MovieClip* parent)
+ {
+ 	mc->parent_rw = parent;
+ 	g_clip_links_gen++;
+-	if (mc->cache_slot != 0) { crLinkName(mc->cache_slot - 1); crLinkParent(mc->cache_slot - 1); }
++	if (mc->cache_slot != 0) { crLinkName(mc->cache_slot - 1); crLinkParent(mc->cache_slot - 1); crLinkDepth(mc->cache_slot - 1); }
+ }
+ void mcSetDepth(MovieClip* mc, int depth)
+ {
+ 	const int was_dead = mc->depth == INT_MIN;
+ 	mc->depth_rw = depth;
+ 	g_clip_links_gen++;
+-	if (mc->cache_slot != 0 && was_dead != (depth == INT_MIN)) crLinkName(mc->cache_slot - 1);
++	if (mc->cache_slot == 0) return;
++	crLinkDepth(mc->cache_slot - 1);
++	if (was_dead != (depth == INT_MIN)) crLinkName(mc->cache_slot - 1);
+ }
+ void mcSetDisplayObj(MovieClip* mc, void* display_obj)
+ {
+@@ -26555,6 +26579,213 @@ int clipEntryNext(const void* entry, int i)
+ 	CR_VERIFY("entry", i, r, c->display_obj == entry);
+ 	return r;
+ }
++// ... a clip whose display_obj has `list` as its child list (not NULL).
++int clipListNext(const DisplayObject* list, int i)
++{
++	if (g_cr_off || list == NULL) return crScanNext(i);
++	const int r = crNext(CR_LIST, crBucket(ciPtrHash(list)), i);
++	CR_VERIFY("list", i, r, c->display_obj != NULL && ((const DisplayObject*) c->display_obj)->sprite_display_list == list);
++	return r;
++}
++// ... a live clip of `parent` at `depth`.
++int clipDepthNext(const MovieClip* parent, int depth, int i)
++{
++	if (g_cr_off || depth == INT_MIN) return crScanNext(i);
++	const int r = crNext(CR_DEPTH, crDepthBucket(parent, depth), i);
++	CR_VERIFY("depth", i, r, c->parent == parent && c->depth == depth);
++	return r;
++}
++// ... a clip of the name, removed (depth INT_MIN) or not.
++int clipAnyNameNext(const char* name, int i)
++{
++	if (name == NULL) return crScanNext(i);
++	int plain = 1;
++	const u32 h = ciNameHash(name, &plain);
++	if (g_cr_off || !plain || g_cr_odd_names != 0) return crScanNext(i);
++	const int r = crNext(CR_ANY_NAME, crBucket(h), i);
++	CR_VERIFY("any name", i, r, strcmp(c->name, name) == 0 || swf_name_match(c->name, name));
++	return r;
++}
++// The first slot that holds the clip, or -1.
++int clipSlotOf(const MovieClip* mc)
++{
++	if (!g_cr_off) return mc != NULL ? mc->cache_slot - 1 : -1;
++	for (int i = 0; i < child_mc_count; i++)
++		if (child_mc_cache[i] == mc) return i;
++	return -1;
++}
++
++// ---------------------------------------------------------------------------
++// List names: which entries of a display list have a name.
++//
++// A chain per hash of the name over the depths of one list, in depth order. Only
++// long lists that are searched often get one (dlnFind, dlnNoteScan); the names of
++// an indexed list are kept current by dlSetName and dlEntryCopy, the only writers
++// of DisplayObject.instance_name (it reads as const).
++//
++// A chain can hold an entry that lost its name (memset), never miss one that has
++// it: dlSetName and dlEntryCopy test the ADDRESS of the entry against every
++// index. So an index whose list was freed is harmless too: whatever list is
++// allocated there next starts as zeros, and its names come through the same two
++// functions. Every hit is tested with the full condition of the scan.
++// -DSWF_CLIP_INDEX_VERIFY compares each answer with the scan.
++// ---------------------------------------------------------------------------
++#define DLN_LISTS 16
++#define DLN_MIN 32             // shorter lists are scanned
++#define DLN_MAX (1u << 20)
++typedef struct {
++	const DisplayObject* base;
++	u32 n, cap;                // entries indexed; size of the four arrays by depth
++	u32 buckets, last_use;     // buckets: a power of two
++	u32 *head, *tail, *last;   // by bucket; depths are stored + 1, so 0 is none
++	u32 *next, *prev, *bucket; // by depth; bucket + 1, 0 = not linked
++	u8* odd;                   // the name has non-ASCII bytes (see ciNameHash)
++	u32 odds;
++} DlNames;
++static DlNames g_dln[DLN_LISTS];
++static int g_dln_count = 0;
++static u32 g_dln_clock = 0;
++static struct { const DisplayObject* base; size_t steps; } g_dln_scans[64];
++
++static void dlnUnlink(DlNames* x, u32 d)
++{
++	x->odds -= x->odd[d];
++	x->odd[d] = 0;
++	if (x->bucket[d] == 0) return;
++	const u32 b = x->bucket[d] - 1, n = x->next[d], p = x->prev[d];
++	if (p) x->next[p - 1] = n; else x->head[b] = n;
++	if (n) x->prev[n - 1] = p; else x->tail[b] = p;
++	if (x->last[b] == d + 1) x->last[b] = p ? p : n;
++	x->bucket[d] = 0;
++}
++// Puts depth d in its place in the chain; the search starts at the newest link.
++static void dlnLink(DlNames* x, u32 d)
++{
++	dlnUnlink(x, d);
++	const char* name = x->base[d].instance_name;
++	if (name == NULL) return;
++	int plain = 1;
++	const u32 h = ciNameHash(name, &plain), b = (h ^ (h >> 15)) & (x->buckets - 1);
++	x->odd[d] = !plain;
++	x->odds += !plain;
++	u32 p = x->last[b];
++	if (x->tail[b] && x->tail[b] < d + 1) p = x->tail[b];
++	while (p && p > d + 1) p = x->prev[p - 1];
++	for (u32 n = p ? x->next[p - 1] : x->head[b]; n && n < d + 1; n = x->next[n - 1]) p = n;
++	const u32 n = p ? x->next[p - 1] : x->head[b];
++	x->prev[d] = p; x->next[d] = n;
++	if (p) x->next[p - 1] = d + 1; else x->head[b] = d + 1;
++	if (n) x->prev[n - 1] = d + 1; else x->tail[b] = d + 1;
++	x->last[b] = d + 1;
++	x->bucket[d] = b + 1;
++}
++static void dlnDrop(DlNames* x)
++{
++	free(x->head);
++	free(x->next);
++	*x = g_dln[--g_dln_count];
++}
++// Indexes the depths up to `max`. Returns 0 (and drops the index) without memory.
++static int dlnExtend(DlNames* x, size_t max)
++{
++	if (max >= x->cap) {
++		u32 cap = x->cap ? x->cap : 64;
++		while (cap <= max) cap *= 2;
++		free(x->head);
++		free(x->next);
++		x->head = (u32*) calloc((size_t) cap * 3, sizeof(u32));
++		x->next = (u32*) calloc((size_t) cap * 3 + (cap + 3) / 4, sizeof(u32));
++		if (x->head == NULL || x->next == NULL) { dlnDrop(x); return 0; }
++		x->tail = x->head + cap;
++		x->last = x->tail + cap;
++		x->prev = x->next + cap;
++		x->bucket = x->prev + cap;
++		x->odd = (u8*) (x->bucket + cap);
++		x->odds = 0;
++		x->cap = x->buckets = cap;
++		x->n = 0;
++	}
++	while (x->n <= max) dlnLink(x, x->n++);
++	return 1;
++}
++// Answers from the index of the list, if it has one. Returns 0 if not.
++static int dlnFind(const DisplayObject* dl, size_t from, size_t max, const char* name, int exact, size_t* out)
++{
++	if (g_dln_count == 0 || max < DLN_MIN || max >= DLN_MAX) return 0;
++	DlNames* x = g_dln;
++	while (x->base != dl) if (++x == g_dln + g_dln_count) return 0;
++	int plain = 1;
++	const u32 h = ciNameHash(name, &plain);
++	if (!plain || (max >= x->n && !dlnExtend(x, max)) || x->odds != 0) return 0;
++	x->last_use = ++g_dln_clock;
++	*out = SIZE_MAX;
++	for (u32 k = x->head[(h ^ (h >> 15)) & (x->buckets - 1)]; k && k - 1 <= max; k = x->next[k - 1]) {
++		const DisplayObject* e = &dl[k - 1];
++		if (k - 1 < from || e->char_id == 0 || e->instance_name == NULL) continue;
++		if (exact ? strcmp(e->instance_name, name) == 0 : swf_name_match(e->instance_name, name)) {
++			*out = k - 1;
++			break;
++		}
++	}
++	return 1;
++}
++// A search walked `steps` entries. A list gets an index when its searches have
++// cost as much as a few walks over all of it.
++static void dlnNoteScan(const DisplayObject* dl, size_t max, size_t steps)
++{
++	if (max < DLN_MIN || max >= DLN_MAX) return;
++	const u32 slot = ciPtrHash(dl) & 63;
++	if (g_dln_scans[slot].base != dl) { g_dln_scans[slot].base = dl; g_dln_scans[slot].steps = 0; }
++	if ((g_dln_scans[slot].steps += steps) < 4 * max) return;
++	g_dln_scans[slot].steps = 0;
++	DlNames* x = g_dln;
++	for (int i = 0; i < g_dln_count; i++) {
++		if (g_dln[i].base == dl) return;   // it has one, with a non-ASCII name in it
++		if (g_dln[i].last_use < x->last_use) x = &g_dln[i];
++	}
++	if (g_dln_count == DLN_LISTS) dlnDrop(x);
++	x = &g_dln[g_dln_count++];
++	*x = (DlNames){ .base = dl, .last_use = ++g_dln_clock };
++	dlnExtend(x, max);
++}
++static void dlnNameChanged(const DisplayObject* e)
++{
++	for (int i = 0; i < g_dln_count; i++) {
++		DlNames* x = &g_dln[i];
++		const uintptr_t off = (uintptr_t) e - (uintptr_t) x->base;
++		if (off >= (uintptr_t) x->n * sizeof(DisplayObject) || off % sizeof(DisplayObject) != 0) continue;
++		dlnLink(x, (u32) (off / sizeof(DisplayObject)));
++	}
++}
++void dlSetName(DisplayObject* e, char* name)
++{
++	e->instance_name_rw = name;
++	dlnNameChanged(e);
++}
++// The child list of an entry changed.
++void dlEntryListChanged(DisplayObject* e)
++{
++	for (int i = clipEntryNext(e, -1); i >= 0; i = clipEntryNext(e, i))
++		if (child_mc_cache[i] != NULL && child_mc_cache[i]->display_obj == (const void*) e
++		    && child_mc_cache[i]->cache_slot == i + 1) crLinkList(i);
++}
++void dlEntryCopy(DisplayObject* dst, const DisplayObject* src)
++{
++	const int other_list = dst->sprite_display_list != src->sprite_display_list;
++	memcpy((void*) dst, src, sizeof(DisplayObject));
++	if (g_dln_count > 0) dlnNameChanged(dst);
++	if (other_list) dlEntryListChanged(dst);
++}
++void dlEntriesMove(DisplayObject* dst, const DisplayObject* src, size_t n)
++{
++	memcpy((void*) dst, src, n * sizeof(DisplayObject));
++	for (int i = g_dln_count - 1; i >= 0; i--) {
++		const uintptr_t lo = (uintptr_t) g_dln[i].base, hi = lo + (uintptr_t) g_dln[i].n * sizeof(DisplayObject);
++		if (lo < (uintptr_t)(dst + n) && (uintptr_t) dst < hi) dlnDrop(&g_dln[i]);
++	}
++	for (int i = 0; i < g_dln_count; i++)   // the index moves with its list
++		if (g_dln[i].base == src && g_dln[i].n <= n) g_dln[i].base = dst;
++}
+ 
+ // Every clip's parent is NULL, the root, or in the table itself.
+ int clipParentsCached(void) { return !g_cr_off && g_cr_strays == 0; }
+@@ -26747,17 +26978,30 @@ static size_t ciScanNamedEntry(const DisplayObject* dl, size_t from, size_t max,
+ 	}
+ 	return SIZE_MAX;
+ }
++static size_t ciFindNamedEntry(const DisplayObject* dl, size_t from, size_t max, const char* name, int exact)
++{
++	size_t r;
++	if (dlnFind(dl, from, max, name, exact, &r)) {
++#ifdef SWF_CLIP_INDEX_VERIFY
++		if (r != ciScanNamedEntry(dl, from, max, name, exact)) { fprintf(stderr, "clip index: list names\n"); abort(); }
++#endif
++		return r;
++	}
++	r = ciScanNamedEntry(dl, from, max, name, exact);
++	if (from <= max) dlnNoteScan(dl, max, (r == SIZE_MAX ? max : r) - from + 1);
++	return r;
++}
+ // The lowest depth in from..max of `dl` whose entry has the name, or SIZE_MAX.
+ // `exact` compares with strcmp, else as names of the SWF version compare.
+ size_t clipIndexNamedEntry(const DisplayObject* dl, size_t from, size_t max, const char* name, int exact)
+ {
+ 	int plain = 1;
+-	if (!g_ci_open || dl == NULL || max < CI_LIST_MIN) return ciScanNamedEntry(dl, from, max, name, exact);
++	if (!g_ci_open || dl == NULL || max < CI_LIST_MIN) return ciFindNamedEntry(dl, from, max, name, exact);
+ 	const u32 h = ciNameHash(name, &plain);
+-	if (!plain) return ciScanNamedEntry(dl, from, max, name, exact);
++	if (!plain) return ciFindNamedEntry(dl, from, max, name, exact);
+ 	ciBuild();
+ 	const CiList* l = ciList(dl, max);
+-	if (l == NULL || !l->plain || l->max != max) return ciScanNamedEntry(dl, from, max, name, exact);
++	if (l == NULL || !l->plain || l->max != max) return ciFindNamedEntry(dl, from, max, name, exact);
+ 	size_t r = SIZE_MAX;
+ 	for (int k = g_ci_dl_heads[(h ^ ciPtrHash(dl)) & 1023]; k != CI_NONE; k = g_ci_entries[k].next) {
+ 		const CiEntry* e = &g_ci_entries[k];
+@@ -30113,7 +30357,7 @@ DisplayObject* actionChildMovieShell(SWFAppContext* app_context, MovieClip* mc,
+ 	if (mc->loaded_dl_shell == NULL && create) {
+ 		DisplayObject* s = (DisplayObject*)HCALLOC(1, sizeof(DisplayObject));
+ 		s->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-		s->sprite_display_list = (DisplayObject*)HCALLOC(s->sprite_dl_capacity, sizeof(DisplayObject));
++		dlSetList(s, (DisplayObject*)HCALLOC(s->sprite_dl_capacity, sizeof(DisplayObject)));
+ 		s->sprite_max_depth = 0;
+ 		mc->loaded_dl_shell = s;
+ 	}
+@@ -30177,7 +30421,7 @@ static void childDLSwapOut(ChildDLSwap* s)
+ 	extern size_t max_depth;
+ 	extern size_t display_list_capacity;
+ 	if (!s->on) return;
+-	s->owner->sprite_display_list = display_list;
++	dlSetList(s->owner, display_list);
+ 	s->owner->sprite_max_depth = max_depth;
+ 	s->owner->sprite_dl_capacity = display_list_capacity;
+ 	display_list = s->dl; max_depth = s->max; display_list_capacity = s->cap;
+@@ -30754,7 +30998,7 @@ void actionAdvancePlayingLevels(SWFAppContext* app_context)
+ 					manual_next_frame = _saved_manual_next;
+ 					if (_did_swap) {
+ 						if (dobj != NULL) {
+-							dobj->sprite_display_list = display_list;
++							dlSetList(dobj, display_list);
+ 							dobj->sprite_max_depth = max_depth;
+ 							dobj->sprite_dl_capacity = display_list_capacity;
+ 						}
+@@ -30785,7 +31029,7 @@ void actionAdvancePlayingLevels(SWFAppContext* app_context)
+ 
+ 			if (_did_swap) {
+ 				if (dobj != NULL) {
+-					dobj->sprite_display_list = display_list;
++					dlSetList(dobj, display_list);
+ 					dobj->sprite_max_depth = max_depth;
+ 					dobj->sprite_dl_capacity = display_list_capacity;
+ 				}
+@@ -31028,7 +31272,7 @@ static void avm1UnderAvm2RunFrame(SWFAppContext* app_context, Avm1UnderAvm2Child
+ 
+ 	if (_did_swap) {
+ 		if (dobj != NULL) {
+-			dobj->sprite_display_list = display_list;
++			dlSetList(dobj, display_list);
+ 			dobj->sprite_max_depth = max_depth;
+ 			dobj->sprite_dl_capacity = display_list_capacity;
+ 		}
+@@ -31190,8 +31434,7 @@ MovieClip* actionBootAvm1ChildUnderAvm2(SWFAppContext* app_context,
+ 	}
+ 	if (dobj->sprite_display_list == NULL) {
+ 		dobj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-		dobj->sprite_display_list =
+-			(DisplayObject*) HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject));
++		dlSetList(dobj, (DisplayObject*) HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 		dobj->sprite_max_depth = 0;
+ 	}
+ 
+@@ -31635,7 +31878,7 @@ static void avm1UnderAvm2RunButtons(SWFAppContext* app_context, int avm2_pick_is
+ 		if (td != NULL) g_active_transform_data = td;
+ 		ng_update_button_states_in_level(app_context, display_list, max_depth, r);
+ 		g_active_transform_data = std;
+-		d->sprite_display_list = display_list;
++		dlSetList(d, display_list);
+ 		d->sprite_max_depth = max_depth;
+ 		d->sprite_dl_capacity = display_list_capacity;
+ 		display_list = sdl;
+@@ -31997,12 +32240,12 @@ static void actionFirePendingDirectLoadsImpl(SWFAppContext* app_context, int fir
+ 			if (dobj == NULL) {
+ 				dobj = (DisplayObject*)HCALLOC(1, sizeof(DisplayObject));
+ 				dobj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-				dobj->sprite_display_list = (DisplayObject*)HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject));
++				dlSetList(dobj, (DisplayObject*)HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 				dobj->sprite_max_depth = 0;
+ 				mcSetDisplayObj(mc, dobj);
+ 			} else if (dobj->sprite_display_list == NULL) {
+ 				dobj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-				dobj->sprite_display_list = (DisplayObject*)HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject));
++				dlSetList(dobj, (DisplayObject*)HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 				dobj->sprite_max_depth = 0;
+ 			}
+ 			if (dobj->sprite_display_list != NULL) {
+@@ -32113,7 +32356,7 @@ static void actionFirePendingDirectLoadsImpl(SWFAppContext* app_context, int fir
+ 		if (_did_swap) {
+ 			DisplayObject* dobj = mc->display_obj ? (DisplayObject*)mc->display_obj : _shell;
+ 			if (dobj != NULL) {
+-				dobj->sprite_display_list = display_list;
++				dlSetList(dobj, display_list);
+ 				dobj->sprite_max_depth = max_depth;
+ 				dobj->sprite_dl_capacity = display_list_capacity;
+ 			}
+@@ -32363,7 +32606,7 @@ static int mcOrDescendantHasOnUnload(MovieClip* mc)
+ 		    && handler->data.numeric_value != 0)
+ 			return 1;
+ 	}
+-	for (int i = 0; i < child_mc_count; i++) {
++	for (int i = clipChildNext(mc, -1); i >= 0; i = clipChildNext(mc, i)) {
+ 		MovieClip* child = child_mc_cache[i];
+ 		if (child == NULL || child == mc || child->depth == INT_MIN) continue;
+ 		if (child->parent != mc) continue;
+@@ -71713,7 +71956,7 @@ static void actionGetMemberImpl(SWFAppContext* app_context)
+ 				u32 _tn_len = prop_name_len < 63 ? prop_name_len : 63;
+ 				memcpy(_tn_buf, prop_name, _tn_len);
+ 				_tn_buf[_tn_len] = '\0';
+-				for (int _ti = 0; _ti < child_mc_count; _ti++) {
++				for (int _ti = clipNamedChildNext(_tn_buf, mc, -1); _ti >= 0; _ti = clipNamedChildNext(_tn_buf, mc, _ti)) {
+ 					MovieClip* _tc = child_mc_cache[_ti];
+ 					if (_tc == NULL) continue;
+ 					if (_tc->parent != mc) continue;
+@@ -71736,7 +71979,7 @@ static void actionGetMemberImpl(SWFAppContext* app_context)
+ 			if (!mc->avm1_removed)
+ 			{
+ 				MovieClip* _asf_best = NULL;
+-				for (int _asf_i = 0; _asf_i < child_mc_count; _asf_i++) {
++				for (int _asf_i = clipNamedChildNext(child_name_buf, mc, -1); _asf_i >= 0; _asf_i = clipNamedChildNext(child_name_buf, mc, _asf_i)) {
+ 					MovieClip* _asf_c = child_mc_cache[_asf_i];
+ 					if (_asf_c == NULL || _asf_c == mc || _asf_c->depth == INT_MIN) continue;
+ 					if (!_asf_c->as_created || _asf_c->name_displaced) continue;
+@@ -79137,7 +79380,7 @@ static void actionCallFunctionImpl(SWFAppContext* app_context, char* str_buffer)
+ 			int depth_val = ecmaToInt32(varToDouble(&args[1]));
+ 
+ 			// Remove existing clip at same depth (depth conflict resolution)
+-			for (int _di = 0; _di < child_mc_count; _di++) {
++			for (int _di = clipDepthNext(mc, depth_val, -1); _di >= 0; _di = clipDepthNext(mc, depth_val, _di)) {
+ 				if (child_mc_cache[_di] != NULL && child_mc_cache[_di]->parent == mc &&
+ 				    child_mc_cache[_di]->depth == depth_val) {
+ 					// Invalidate old clip
+@@ -79169,7 +79412,7 @@ static void actionCallFunctionImpl(SWFAppContext* app_context, char* str_buffer)
+ 			// (gnash MovieClip.as:806-812). The new child is not yet cached,
+ 			// so any live match is a distinct sibling.
+ 			if (!g_mc_dup_names_seen) {
+-				for (int _dn_i = 0; _dn_i < child_mc_count; _dn_i++) {
++				for (int _dn_i = clipNamedChildNext(child->name, mc, -1); _dn_i >= 0; _dn_i = clipNamedChildNext(child->name, mc, _dn_i)) {
+ 					MovieClip* _dn_c = child_mc_cache[_dn_i];
+ 					if (_dn_c == NULL || _dn_c->depth == INT_MIN || _dn_c->name_displaced) continue;
+ 					if (_dn_c->parent != mc) continue;
+@@ -87741,7 +87984,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 				int depth_val = ecmaToInt32(varToDouble(&args[1]));
+ 
+ 				// Remove existing clip at same depth (depth conflict resolution)
+-				for (int _dci = 0; _dci < child_mc_count; _dci++) {
++				for (int _dci = clipDepthNext(mc, depth_val, -1); _dci >= 0; _dci = clipDepthNext(mc, depth_val, _dci)) {
+ 					if (child_mc_cache[_dci] != NULL && child_mc_cache[_dci]->parent == mc &&
+ 					    child_mc_cache[_dci]->depth == depth_val) {
+ 						if (mc->dynamic_props != NULL) {
+@@ -87774,7 +88017,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 				// (gnash MovieClip.as:806-812). The new child is not yet cached,
+ 				// so any live match is a distinct sibling.
+ 				if (!g_mc_dup_names_seen) {
+-					for (int _dn_i = 0; _dn_i < child_mc_count; _dn_i++) {
++					for (int _dn_i = clipNamedChildNext(child->name, mc, -1); _dn_i >= 0; _dn_i = clipNamedChildNext(child->name, mc, _dn_i)) {
+ 						MovieClip* _dn_c = child_mc_cache[_dn_i];
+ 						if (_dn_c == NULL || _dn_c->depth == INT_MIN || _dn_c->name_displaced) continue;
+ 						if (_dn_c->parent != mc) continue;
+@@ -90713,12 +90956,10 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 					{ extern void ng_clone_forget(const char*, int); ng_clone_forget(mc->name, mc->depth); }
+ 					mcSetDepth(mc, INT_MIN);
+ 					// Remove from child_mc_cache
+-					for (int _rmc_i = 0; _rmc_i < child_mc_count; _rmc_i++) {
+-						if (child_mc_cache[_rmc_i] == mc) {
+-							actionDeferDpropsRelease(app_context, mc);  // evicted from the registry => no longer a GC root (n-collector-uaf)
+-							clipSlotSet(_rmc_i, NULL);
+-							break;
+-						}
++					const int _rmc_i = clipSlotOf(mc);
++					if (_rmc_i >= 0) {
++						actionDeferDpropsRelease(app_context, mc);  // evicted from the registry => no longer a GC root (n-collector-uaf)
++						clipSlotSet(_rmc_i, NULL);
+ 					}
+ 				}
+ 			}
+@@ -90885,7 +91126,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 				if (_ul_dobj != NULL && _ul_dobj->sprite_display_list != NULL) {
+ 					for (size_t _ud = 0; _ud <= _ul_dobj->sprite_max_depth; _ud++) {
+ 						_ul_dobj->sprite_display_list[_ud].char_id = 0;
+-						_ul_dobj->sprite_display_list[_ud].instance_name = NULL;
++						dlSetName(&_ul_dobj->sprite_display_list[_ud], NULL);
+ 					}
+ 					_ul_dobj->sprite_max_depth = 0;
+ 					_ul_dobj->sprite_current_frame = 0;
+@@ -90910,7 +91151,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 				// opaque editor bounding rectangle behind each radio.
+ 				if (_ul_dobj != NULL && _ul_content_unplaced) {
+ 					_ul_dobj->char_id = 0;
+-					_ul_dobj->instance_name = NULL;
++					dlSetName(_ul_dobj, NULL);
+ 				}
+ 				// Mark the emptied clip unloaded so the hit-test AABB union
+ 				// (mc_get_pixel_aabb_ng) skips it AND its lingering child
+diff --git a/SWFModernRuntime/src/actionmodern/action_queue.c b/SWFModernRuntime/src/actionmodern/action_queue.c
+index d70503a4..fccea86d 100644
+--- a/SWFModernRuntime/src/actionmodern/action_queue.c
++++ b/SWFModernRuntime/src/actionmodern/action_queue.c
+@@ -31,6 +31,14 @@ int g_aq_catchup_constructs = 0;
+ static ActionQueueEntry* g_aq = NULL;
+ static size_t g_aq_count = 0;
+ static size_t g_aq_cap = 0;
++// Entries taken out leave one hole in the array, g_aq_hole_n slots before the entry
++// with index g_aq_hole_at. Drains take neighbours one after the other, so the hole
++// only grows, and no entry moves. Reach an entry with aq_at.
++static size_t g_aq_hole_at = 0, g_aq_hole_n = 0;
++// No entry of the kind has an index below this.
++static size_t g_aq_from[AQ_KIND_COUNT];
++// How many queued entries have each kind and priority, and how many are unloads.
++static size_t g_aq_kind_n[AQ_KIND_COUNT], g_aq_pri_n[AQ_PRIORITY_COUNT], g_aq_unload_n = 0;
+ // s29 browser-attach-order: pops since start (a mark is valid only while no
+ // entry was removed) and the order key stamped on every new entry.
+ static size_t g_aq_pops = 0;
+@@ -80,18 +88,131 @@ static int g_unify_sprite_drain_flag = 1;
+ void actionSetUnifySpriteDrain(int v) { g_unify_sprite_drain_flag = v ? 1 : 0; }
+ int  actionUnifySpriteDrain(void)     { return g_unify_sprite_drain_flag; }
+ 
++static inline ActionQueueEntry* aq_at(size_t i)
++{
++	return &g_aq[i < g_aq_hole_at ? i : i + g_aq_hole_n];
++}
++
++static void aq_close_hole(void)
++{
++	if (g_aq_hole_n > 0 && g_aq_hole_at < g_aq_count)
++		memmove(&g_aq[g_aq_hole_at], &g_aq[g_aq_hole_at + g_aq_hole_n],
++		        (g_aq_count - g_aq_hole_at) * sizeof(*g_aq));
++	g_aq_hole_at = g_aq_hole_n = 0;
++}
++
++// Before code that puts entries in another order: g_aq[i] is the entry i after it.
++static void aq_begin_reorder(void)
++{
++	aq_close_hole();
++	memset(g_aq_from, 0, sizeof(g_aq_from));
++}
++
+ static int aq_grow(size_t needed)
+ {
+-	if (needed <= g_aq_cap) return 1;
++	if (needed + g_aq_hole_n <= g_aq_cap) return 1;
++	const int half = g_aq_hole_n >= g_aq_cap / 2;
++	aq_close_hole();
++	if (needed <= g_aq_cap && half) return 1;
+ 	size_t new_cap = g_aq_cap ? g_aq_cap * 2 : 32;
+ 	while (new_cap < needed) new_cap *= 2;
+ 	ActionQueueEntry* p = (ActionQueueEntry*)realloc(g_aq, new_cap * sizeof(*p));
+-	if (!p) return 0;
++	if (!p) return needed <= g_aq_cap;
+ 	g_aq = p;
+ 	g_aq_cap = new_cap;
+ 	return 1;
+ }
+ 
++static void aq_count_entry(const ActionQueueEntry* e, int added)
++{
++	const size_t one = added ? 1 : (size_t) -1;
++	g_aq_kind_n[e->kind] += one;
++	g_aq_pri_n[e->priority] += one;
++	if (e->is_unload) g_aq_unload_n += one;
++}
++
++// Takes the entry at `idx` out; the order of the others stays.
++static ActionQueueEntry aq_take(size_t idx)
++{
++	const ActionQueueEntry e = *aq_at(idx);
++	const size_t at = g_aq_hole_at, n = g_aq_hole_n;
++	aq_count_entry(&e, 0);
++	if (n > 0 && idx > at)
++		memmove(&g_aq[at], &g_aq[at + n], (idx - at) * sizeof(*g_aq));
++	else if (n > 0 && idx < at)
++		memmove(&g_aq[idx + 1 + n], &g_aq[idx + 1], (at - idx - 1) * sizeof(*g_aq));
++	g_aq_hole_at = idx;
++	g_aq_hole_n = n + 1;
++	g_aq_count--; g_aq_pops++;
++	if (idx == g_aq_count) g_aq_hole_at = g_aq_hole_n = 0;
++	for (int k = 0; k < AQ_KIND_COUNT; k++)
++		if (g_aq_from[k] > idx) g_aq_from[k]--;
++	return e;
++}
++
++#ifdef SWF_CLIP_INDEX_VERIFY
++#include <stdio.h>
++// Compares the counts and first indexes with a walk over the queue.
++static void aq_verify(void)
++{
++	size_t kinds[AQ_KIND_COUNT] = {0}, pris[AQ_PRIORITY_COUNT] = {0}, unloads = 0;
++	int ok = 1;
++	for (size_t i = 0; i < g_aq_count; i++) {
++		const ActionQueueEntry* e = aq_at(i);
++		ok &= i >= g_aq_from[e->kind];
++		kinds[e->kind]++; pris[e->priority]++; unloads += e->is_unload != 0;
++	}
++	if (!ok || memcmp(kinds, g_aq_kind_n, sizeof(kinds)) != 0
++	    || memcmp(pris, g_aq_pri_n, sizeof(pris)) != 0 || unloads != g_aq_unload_n) {
++		fprintf(stderr, "queue check failed\n"); abort();
++	}
++}
++#else
++#define aq_verify() ((void) 0)
++#endif
++
++// The index of the oldest entry of the kind, or g_aq_count.
++static size_t aq_first_of_kind(int kind)
++{
++	aq_verify();
++	if (g_aq_kind_n[kind] == 0) return g_aq_count;
++	while (g_aq_from[kind] < g_aq_count && (int)aq_at(g_aq_from[kind])->kind != kind) g_aq_from[kind]++;
++	return g_aq_from[kind];
++}
++
++static int aq_top_priority(void)
++{
++	for (int p = AQ_PRIORITY_COUNT - 1; p > 0; p--)
++		if (g_aq_pri_n[p] != 0) return p;
++	return 0;
++}
++
++// The ONLOAD or SCRIPT entry that runs next, from index `floor` on: the highest
++// priority, the oldest first. -1 when there is none.
++static int aq_next_onload_or_script(size_t floor)
++{
++	const size_t onload = aq_first_of_kind(AQ_KIND_ONLOAD), script = aq_first_of_kind(AQ_KIND_SCRIPT);
++	const size_t first = onload < script ? onload : script;
++	const int top = aq_top_priority();
++	int best = -1;
++	int best_pri = -1;
++	for (size_t i = first > floor ? first : floor; i < g_aq_count && best_pri < top; i++) {
++		const ActionQueueEntry* e = aq_at(i);
++		if ((e->kind != AQ_KIND_ONLOAD && e->kind != AQ_KIND_SCRIPT) || e->late) continue;
++		if ((int)e->priority > best_pri) {
++			best_pri = (int)e->priority;
++			best = (int)i;
++		}
++	}
++	return best;
++}
++
++static int aq_has_construction(void)
++{
++	return g_aq_kind_n[AQ_KIND_CLIP_INIT] + g_aq_kind_n[AQ_KIND_CLIP_CONSTRUCT]
++	       + g_aq_kind_n[AQ_KIND_REGISTER_CTOR] != 0;
++}
++
+ void actionQueueCallbackEx(SWFAppContext* app_context,
+                            ActionQueueFn fn,
+                            void* user,
+@@ -105,7 +226,7 @@ void actionQueueCallbackEx(SWFAppContext* app_context,
+ 	if (priority >= AQ_PRIORITY_COUNT) priority = AQ_PRIORITY_NORMAL;
+ 	if (kind >= AQ_KIND_COUNT) kind = AQ_KIND_ONLOAD;
+ 	if (!aq_grow(g_aq_count + 1)) return;
+-	ActionQueueEntry* e = &g_aq[g_aq_count++];
++	ActionQueueEntry* e = aq_at(g_aq_count++);
+ 	e->fn = fn;
+ 	e->user = user;
+ 	e->clip = clip;
+@@ -116,6 +237,7 @@ void actionQueueCallbackEx(SWFAppContext* app_context,
+ 	e->order_key = g_aq_order_key;
+ 	e->exec_key = 0;
+ 	e->late = 0;
++	aq_count_entry(e, 1);
+ 	if (kind == AQ_KIND_CLIP_CONSTRUCT && catch_up_mode) g_aq_catchup_constructs = 1;
+ }
+ 
+@@ -137,7 +259,7 @@ void actionAQDrainGotoConstructs(SWFAppContext* app_context)
+ // entry; tagShowFrame's actionFlushPendingOnLoads runs it.
+ void actionAQMarkLastLate(void)
+ {
+-	if (g_aq_count > 0) g_aq[g_aq_count - 1].late = 1;
++	if (g_aq_count > 0) aq_at(g_aq_count - 1)->late = 1;
+ }
+ 
+ // Moves every entry of `fn` whose user data matches to the back, in order.
+@@ -145,6 +267,7 @@ void actionAQMoveMatchingToBack(void (*fn)(SWFAppContext*, void*),
+                                 int (*match)(void* user, void* ud), void* ud)
+ {
+ 	size_t n = g_aq_count;
++	aq_begin_reorder();
+ 	for (size_t i = 0, seen = 0; seen < n; seen++) {
+ 		if (g_aq[i].fn != fn || !match(g_aq[i].user, ud)) { i++; continue; }
+ 		ActionQueueEntry t = g_aq[i];
+@@ -159,6 +282,7 @@ void actionAQMoveMatchingToBack(void (*fn)(SWFAppContext*, void*),
+ void actionAQSettleLate(void)
+ {
+ 	size_t n = g_aq_count;
++	aq_begin_reorder();
+ 	for (size_t i = 0, seen = 0; seen < n; seen++) {
+ 		if (!g_aq[i].late) { i++; continue; }
+ 		ActionQueueEntry t = g_aq[i];
+@@ -199,11 +323,13 @@ static int aq_pop_index(int* out_index, const DrainFilter* f)
+ 	// Ruffle drains highest priority first, FIFO within priority. Scan all
+ 	// entries; track the earliest index at the highest priority seen,
+ 	// restricted to entries matching the filter.
++	const int top = aq_top_priority();
+ 	int best = -1;
+ 	int best_pri = -1;
+-	for (size_t i = 0; i < g_aq_count; i++) {
+-		if (!aq_entry_matches(&g_aq[i], f)) continue;
+-		int pri = (int)g_aq[i].priority;
++	for (size_t i = f->kind_filter >= 0 ? aq_first_of_kind(f->kind_filter) : 0;
++	     i < g_aq_count && best_pri < top; i++) {
++		if (!aq_entry_matches(aq_at(i), f)) continue;
++		int pri = (int)aq_at(i)->priority;
+ 		if (pri > best_pri) {
+ 			best_pri = pri;
+ 			best = (int)i;
+@@ -221,14 +347,7 @@ static void aq_drain(SWFAppContext* app_context, const DrainFilter* f)
+ 	for (;;) {
+ 		int idx = 0;
+ 		if (!aq_pop_index(&idx, f)) break;
+-		ActionQueueEntry entry = g_aq[idx];
+-		// Remove the entry by sliding tail down (preserves FIFO order within
+-		// each priority bucket).
+-		if ((size_t)idx + 1 < g_aq_count) {
+-			memmove(&g_aq[idx], &g_aq[idx + 1],
+-			        (g_aq_count - (size_t)idx - 1) * sizeof(*g_aq));
+-		}
+-		g_aq_count--; g_aq_pops++;
++		ActionQueueEntry entry = aq_take((size_t)idx);
+ 
+ 		// is_unload gating: skip if clip was removed before this entry ran,
+ 		// unless this entry is itself an unload event.
+@@ -355,15 +474,7 @@ void actionDrainAllInPriorityOrder(SWFAppContext* app_context)
+ 		ng_display_cleanup_unplaced_after(app_context, catch_up_target);
+ 	}
+ 	for (;;) {
+-		int had_work = 0;
+-		for (size_t i = 0; i < g_aq_count; i++) {
+-			ActionQueueKind k = g_aq[i].kind;
+-			if (k == AQ_KIND_CLIP_INIT || k == AQ_KIND_CLIP_CONSTRUCT
+-			    || k == AQ_KIND_REGISTER_CTOR) {
+-				had_work = 1;
+-				break;
+-			}
+-		}
++		const int had_work = aq_has_construction();
+ 		if (had_work) {
+ 			actionDrainActionQueueByKind(app_context, AQ_KIND_CLIP_INIT);
+ 			actionDrainActionQueueByKind(app_context, AQ_KIND_CLIP_CONSTRUCT);
+@@ -379,15 +490,7 @@ void actionDrainAllInPriorityOrder(SWFAppContext* app_context)
+ 		// Pop a single ONLOAD/SCRIPT entry, then loop back so any new
+ 		// CLIP_INIT/CLIP_CONSTRUCT/REGISTER_CTOR entries that the SCRIPT
+ 		// queued get drained before the next SCRIPT entry.
+-		int found_script = 0;
+-		for (size_t i = 0; i < g_aq_count; i++) {
+-			ActionQueueKind k = g_aq[i].kind;
+-			if ((k == AQ_KIND_ONLOAD || k == AQ_KIND_SCRIPT) && !g_aq[i].late) {
+-				found_script = 1;
+-				break;
+-			}
+-		}
+-		if (!found_script) {
++		if (aq_next_onload_or_script(0) < 0) {
+ 			if (!had_work) break;
+ 			else continue;
+ 		}
+@@ -404,24 +507,9 @@ void actionDrainAllInPriorityOrder(SWFAppContext* app_context)
+ // to interleave priority-bucket drains between SCRIPT pops.
+ static int aq_drain_one_onload_or_script(SWFAppContext* app_context)
+ {
+-	int best = -1;
+-	int best_pri = -1;
+-	for (size_t i = 0; i < g_aq_count; i++) {
+-		ActionQueueEntry* e = &g_aq[i];
+-		if ((e->kind != AQ_KIND_ONLOAD && e->kind != AQ_KIND_SCRIPT) || e->late) continue;
+-		int pri = (int)e->priority;
+-		if (pri > best_pri) {
+-			best_pri = pri;
+-			best = (int)i;
+-		}
+-	}
++	const int best = aq_next_onload_or_script(0);
+ 	if (best < 0) return 0;
+-	ActionQueueEntry entry = g_aq[best];
+-	if ((size_t)best + 1 < g_aq_count) {
+-		memmove(&g_aq[best], &g_aq[best + 1],
+-		        (g_aq_count - (size_t)best - 1) * sizeof(*g_aq));
+-	}
+-	g_aq_count--; g_aq_pops++;
++	ActionQueueEntry entry = aq_take((size_t)best);
+ 	if (!entry.is_unload && entry.clip) {
+ 		if (entry.clip->avm1_removed || entry.clip->pending_removal) {
+ 			return 1;
+@@ -430,11 +518,7 @@ static int aq_drain_one_onload_or_script(SWFAppContext* app_context)
+ 	aq_pre_dispatch(app_context, &entry);
+ 	entry.fn(app_context, entry.user);
+ 	if (entry.is_unload) {
+-		int has_more_unload = 0;
+-		for (size_t i = 0; i < g_aq_count; i++) {
+-			if (g_aq[i].is_unload) { has_more_unload = 1; break; }
+-		}
+-		if (!has_more_unload) {
++		if (g_aq_unload_n == 0) {
+ 			run_pending_finalize(app_context);
+ 		}
+ 	}
+@@ -509,6 +593,7 @@ void actionAQOrderSortSince(const ActionQueueOrderMark* m)
+ 	if (g_aq_pops != m->pops || g_aq_count < m->count) return;
+ 	size_t n = g_aq_count - m->count;
+ 	if (n == 0) return;
++	aq_begin_reorder();
+ 	ActionQueueEntry* b = &g_aq[m->count];
+ 	// An entry queued with no advancing clip (key 0) rides with the entry before it.
+ 	for (size_t i = 1; i < n; i++)
+@@ -558,9 +643,9 @@ int actionAQExecHasPending(void)
+ {
+ 	if (!actionAQExecEFEnabled()) return 0;
+ 	for (size_t i = 0; i < g_aq_count; i++)
+-		if (g_aq[i].exec_key != 0
+-		    && !g_aq[i].late
+-		    && (g_aq[i].kind == AQ_KIND_ONLOAD || g_aq[i].kind == AQ_KIND_SCRIPT)) return 1;
++		if (aq_at(i)->exec_key != 0
++		    && !aq_at(i)->late
++		    && (aq_at(i)->kind == AQ_KIND_ONLOAD || aq_at(i)->kind == AQ_KIND_SCRIPT)) return 1;
+ 	return 0;
+ }
+ 
+@@ -576,22 +661,12 @@ void actionAQRunExecNewer(SWFAppContext* app_context, size_t bound)
+ 	g_inside_enterframe_dispatch = 0;
+ 	for (;;) {
+ 		// Mirror actionDrainAllInPriorityOrder: construction kinds first.
+-		int ctor = 0;
+-		for (size_t i = 0; i < g_aq_count; i++) {
+-			ActionQueueKind k = g_aq[i].kind;
+-			if (k == AQ_KIND_CLIP_INIT || k == AQ_KIND_CLIP_CONSTRUCT
+-			    || k == AQ_KIND_REGISTER_CTOR) { ctor = 1; break; }
+-		}
++		const int ctor = aq_has_construction();
+ 		if (g_unify_sprite_drain_flag)
+ 			actionFlushPendingSpriteScriptsToScriptQueue(app_context);
+ 		// The entry the drain pops next (aq_drain_one_onload_or_script).
+-		int best = -1, best_pri = -1;
+-		for (size_t i = 0; i < g_aq_count; i++) {
+-			const ActionQueueEntry* e = &g_aq[i];
+-			if ((e->kind != AQ_KIND_ONLOAD && e->kind != AQ_KIND_SCRIPT) || e->late) continue;
+-			if ((int)e->priority > best_pri) { best_pri = (int)e->priority; best = (int)i; }
+-		}
+-		if (best < 0 || g_aq[best].exec_key <= bound) break;
++		const int best = aq_next_onload_or_script(0);
++		if (best < 0 || aq_at((size_t)best)->exec_key <= bound) break;
+ 		if (ctor) {
+ 			actionDrainActionQueueByKind(app_context, AQ_KIND_CLIP_INIT);
+ 			actionDrainActionQueueByKind(app_context, AQ_KIND_CLIP_CONSTRUCT);
+@@ -619,24 +694,9 @@ void actionDrainOnloadScriptAbove(SWFAppContext* app_context, size_t floor)
+ 		if (g_unify_sprite_drain_flag) {
+ 			actionFlushPendingSpriteScriptsToScriptQueue(app_context);
+ 		}
+-		int best = -1;
+-		int best_pri = -1;
+-		for (size_t i = floor; i < g_aq_count; i++) {
+-			ActionQueueEntry* e = &g_aq[i];
+-			if ((e->kind != AQ_KIND_ONLOAD && e->kind != AQ_KIND_SCRIPT) || e->late) continue;
+-			int pri = (int)e->priority;
+-			if (pri > best_pri) {
+-				best_pri = pri;
+-				best = (int)i;
+-			}
+-		}
++		const int best = aq_next_onload_or_script(floor);
+ 		if (best < 0) break;
+-		ActionQueueEntry entry = g_aq[best];
+-		if ((size_t)best + 1 < g_aq_count) {
+-			memmove(&g_aq[best], &g_aq[best + 1],
+-			        (g_aq_count - (size_t)best - 1) * sizeof(*g_aq));
+-		}
+-		g_aq_count--; g_aq_pops++;
++		ActionQueueEntry entry = aq_take((size_t)best);
+ 		if (!entry.is_unload && entry.clip) {
+ 			if (entry.clip->avm1_removed || entry.clip->pending_removal) {
+ 				continue;
+@@ -645,11 +705,7 @@ void actionDrainOnloadScriptAbove(SWFAppContext* app_context, size_t floor)
+ 		aq_pre_dispatch(app_context, &entry);
+ 		entry.fn(app_context, entry.user);
+ 		if (entry.is_unload) {
+-			int has_more_unload = 0;
+-			for (size_t i = 0; i < g_aq_count; i++) {
+-				if (g_aq[i].is_unload) { has_more_unload = 1; break; }
+-			}
+-			if (!has_more_unload) {
++			if (g_aq_unload_n == 0) {
+ 				run_pending_finalize(app_context);
+ 			}
+ 		}
+@@ -693,24 +749,9 @@ void actionDrainOnloadAndScript(SWFAppContext* app_context)
+ 			actionFlushPendingSpriteScriptsToScriptQueue(app_context);
+ 		}
+ 
+-		int best = -1;
+-		int best_pri = -1;
+-		for (size_t i = 0; i < g_aq_count; i++) {
+-			ActionQueueEntry* e = &g_aq[i];
+-			if ((e->kind != AQ_KIND_ONLOAD && e->kind != AQ_KIND_SCRIPT) || e->late) continue;
+-			int pri = (int)e->priority;
+-			if (pri > best_pri) {
+-				best_pri = pri;
+-				best = (int)i;
+-			}
+-		}
++		const int best = aq_next_onload_or_script(0);
+ 		if (best < 0) break;
+-		ActionQueueEntry entry = g_aq[best];
+-		if ((size_t)best + 1 < g_aq_count) {
+-			memmove(&g_aq[best], &g_aq[best + 1],
+-			        (g_aq_count - (size_t)best - 1) * sizeof(*g_aq));
+-		}
+-		g_aq_count--; g_aq_pops++;
++		ActionQueueEntry entry = aq_take((size_t)best);
+ 		if (!entry.is_unload && entry.clip) {
+ 			if (entry.clip->avm1_removed || entry.clip->pending_removal) {
+ 				continue;
+@@ -722,11 +763,7 @@ void actionDrainOnloadAndScript(SWFAppContext* app_context)
+ 		// queue, fire pending Mark/Invalidate so the next SCRIPT sees the
+ 		// MC's pending_removal/avm1_removed flags.
+ 		if (entry.is_unload) {
+-			int has_more_unload = 0;
+-			for (size_t i = 0; i < g_aq_count; i++) {
+-				if (g_aq[i].is_unload) { has_more_unload = 1; break; }
+-			}
+-			if (!has_more_unload) {
++			if (g_aq_unload_n == 0) {
+ 				run_pending_finalize(app_context);
+ 			}
+ 		}
+@@ -747,7 +784,9 @@ struct AQStash* actionQueueStash(size_t from)
+ 	struct AQStash* s = (struct AQStash*) malloc(sizeof(*s) + n * sizeof(ActionQueueEntry));
+ 	if (s == NULL) return NULL;
+ 	s->count = n;
++	aq_begin_reorder();
+ 	memcpy(s->entries, &g_aq[from], n * sizeof(ActionQueueEntry));
++	for (size_t i = 0; i < n; i++) aq_count_entry(&s->entries[i], 0);
+ 	g_aq_count = from; g_aq_pops++;
+ 	return s;
+ }
+@@ -756,8 +795,10 @@ void actionQueueUnstash(struct AQStash* s)
+ {
+ 	if (s == NULL) return;
+ 	if (aq_grow(g_aq_count + s->count)) {
++		aq_close_hole();
+ 		memcpy(&g_aq[g_aq_count], s->entries, s->count * sizeof(ActionQueueEntry));
+ 		g_aq_count += s->count;
++		for (size_t i = 0; i < s->count; i++) aq_count_entry(&s->entries[i], 1);
+ 	}
+ 	free(s);
+ }
+@@ -787,29 +828,27 @@ void* actionQueuePopMatching(ActionQueueKind kind_filter,
+ 	// responsible for dispatching + freeing the user payload.
+ 	int best = -1;
+ 	int best_pri = -1;
+-	for (size_t i = 0; i < g_aq_count; i++) {
+-		if ((int)g_aq[i].kind != (int)kind_filter) continue;
+-		if (!pred(g_aq[i].user, ctx)) continue;
+-		int pri = (int)g_aq[i].priority;
++	for (size_t i = aq_first_of_kind((int)kind_filter); i < g_aq_count; i++) {
++		if ((int)aq_at(i)->kind != (int)kind_filter) continue;
++		if (!pred(aq_at(i)->user, ctx)) continue;
++		int pri = (int)aq_at(i)->priority;
+ 		if (pri > best_pri) {
+ 			best_pri = pri;
+ 			best = (int)i;
+ 		}
+ 	}
+ 	if (best < 0) return NULL;
+-	void* user = g_aq[best].user;
+-	if ((size_t)best + 1 < g_aq_count) {
+-		memmove(&g_aq[best], &g_aq[best + 1],
+-		        (g_aq_count - (size_t)best - 1) * sizeof(*g_aq));
+-	}
+-	g_aq_count--; g_aq_pops++;
+-	return user;
++	return aq_take((size_t)best).user;
+ }
+ 
+ void actionResetActionQueue(SWFAppContext* app_context)
+ {
+ 	(void)app_context;
+ 	g_aq_count = 0; g_aq_pops++;
++	aq_begin_reorder();
++	memset(g_aq_kind_n, 0, sizeof(g_aq_kind_n));
++	memset(g_aq_pri_n, 0, sizeof(g_aq_pri_n));
++	g_aq_unload_n = 0;
+ }
+ 
+ size_t actionActionQueuePending(void)
+@@ -823,9 +862,9 @@ void* actionQueueFindUserByKind(ActionQueueKind kind,
+ {
+ 	if (pred == NULL) return NULL;
+ 	if (kind >= AQ_KIND_COUNT) return NULL;
+-	for (size_t i = 0; i < g_aq_count; i++) {
+-		if (g_aq[i].kind != kind) continue;
+-		if (pred(g_aq[i].user, ctx)) return g_aq[i].user;
++	for (size_t i = aq_first_of_kind((int)kind); i < g_aq_count; i++) {
++		if (aq_at(i)->kind != kind) continue;
++		if (pred(aq_at(i)->user, ctx)) return aq_at(i)->user;
+ 	}
+ 	return NULL;
+ }
+@@ -1037,7 +1076,7 @@ void actionQueueSpriteScript(SWFAppContext* app_context,
+ void actionQueueGcForEach(void (*cb)(void* fn, void* user))
+ {
+ 	for (size_t i = 0; i < g_aq_count; i++)
+-		cb((void*)g_aq[i].fn, g_aq[i].user);
++		cb((void*)aq_at(i)->fn, aq_at(i)->user);
+ }
+ 
+ // Sprite display-list realloc rebase (see swf.h ALIASING RULE): queued
+@@ -1052,9 +1091,9 @@ void actionQueueRebaseSpriteObjPayloads(void* old_base, size_t old_bytes,
+ 	uintptr_t lo = (uintptr_t)old_base;
+ 	uintptr_t hi = lo + old_bytes;
+ 	for (size_t i = 0; i < g_aq_count; i++) {
+-		if (g_aq[i].fn != aq_dispatch_sprite_script || g_aq[i].user == NULL)
++		if (aq_at(i)->fn != aq_dispatch_sprite_script || aq_at(i)->user == NULL)
+ 			continue;
+-		PendingSpriteScript* p = (PendingSpriteScript*)g_aq[i].user;
++		PendingSpriteScript* p = (PendingSpriteScript*)aq_at(i)->user;
+ 		uintptr_t v = (uintptr_t)p->ctx_sprite_obj;
+ 		if (v >= lo && v < hi)
+ 			p->ctx_sprite_obj = new_base
+diff --git a/SWFModernRuntime/src/libswf/ng_shared.c b/SWFModernRuntime/src/libswf/ng_shared.c
+index a7631de9..1d33f806 100644
+--- a/SWFModernRuntime/src/libswf/ng_shared.c
++++ b/SWFModernRuntime/src/libswf/ng_shared.c
+@@ -35,7 +35,7 @@ static DisplayObject ng_root_display_obj;
+ 
+ void ng_sync_root_display_obj(void)
+ {
+-	ng_root_display_obj.sprite_display_list = display_list;
++	dlSetList(&ng_root_display_obj, display_list);
+ 	ng_root_display_obj.sprite_max_depth    = max_depth;
+ }
+ 
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index 7dde94bc..2976a1f0 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -1048,7 +1048,7 @@ static void process_sprite_init_at_depth(SWFAppContext* app_context, MovieClip*
+ 					max_depth = obj->sprite_max_depth;
+ 					display_list_capacity = obj->sprite_dl_capacity;
+ 					process_sprite_needs_init(app_context, child_mc);
+-					obj->sprite_display_list = display_list;
++					dlSetList(obj, display_list);
+ 					obj->sprite_max_depth = max_depth;
+ 					obj->sprite_dl_capacity = display_list_capacity;
+ 					display_list = saved_dl;
+@@ -1162,7 +1162,7 @@ static void process_sprite_init_at_depth(SWFAppContext* app_context, MovieClip*
+ 			process_sprite_needs_init(app_context, child_mc);
+ 
+ 			// Save back (pointer may change from realloc)
+-			obj->sprite_display_list  = display_list;
++			dlSetList(obj, display_list);
+ 			obj->sprite_max_depth     = max_depth;
+ 			obj->sprite_dl_capacity   = display_list_capacity;
+ 
+@@ -1254,7 +1254,7 @@ static void process_sprite_init_at_depth(SWFAppContext* app_context, MovieClip*
+ 
+ 				// Sync back to obj BEFORE recursive init so that child scripts
+ 				// accessing parent_mc->display_obj see up-to-date sprite_max_depth.
+-				obj->sprite_display_list  = display_list;
++				dlSetList(obj, display_list);
+ 				obj->sprite_max_depth     = max_depth;
+ 				obj->sprite_dl_capacity   = display_list_capacity;
+ 			}
+@@ -1264,7 +1264,7 @@ static void process_sprite_init_at_depth(SWFAppContext* app_context, MovieClip*
+ 			process_sprite_needs_init(app_context, button_mc);
+ 
+ 			// Save back (recursive init may have updated display_list via realloc)
+-			obj->sprite_display_list  = display_list;
++			dlSetList(obj, display_list);
+ 			obj->sprite_max_depth     = max_depth;
+ 			obj->sprite_dl_capacity   = display_list_capacity;
+ 
+@@ -1522,7 +1522,7 @@ static void advance_sprite_children_only(SWFAppContext* app_context, DisplayObje
+ 	advance_sprite_frames(app_context);
+ 	actionSetCurrentContext(saved_recurse_ctx);
+ 
+-	obj->sprite_display_list = display_list;
++	dlSetList(obj, display_list);
+ 	obj->sprite_max_depth = max_depth;
+ 	obj->sprite_dl_capacity = display_list_capacity;
+ 
+@@ -1646,7 +1646,7 @@ static void advance_sprite_frames_impl(SWFAppContext* app_context)
+ 				max_depth = obj->sprite_max_depth;
+ 				display_list_capacity = obj->sprite_dl_capacity;
+ 				advance_sprite_frames(app_context);
+-				obj->sprite_display_list = display_list;
++				dlSetList(obj, display_list);
+ 				obj->sprite_max_depth = max_depth;
+ 				obj->sprite_dl_capacity = display_list_capacity;
+ 				display_list = saved_dl;
+@@ -1663,7 +1663,7 @@ static void advance_sprite_frames_impl(SWFAppContext* app_context)
+ 		if (obj->sprite_display_list == NULL)
+ 		{
+ 			obj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-			obj->sprite_display_list = HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject));
++			dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 			obj->sprite_max_depth = 0;
+ 			obj->sprite_current_frame = 0;
+ 			just_allocated = 1;
+@@ -1730,7 +1730,7 @@ static void advance_sprite_frames_impl(SWFAppContext* app_context)
+ 						{
+ 							ng_freeSpriteDL(app_context, display_list[j].sprite_display_list,
+ 			                display_list[j].sprite_dl_capacity);
+-							display_list[j].sprite_display_list = NULL;
++							dlSetList(&display_list[j], NULL);
+ 						}
+ 						display_list[j].char_id = 0;
+ 					}
+@@ -1768,7 +1768,7 @@ static void advance_sprite_frames_impl(SWFAppContext* app_context)
+ 						actionSetCurrentContext(sctx);
+ 					}
+ 
+-					obj->sprite_display_list = display_list;
++					dlSetList(obj, display_list);
+ 					obj->sprite_max_depth = max_depth;
+ 					obj->sprite_dl_capacity = display_list_capacity;
+ 
+@@ -1822,7 +1822,7 @@ static void advance_sprite_frames_impl(SWFAppContext* app_context)
+ 						actionSetCurrentContext(sctx);
+ 					}
+ 
+-					obj->sprite_display_list = display_list;
++					dlSetList(obj, display_list);
+ 					obj->sprite_max_depth = max_depth;
+ 					obj->sprite_dl_capacity = display_list_capacity;
+ 
+@@ -1966,7 +1966,7 @@ static void advance_sprite_frames_impl(SWFAppContext* app_context)
+ 				{
+ 					ng_freeSpriteDL(app_context, display_list[j].sprite_display_list,
+ 					                display_list[j].sprite_dl_capacity);
+-					display_list[j].sprite_display_list = NULL;
++					dlSetList(&display_list[j], NULL);
+ 				}
+ 				display_list[j].char_id = 0;
+ 			}
+@@ -2066,7 +2066,7 @@ static void advance_sprite_frames_impl(SWFAppContext* app_context)
+ 		}
+ 
+ 		// Save back (display_list pointer may have changed if realloc'd)
+-		obj->sprite_display_list = display_list;
++		dlSetList(obj, display_list);
+ 		obj->sprite_max_depth = max_depth;
+ 		obj->sprite_dl_capacity = display_list_capacity;
+ 
+@@ -2185,7 +2185,7 @@ void ng_construct_pending_registerclass_sprites(SWFAppContext* app_context)
+ 
+ 		// Allocate the sprite's persistent display list (just_allocated path).
+ 		obj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-		obj->sprite_display_list = HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject));
++		dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 		obj->sprite_max_depth = 0;
+ 		obj->sprite_current_frame = 0;
+ 
+@@ -2212,7 +2212,7 @@ void ng_construct_pending_registerclass_sprites(SWFAppContext* app_context)
+ 		if (g_exec_eager_built_obj == obj)
+ 			g_exec_eager_built_obj = NULL;
+ 
+-		obj->sprite_display_list = display_list;
++		dlSetList(obj, display_list);
+ 		obj->sprite_max_depth = max_depth;
+ 		obj->sprite_dl_capacity = display_list_capacity;
+ 		display_list = saved_dl;
+@@ -2314,7 +2314,7 @@ static void advance_nested_sprite_frames_impl(SWFAppContext* app_context)
+ 		actionSetCurrentContext(saved_ctx);
+ 
+ 		// Save back
+-		obj->sprite_display_list = display_list;
++		dlSetList(obj, display_list);
+ 		obj->sprite_max_depth = max_depth;
+ 		obj->sprite_dl_capacity = display_list_capacity;
+ 
+@@ -2511,7 +2511,7 @@ static void ng_attached_run_tree(SWFAppContext* app_context, DisplayObject* obj,
+ 	if (depth_lvl == 0 && obj->sprite_manual_next_frame) return; // pending goto navigates itself
+ 	DisplayObject* tmp = (DisplayObject*)calloc(2, sizeof(DisplayObject));
+ 	if (tmp == NULL) return;
+-	tmp[1] = *obj;
++	dlEntryCopy(&tmp[1], obj);
+ 	DisplayObject* saved_dl = display_list;
+ 	size_t saved_max = max_depth, saved_cap = display_list_capacity;
+ 	display_list = tmp; max_depth = 1; display_list_capacity = 2;
+@@ -2561,7 +2561,7 @@ static void ng_attached_run_tree(SWFAppContext* app_context, DisplayObject* obj,
+ 		mcSetDisplayObj(name_hit, (name_hit_prev == NULL || name_hit_prev == (void*)obj)
+ 		                          ? (void*)obj : name_hit_prev);
+ 	size_t next = tmp[1].sprite_current_frame;
+-	*obj = tmp[1];
++	dlEntryCopy(obj, &tmp[1]);
+ 	free(tmp);
+ 	if (self_mc) mcSetDisplayObj(self_mc, obj);
+ 	if (depth_lvl == 0 && self_mc)
+@@ -2586,7 +2586,7 @@ static void ng_sync_attach_registration(MovieClip* mc)
+ 	if (idx <= 0 || (size_t)idx > pd->sprite_max_depth || (size_t)idx >= pd->sprite_dl_capacity) return;
+ 	DisplayObject* e = &pd->sprite_display_list[idx];
+ 	if (!e->attach_registration || e->char_id != d->char_id || e == d) return;
+-	e->sprite_display_list = d->sprite_display_list;
++	dlSetList(e, d->sprite_display_list);
+ 	e->sprite_max_depth = d->sprite_max_depth;
+ 	e->sprite_dl_capacity = d->sprite_dl_capacity;
+ }
+@@ -2634,7 +2634,7 @@ static void ng_advance_child_movie_shells(SWFAppContext* app_context)
+ 		actionSetCurrentContext(saved_ctx);
+ 		actionSetBaseClip(saved_base);
+ 		g_advance_defer_nested = saved_defer;
+-		sh->sprite_display_list = display_list;
++		dlSetList(sh, display_list);
+ 		sh->sprite_max_depth = max_depth;
+ 		sh->sprite_dl_capacity = display_list_capacity;
+ 		display_list = saved_dl; max_depth = saved_max; display_list_capacity = saved_cap;
+@@ -2801,7 +2801,7 @@ void ng_apply_pending_sprite_self_gotos(SWFAppContext* app_context)
+ 			{
+ 				ng_freeSpriteDL(app_context, display_list[j].sprite_display_list,
+ 			                display_list[j].sprite_dl_capacity);
+-				display_list[j].sprite_display_list = NULL;
++				dlSetList(&display_list[j], NULL);
+ 			}
+ 			display_list[j].char_id = 0;
+ 		}
+@@ -2886,7 +2886,7 @@ void ng_apply_pending_sprite_self_gotos(SWFAppContext* app_context)
+ 		// only ng_attached_run_tree's natural advance writes.
+ 		if (att_mc) att_mc->currentframe = (int)target + 1;
+ 
+-		obj->sprite_display_list = display_list;
++		dlSetList(obj, display_list);
+ 		obj->sprite_max_depth = max_depth;
+ 		obj->sprite_dl_capacity = display_list_capacity;
+ 
+@@ -5253,7 +5253,7 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
+ 				if (obj->sprite_display_list == NULL && ch->button_state_funcs != NULL)
+ 				{
+ 					obj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-					obj->sprite_display_list = HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject));
++					dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 					obj->sprite_max_depth = 0;
+ 
+ 					u8 state = obj->button_state;
+@@ -5269,7 +5269,7 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
+ 
+ 						ch->button_state_funcs[effective](app_context);
+ 
+-						obj->sprite_display_list = display_list;
++						dlSetList(obj, display_list);
+ 						obj->sprite_max_depth = max_depth;
+ 						obj->sprite_dl_capacity = display_list_capacity;
+ 						display_list = saved_dl;
+@@ -7426,7 +7426,7 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
+ 			if (obj->sprite_display_list == NULL)
+ 			{
+ 				obj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-				obj->sprite_display_list = HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject));
++				dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 				obj->sprite_max_depth = 0;
+ 			}
+ 
+@@ -7485,7 +7485,7 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
+ 			// the snapshot is the authoritative pointer until restore.
+ 			for (size_t j = 1; j <= obj->sprite_max_depth; j++)
+ 			{
+-				obj->sprite_display_list[j].sprite_display_list = NULL;
++				dlSetList(&obj->sprite_display_list[j], NULL);
+ 				obj->sprite_display_list[j].sprite_max_depth = 0;
+ 				obj->sprite_display_list[j].sprite_dl_capacity = 0;
+ 				obj->sprite_display_list[j].char_id = 0;
+@@ -7545,7 +7545,7 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
+ 				if (_btn_state_mc != NULL)
+ 					actionSetCurrentContext(_btn_saved_ctx);
+ 
+-				obj->sprite_display_list = display_list;
++				dlSetList(obj, display_list);
+ 				obj->sprite_max_depth = max_depth;
+ 				obj->sprite_dl_capacity = display_list_capacity;
+ 				display_list = saved_dl;
+@@ -12704,7 +12704,7 @@ void tagShowFrame(SWFAppContext* app_context)
+ 			if (obj->sprite_display_list == NULL && ch->button_state_funcs != NULL)
+ 			{
+ 				obj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-				obj->sprite_display_list = HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject));
++				dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 				obj->sprite_max_depth = 0;
+ 
+ 				u8 state = obj->button_state;
+@@ -12720,7 +12720,7 @@ void tagShowFrame(SWFAppContext* app_context)
+ 
+ 					ch->button_state_funcs[effective](app_context);
+ 
+-					obj->sprite_display_list = display_list;
++					dlSetList(obj, display_list);
+ 					obj->sprite_max_depth = max_depth;
+ 					obj->sprite_dl_capacity = display_list_capacity;
+ 					display_list = saved_dl;
+@@ -14262,7 +14262,7 @@ static int ng_rewind_shadow_park(size_t depth, size_t char_id)
+ 	RewindShadow* e = &g_rewind_shadow[g_rewind_shadow_n++];
+ 	e->depth = depth;
+ 	e->dl_array = (void*) display_list;
+-	e->obj = *o;
++	dlEntryCopy(&e->obj, o);
+ 	// A replayed clip of the same name is another clip.
+ 	e->mc = ng_mc_for_sprite_obj(o);
+ 	e->displaced = e->mc != NULL ? e->mc->name_displaced : 0;
+@@ -14281,8 +14281,9 @@ void ng_rewind_shadow_rebase(void* old_base, void* new_base)
+ static void ng_rewind_shadow_restore(size_t i)
+ {
+ 	RewindShadow e = g_rewind_shadow[i];
+-	g_rewind_shadow[i] = g_rewind_shadow[--g_rewind_shadow_n];
+-	display_list[e.depth] = e.obj;
++	g_rewind_shadow_n--;
++	memmove((void*) &g_rewind_shadow[i], &g_rewind_shadow[g_rewind_shadow_n], sizeof(e));
++	dlEntryCopy(&display_list[e.depth], &e.obj);
+ 	if (e.mc != NULL) e.mc->name_displaced = e.displaced;
+ }
+ 
+@@ -14792,7 +14793,7 @@ static int ng_keep_both_applies(void)
+ 
+ static void ng_place_under_park(size_t depth, DisplayObject* parked)
+ {
+-	*parked = display_list[depth];
++	dlEntryCopy(parked, &display_list[depth]);
+ 	memset(&display_list[depth], 0, sizeof(DisplayObject));
+ }
+ 
+@@ -14816,7 +14817,7 @@ static void ng_place_under_restore(SWFAppContext* app_context, size_t depth,
+ 		under = (DisplayObject*) malloc(sizeof(DisplayObject));
+ 		if (under != NULL)
+ 		{
+-			*under = *slot;
++			dlEntryCopy(under, slot);
+ 			under->ng_under = NULL;
+ 			under->ng_is_under = 1;
+ 			// An unnamed newcomer's MC is keyed "__anon_depth_N__", the same
+@@ -14837,7 +14838,7 @@ static void ng_place_under_restore(SWFAppContext* app_context, size_t depth,
+ 			}
+ 		}
+ 	}
+-	display_list[depth] = *parked;
++	dlEntryCopy(&display_list[depth], parked);
+ 	if (under != NULL)
+ 	{
+ 		DisplayObject** tail = &display_list[depth].ng_under;
+@@ -14948,7 +14949,7 @@ void tagPlaceObject2(SWFAppContext* app_context, size_t depth, size_t char_id, u
+ 		// just_allocated, allocates a fresh array, and re-runs frame_0 —
+ 		// producing spurious script_2 fires for preserved button-state
+ 		// children after preserved-only state transitions (OUTDOWN→UP).
+-		display_list[depth].sprite_display_list = g_btn_state_old_sprite_dl[depth];
++		dlSetList(&display_list[depth], g_btn_state_old_sprite_dl[depth]);
+ 		display_list[depth].sprite_max_depth = g_btn_state_old_sprite_max[depth];
+ 		display_list[depth].sprite_dl_capacity = g_btn_state_old_sprite_cap[depth];
+ 		display_list[depth].sprite_initialized = g_btn_state_old_sprite_init[depth];
+@@ -15337,7 +15338,7 @@ void tagPlaceObject2(SWFAppContext* app_context, size_t depth, size_t char_id, u
+ 					{
+ 						ng_freeSpriteDL(app_context, display_list[depth].sprite_display_list,
+ 			                display_list[depth].sprite_dl_capacity);
+-						display_list[depth].sprite_display_list = NULL;
++						dlSetList(&display_list[depth], NULL);
+ 					}
+ 					display_list[depth].char_id = 0;
+ 					// Fall through to full placement
+@@ -15574,7 +15575,7 @@ void tagPlaceObject2(SWFAppContext* app_context, size_t depth, size_t char_id, u
+ 	display_list[depth].clip_depth = clip_depth;
+ 	display_list[depth].ratio = 0;
+ 	display_list[depth].blend_mode = 0;
+-	display_list[depth].sprite_display_list = NULL;
++	dlSetList(&display_list[depth], NULL);
+ 	display_list[depth].sprite_max_depth = 0;
+ 	display_list[depth].sprite_dl_capacity = 0;
+ 	display_list[depth].sprite_current_frame = 0;
+@@ -15599,11 +15600,11 @@ void tagPlaceObject2(SWFAppContext* app_context, size_t depth, size_t char_id, u
+ 		}
+ 		// Consume pending instance name from tagSetInstanceName (called before PlaceObject)
+ 		if (g_pending_instance_name != NULL) {
+-			display_list[depth].instance_name = (char*)g_pending_instance_name;
++			dlSetName(&display_list[depth], (char*)g_pending_instance_name);
+ 			display_list[depth].instance_name_owned = 0;
+ 			g_pending_instance_name = NULL;
+ 		} else {
+-			display_list[depth].instance_name = NULL;
++			dlSetName(&display_list[depth], NULL);
+ 			display_list[depth].instance_name_owned = 0;
+ 		}
+ 		display_list[depth].clip_actions = NULL;
+@@ -15747,7 +15748,7 @@ void tagPlaceObject2(SWFAppContext* app_context, size_t depth, size_t char_id, u
+ 				CALL_FRAME(app_context, &saved_dl[depth], sp_ch->sprite_frame_funcs[0]);
+ 				g_eager_init_depth--;
+ 				catch_up_mode = saved_catch_up;
+-				saved_dl[depth].sprite_display_list = display_list;
++				dlSetList(&saved_dl[depth], display_list);
+ 				saved_dl[depth].sprite_max_depth = max_depth;
+ 				saved_dl[depth].sprite_dl_capacity = display_list_capacity;
+ 				display_list = saved_dl;
+@@ -15799,7 +15800,7 @@ void tagPlaceObject2(SWFAppContext* app_context, size_t depth, size_t char_id, u
+ 				g_eager_init_depth--;
+ 				catch_up_mode = saved_catch_up;
+ 
+-				saved_dl[depth].sprite_display_list = display_list;
++				dlSetList(&saved_dl[depth], display_list);
+ 				saved_dl[depth].sprite_max_depth = max_depth;
+ 				saved_dl[depth].sprite_dl_capacity = display_list_capacity;
+ 				display_list = saved_dl;
+@@ -16092,7 +16093,7 @@ void tagPlaceObject2Ratio(SWFAppContext* app_context, size_t depth, size_t char_
+ 					{
+ 						ng_freeSpriteDL(app_context, display_list[depth].sprite_display_list,
+ 			                display_list[depth].sprite_dl_capacity);
+-						display_list[depth].sprite_display_list = NULL;
++						dlSetList(&display_list[depth], NULL);
+ 					}
+ 					display_list[depth].char_id = 0;
+ 					// Fall through to full placement
+@@ -16165,7 +16166,7 @@ void tagPlaceObject2Ratio(SWFAppContext* app_context, size_t depth, size_t char_
+ 	display_list[depth].clip_depth = clip_depth;
+ 	display_list[depth].ratio = ratio;
+ 	display_list[depth].blend_mode = 0;
+-	display_list[depth].sprite_display_list = NULL;
++	dlSetList(&display_list[depth], NULL);
+ 	display_list[depth].sprite_max_depth = 0;
+ 	display_list[depth].sprite_dl_capacity = 0;
+ 	display_list[depth].sprite_current_frame = 0;
+@@ -16178,11 +16179,11 @@ void tagPlaceObject2Ratio(SWFAppContext* app_context, size_t depth, size_t char_
+ 		display_list[depth].child_transform_data = g_movie_transform_data[g_char_movie_id[char_id]];
+ 	// Consume pending instance name from tagSetInstanceName (called before PlaceObject)
+ 	if (g_pending_instance_name != NULL) {
+-		display_list[depth].instance_name = (char*)g_pending_instance_name;
++		dlSetName(&display_list[depth], (char*)g_pending_instance_name);
+ 		display_list[depth].instance_name_owned = 0;
+ 		g_pending_instance_name = NULL;
+ 	} else {
+-		display_list[depth].instance_name = NULL;
++		dlSetName(&display_list[depth], NULL);
+ 		display_list[depth].instance_name_owned = 0;
+ 	}
+ 	display_list[depth].clip_actions = NULL;
+@@ -16306,7 +16307,7 @@ void tagPlaceObject2Ratio(SWFAppContext* app_context, size_t depth, size_t char_
+ 				CALL_FRAME(app_context, &saved_dl[depth], sp_ch->sprite_frame_funcs[0]);
+ 				g_eager_init_depth--;
+ 				catch_up_mode = saved_catch_up;
+-				saved_dl[depth].sprite_display_list = display_list;
++				dlSetList(&saved_dl[depth], display_list);
+ 				saved_dl[depth].sprite_max_depth = max_depth;
+ 				saved_dl[depth].sprite_dl_capacity = display_list_capacity;
+ 				display_list = saved_dl;
+@@ -16358,7 +16359,7 @@ void tagPlaceObject2Ratio(SWFAppContext* app_context, size_t depth, size_t char_
+ 				g_eager_init_depth--;
+ 				catch_up_mode = saved_catch_up;
+ 
+-				saved_dl[depth].sprite_display_list = display_list;
++				dlSetList(&saved_dl[depth], display_list);
+ 				saved_dl[depth].sprite_max_depth = max_depth;
+ 				saved_dl[depth].sprite_dl_capacity = display_list_capacity;
+ 				display_list = saved_dl;
+@@ -16634,7 +16635,7 @@ static void dlr_rebase_copies_recurse(DisplayObject* dobj, int guard)
+ {
+ 	if (dobj == NULL || guard > 64) return;
+ 	if (dobj->sprite_display_list == g_dlr_old_base) {
+-		dobj->sprite_display_list = g_dlr_new_base;
++		dlSetList(dobj, g_dlr_new_base);
+ 		dobj->sprite_dl_capacity = g_dlr_new_cap;
+ 	}
+ 	DisplayObject* dl = dobj->sprite_display_list;
+@@ -16664,7 +16665,7 @@ void ng_spriteDLRealloc(SWFAppContext* app_context, DisplayObject** base_io,
+ 	                               // o1heap OOM, so this only fires in
+ 	                               // passthrough/sanitizer builds)
+ 	if (old_base != NULL)
+-		memcpy(new_base, old_base, old_cap * sizeof(DisplayObject));
++		dlEntriesMove(new_base, old_base, old_cap);
+ 	*base_io = new_base;
+ 	*cap_io = new_cap;
+ 	if (old_base == NULL) return;  // fresh allocation, nothing to rebase
+@@ -16734,7 +16735,7 @@ void ng_spriteDLRealloc(SWFAppContext* app_context, DisplayObject** base_io,
+ 		if (m != NULL && m->loaded_dl_shell != NULL) {
+ 			DisplayObject* sh = (DisplayObject*)m->loaded_dl_shell;
+ 			if (sh->sprite_display_list == old_base) {
+-				sh->sprite_display_list = new_base;
++				dlSetList(sh, new_base);
+ 				sh->sprite_dl_capacity = new_cap;
+ 			}
+ 			dlr_rebase_copies_recurse(sh, 0);
+@@ -16745,6 +16746,13 @@ void ng_spriteDLRealloc(SWFAppContext* app_context, DisplayObject** base_io,
+ 		FREE(old_base);
+ }
+ 
++// The same for the child list of an entry.
++void dlGrowChildList(SWFAppContext* app_context, DisplayObject* e, size_t new_cap)
++{
++	ng_spriteDLRealloc(app_context, &e->sprite_display_list_rw, &e->sprite_dl_capacity, new_cap);
++	dlEntryListChanged(e);
++}
++
+ // Grow the ACTIVE display_list (root or a swapped-in sprite list) to new_cap
+ // for swapDepths (ng_updateDisplayDepth), rebasing every holder
+ // ng_spriteDLRealloc tracks, but WITHOUT freeing the old buffer. The old raw
+@@ -16788,17 +16796,21 @@ static void scrub_mc_display_obj_in_range(DisplayObject* base, size_t cap)
+ 	extern MovieClip root_movieclip;
+ 	uintptr_t lo = (uintptr_t)base;
+ 	uintptr_t hi = lo + cap * sizeof(DisplayObject);
+-	for (int i = 0; i < child_mc_count; i++) {
+-		MovieClip* m = child_mc_cache[i];
++	int in_n;
++	int* in = clipSlotsInList(base, cap, &in_n);
++	for (int k = 0; k < (in_n >= 0 ? in_n : child_mc_count); k++) {
++		MovieClip* m = child_mc_cache[in_n >= 0 ? in[k] : k];
+ 		if (m == NULL || m->display_obj == NULL) continue;
+ 		uintptr_t p = (uintptr_t)m->display_obj;
+-		if (p >= lo && p < hi) {
+-			mcSetDisplayObj(m, NULL);
+-			continue;
+-		}
++		if (p >= lo && p < hi) mcSetDisplayObj(m, NULL);
++	}
++	free(in);
++	for (int i = clipListNext(base, -1); i >= 0; i = clipListNext(base, i)) {
++		MovieClip* m = child_mc_cache[i];
++		if (m == NULL || m->display_obj == NULL) continue;
+ 		DisplayObject* dobj = (DisplayObject*)m->display_obj;
+ 		if (dobj->sprite_display_list == base) {
+-			dobj->sprite_display_list = NULL;
++			dlSetList(dobj, NULL);
+ 			dobj->sprite_dl_capacity = 0;
+ 			dobj->sprite_max_depth = 0;
+ 		}
+@@ -16806,7 +16818,7 @@ static void scrub_mc_display_obj_in_range(DisplayObject* base, size_t cap)
+ 	if (root_movieclip.display_obj != NULL) {
+ 		DisplayObject* rdobj = (DisplayObject*)root_movieclip.display_obj;
+ 		if (rdobj->sprite_display_list == base) {
+-			rdobj->sprite_display_list = NULL;
++			dlSetList(rdobj, NULL);
+ 			rdobj->sprite_dl_capacity = 0;
+ 			rdobj->sprite_max_depth = 0;
+ 		}
+@@ -16935,13 +16947,13 @@ static int ng_vacate_pending_removal(size_t depth)
+ 		if (depth > max_depth || display_list[depth].char_id == 0) continue;
+ 		DisplayObject* p = (DisplayObject*) malloc(sizeof(DisplayObject));
+ 		if (p == NULL) return 0;
+-		*p = display_list[depth];
++		dlEntryCopy(p, &display_list[depth]);
+ 		e->parked = p;
+ 		// The slot no longer owns the child list or the name.
+-		display_list[depth].sprite_display_list = NULL;
++		dlSetList(&display_list[depth], NULL);
+ 		display_list[depth].sprite_max_depth = 0;
+ 		display_list[depth].sprite_dl_capacity = 0;
+-		display_list[depth].instance_name = NULL;
++		dlSetName(&display_list[depth], NULL);
+ 		display_list[depth].instance_name_owned = 0;
+ 		display_list[depth].resolved_mc = NULL;
+ 		display_list[depth].ng_under = NULL;
+@@ -17156,7 +17168,7 @@ static void clear_display_entry(SWFAppContext* app_context, size_t depth)
+ 		free(in);
+ 		ng_freeSpriteDL(app_context, display_list[depth].sprite_display_list,
+ 		                display_list[depth].sprite_dl_capacity);
+-		display_list[depth].sprite_display_list = NULL;
++		dlSetList(&display_list[depth], NULL);
+ 	}
+ 	// Preserve button state so it can be restored if the same char is re-placed
+ 	// (handles looping movies that remove+replace a button each frame cycle).
+@@ -17185,7 +17197,7 @@ static void clear_display_entry(SWFAppContext* app_context, size_t depth)
+ 	display_list[depth].cxform_id = 0;
+ 	display_list[depth].has_cxform = 0;
+ 	display_list[depth].clip_depth = 0;
+-	display_list[depth].instance_name = NULL;
++	dlSetName(&display_list[depth], NULL);
+ 	display_list[depth].instance_name_owned = 0;
+ 	display_list[depth].clip_actions = NULL;
+ 	display_list[depth].clip_action_count = 0;
+@@ -18735,7 +18747,7 @@ void tagSetInstanceName(SWFAppContext* app_context, size_t depth, const char* na
+ #endif
+ 			free(old_name);
+ 		}
+-		display_list[depth].instance_name = (char*)name;
++		dlSetName(&display_list[depth], (char*)name);
+ 		display_list[depth].instance_name_owned = 0;
+ 		// Also set the pending name so that a subsequent tagPlaceObject2 at
+ 		// this depth (replacing the existing entry with a different char_id)
+@@ -18812,7 +18824,7 @@ void tagSetInstanceName(SWFAppContext* app_context, size_t depth, const char* na
+ 			}
+ 
+ 			// Save back (realloc possible)
+-			saved_dl[depth].sprite_display_list = display_list;
++			dlSetList(&saved_dl[depth], display_list);
+ 			saved_dl[depth].sprite_max_depth = max_depth;
+ 			saved_dl[depth].sprite_dl_capacity = display_list_capacity;
+ 
+@@ -19213,7 +19225,7 @@ void ng_display_cleanup_unplaced_after(SWFAppContext* app_context, size_t target
+ 			{
+ 				ng_freeSpriteDL(app_context, display_list[i].sprite_display_list,
+ 			                display_list[i].sprite_dl_capacity);
+-				display_list[i].sprite_display_list = NULL;
++				dlSetList(&display_list[i], NULL);
+ 			}
+ 			display_list[i].char_id = 0;
+ 		}
+diff --git a/SWFModernRuntime/src/libswf/tag_stubs.c b/SWFModernRuntime/src/libswf/tag_stubs.c
+index 13b87e3c..17e79ead 100644
+--- a/SWFModernRuntime/src/libswf/tag_stubs.c
++++ b/SWFModernRuntime/src/libswf/tag_stubs.c
+@@ -61,7 +61,7 @@ extern const char* ng_lookupExportName(size_t char_id);
+ // GetVariable(old_name) returns undefined after the replacement.
+ // ---------------------------------------------------------------------------
+ #define MAX_CLONE_DEPTH_ENTRIES 128
+-typedef struct { int swf_depth; char name[64]; } CloneDepthEntry;
++typedef struct { int swf_depth, next_depth, next_name; char name[64]; } CloneDepthEntry;
+ // s27 w1-timers-robustness (landed w2-timers-land): growable (was a fixed 128 that is
+ // only ever emptied by same-depth eviction, so the 129th duplicateMovieClip /
+ // CloneSprite at a fresh depth was never registered: a later clone at that
+@@ -71,6 +71,92 @@ static CloneDepthEntry* g_clone_depth_table = NULL;
+ static size_t g_clone_depth_cap = 0;
+ static size_t g_clone_depth_count = 0;
+ 
++// Chains over the table by depth and by name. Every row is linked in both; a row
++// is written by cloneRowAdd, cloneRowRemove and cloneRowSetDepth only.
++#define CLONE_BUCKETS 1024     // a power of two
++static int g_clone_by_depth[CLONE_BUCKETS], g_clone_by_name[CLONE_BUCKETS];   // row + 1, 0 = none
++static u32 cloneDepthBucket(int depth) { return ((u32) depth * 0x9E3779B1u) >> 22; }
++static u32 cloneNameBucket(const char* name)
++{
++	u32 h = 2166136261u;
++	for (const char* p = name; *p; p++) h = (h ^ (u8) *p) * 16777619u;
++	return (h ^ (h >> 15)) & (CLONE_BUCKETS - 1);
++}
++static void cloneRowLink(int i)
++{
++	CloneDepthEntry* r = &g_clone_depth_table[i];
++	int* d = &g_clone_by_depth[cloneDepthBucket(r->swf_depth)];
++	int* n = &g_clone_by_name[cloneNameBucket(r->name)];
++	r->next_depth = *d; *d = i + 1;
++	r->next_name = *n; *n = i + 1;
++}
++static void cloneRowUnlink(int i)
++{
++	CloneDepthEntry* r = &g_clone_depth_table[i];
++	int* d = &g_clone_by_depth[cloneDepthBucket(r->swf_depth)];
++	int* n = &g_clone_by_name[cloneNameBucket(r->name)];
++	while (*d != i + 1) d = &g_clone_depth_table[*d - 1].next_depth;
++	while (*n != i + 1) n = &g_clone_depth_table[*n - 1].next_name;
++	*d = r->next_depth;
++	*n = r->next_name;
++}
++static void cloneRowAdd(int swf_depth, const char* name)
++{
++	CloneDepthEntry* r = &g_clone_depth_table[g_clone_depth_count];
++	r->swf_depth = swf_depth;
++	strncpy(r->name, name, 63);
++	r->name[63] = '\0';
++	cloneRowLink((int) g_clone_depth_count++);
++}
++// The last row takes the place of the removed one.
++static void cloneRowRemove(int i)
++{
++	const int end = (int) --g_clone_depth_count;
++	cloneRowUnlink(i);
++	if (i == end) return;
++	cloneRowUnlink(end);
++	g_clone_depth_table[i] = g_clone_depth_table[end];
++	cloneRowLink(i);
++}
++static void cloneRowSetDepth(int i, int swf_depth)
++{
++	cloneRowUnlink(i);
++	g_clone_depth_table[i].swf_depth = swf_depth;
++	cloneRowLink(i);
++}
++// The first row of the depth, or -1.
++static int cloneRowOfDepth(int swf_depth)
++{
++	int best = -1;
++	for (int k = g_clone_by_depth[cloneDepthBucket(swf_depth)]; k; k = g_clone_depth_table[k - 1].next_depth)
++		if (g_clone_depth_table[k - 1].swf_depth == swf_depth && (best < 0 || k - 1 < best)) best = k - 1;
++#ifdef SWF_CLIP_INDEX_VERIFY
++	for (int i = 0; i < (int) g_clone_depth_count && i != best; i++)
++		if (g_clone_depth_table[i].swf_depth == swf_depth) { fprintf(stderr, "clip index: clone depth\n"); abort(); }
++#endif
++	return best;
++}
++// The first row of the name, or -1; `depths` != NULL: at one of those two depths.
++static int cloneRowOfName(const char* name, const int* depths)
++{
++	int best = -1;
++	for (int k = g_clone_by_name[cloneNameBucket(name)]; k; k = g_clone_depth_table[k - 1].next_name) {
++		const CloneDepthEntry* r = &g_clone_depth_table[k - 1];
++		if (best >= 0 && k - 1 > best) continue;
++		if (depths != NULL && r->swf_depth != depths[0] && r->swf_depth != depths[1]) continue;
++		if (strcmp(r->name, name) == 0) best = k - 1;
++	}
++#ifdef SWF_CLIP_INDEX_VERIFY
++	for (int i = 0; i < (int) g_clone_depth_count && i != best; i++) {
++		const CloneDepthEntry* r = &g_clone_depth_table[i];
++		if (strcmp(r->name, name) == 0 && (depths == NULL || r->swf_depth == depths[0] || r->swf_depth == depths[1])) {
++			fprintf(stderr, "clip index: clone name\n"); abort();
++		}
++	}
++#endif
++	return best;
++}
++
+ extern MovieClip root_movieclip;
+ 
+ // Evict any clone registered at swf_depth: kill the old MC and remove its
+@@ -93,52 +179,47 @@ extern MovieClip root_movieclip;
+ // actionRemoveSprite or alive but no longer needing eviction).
+ static void clone_depth_evict(SWFAppContext* app_context, int swf_depth, MovieClip* keep)
+ {
+-	for (size_t i = 0; i < g_clone_depth_count; i++)
++	const int i = cloneRowOfDepth(swf_depth);
++	if (i < 0) return;
++	// Mark old MC as removed (depth = INT_MIN) and clear from child_mc_cache
++	const char* old_name = g_clone_depth_table[i].name;
++	size_t name_len = strlen(old_name);
++	MovieClip* evicted = NULL;
+ 	{
+-		if (g_clone_depth_table[i].swf_depth == swf_depth)
+-		{
+-			// Mark old MC as removed (depth = INT_MIN) and clear from child_mc_cache
+-			const char* old_name = g_clone_depth_table[i].name;
+-			size_t name_len = strlen(old_name);
+-			MovieClip* evicted = NULL;
+-			{
+-				extern MovieClip* child_mc_cache[];
+-				extern int child_mc_count;
+-				for (int ci = 0; ci < child_mc_count; ci++) {
+-					if (child_mc_cache[ci] != NULL &&
+-					    child_mc_cache[ci] != keep &&
+-					    strcmp(child_mc_cache[ci]->name, old_name) == 0) {
+-						evicted = child_mc_cache[ci];
+-						evicted->avm1_removed = 1;
+-						mcSetDepth(evicted, INT_MIN);
+-						actionDeferDpropsRelease(app_context, evicted);  // registry exit => no GC root (n-collector-uaf)
+-						clipSlotSet(ci, NULL);
+-						break;
+-					}
+-				}
++		extern MovieClip* child_mc_cache[];
++		extern int child_mc_count;
++		for (int ci = clipAnyNameNext(old_name, -1); ci >= 0; ci = clipAnyNameNext(old_name, ci)) {
++			if (child_mc_cache[ci] != NULL &&
++			    child_mc_cache[ci] != keep &&
++			    strcmp(child_mc_cache[ci]->name, old_name) == 0) {
++				evicted = child_mc_cache[ci];
++				evicted->avm1_removed = 1;
++				mcSetDepth(evicted, INT_MIN);
++				actionDeferDpropsRelease(app_context, evicted);  // registry exit => no GC root (n-collector-uaf)
++				clipSlotSet(ci, NULL);
++				break;
+ 			}
+-			// Drop the instance-name binding — only when it references the
+-			// evicted MC (or a dead leftover), never a user property.
+-			if (root_movieclip.dynamic_props != NULL)
++		}
++	}
++	// Drop the instance-name binding — only when it references the
++	// evicted MC (or a dead leftover), never a user property.
++	if (root_movieclip.dynamic_props != NULL)
++	{
++		ActionVar* dp = getProperty((ASObject*)root_movieclip.dynamic_props,
++		                            old_name, (u32)name_len);
++		if (dp != NULL && dp->type == ACTION_STACK_VALUE_MOVIECLIP)
++		{
++			MovieClip* dp_mc = (MovieClip*)(uintptr_t)dp->data.numeric_value;
++			if (dp_mc != NULL && dp_mc != keep &&
++			    (dp_mc == evicted || dp_mc->depth == INT_MIN))
+ 			{
+-				ActionVar* dp = getProperty((ASObject*)root_movieclip.dynamic_props,
+-				                            old_name, (u32)name_len);
+-				if (dp != NULL && dp->type == ACTION_STACK_VALUE_MOVIECLIP)
+-				{
+-					MovieClip* dp_mc = (MovieClip*)(uintptr_t)dp->data.numeric_value;
+-					if (dp_mc != NULL && dp_mc != keep &&
+-					    (dp_mc == evicted || dp_mc->depth == INT_MIN))
+-					{
+-						deleteProperty(app_context, (ASObject*)root_movieclip.dynamic_props,
+-						               old_name, (u32)name_len);
+-					}
+-				}
++				deleteProperty(app_context, (ASObject*)root_movieclip.dynamic_props,
++				               old_name, (u32)name_len);
+ 			}
+-			// Remove entry by swapping with last
+-			g_clone_depth_table[i] = g_clone_depth_table[--g_clone_depth_count];
+-			return;
+ 		}
+ 	}
++	// Remove entry by swapping with last
++	cloneRowRemove(i);
+ }
+ 
+ // Register a clone variable name at a SWF depth (evicts old entry first).
+@@ -151,10 +232,7 @@ static void clone_depth_register(SWFAppContext* app_context, int swf_depth, cons
+ 	    || ng_table_grow((void**)&g_clone_depth_table, &g_clone_depth_cap,
+ 	                     sizeof(*g_clone_depth_table), MAX_CLONE_DEPTH_ENTRIES))
+ 	{
+-		g_clone_depth_table[g_clone_depth_count].swf_depth = swf_depth;
+-		strncpy(g_clone_depth_table[g_clone_depth_count].name, name, 63);
+-		g_clone_depth_table[g_clone_depth_count].name[63] = '\0';
+-		g_clone_depth_count++;
++		cloneRowAdd(swf_depth, name);
+ 	}
+ }
+ 
+@@ -169,12 +247,8 @@ static void clone_depth_register(SWFAppContext* app_context, int swf_depth, cons
+ int ng_clone_get_swf_depth(const char* name)
+ {
+ 	if (name == NULL) return INT_MIN;
+-	for (size_t i = 0; i < g_clone_depth_count; i++) {
+-		if (strcmp(g_clone_depth_table[i].name, name) == 0) {
+-			return g_clone_depth_table[i].swf_depth;
+-		}
+-	}
+-	return INT_MIN;
++	const int i = cloneRowOfName(name, NULL);
++	return i >= 0 ? g_clone_depth_table[i].swf_depth : INT_MIN;
+ }
+ 
+ // s27 w2-timers-land: forget a clone that was removed (removeMovieClip /
+@@ -187,14 +261,9 @@ int ng_clone_get_swf_depth(const char* name)
+ void ng_clone_forget(const char* name, int as_depth)
+ {
+ 	if (name == NULL || name[0] == '\0') return;
+-	for (size_t i = 0; i < g_clone_depth_count; i++) {
+-		if ((g_clone_depth_table[i].swf_depth == as_depth ||
+-		     g_clone_depth_table[i].swf_depth == as_depth + 16384) &&
+-		    strcmp(g_clone_depth_table[i].name, name) == 0) {
+-			g_clone_depth_table[i] = g_clone_depth_table[--g_clone_depth_count];
+-			return;
+-		}
+-	}
++	const int depths[2] = { as_depth, (int)((u32) as_depth + 16384u) };
++	const int i = cloneRowOfName(name, depths);
++	if (i >= 0) cloneRowRemove(i);
+ }
+ 
+ // Rewrite a clone's registered SWF depth (no eviction). Used by swapDepths
+@@ -204,12 +273,8 @@ void ng_clone_forget(const char* name, int as_depth)
+ void ng_clone_update_swf_depth(const char* name, int new_swf_depth)
+ {
+ 	if (name == NULL) return;
+-	for (size_t i = 0; i < g_clone_depth_count; i++) {
+-		if (strcmp(g_clone_depth_table[i].name, name) == 0) {
+-			g_clone_depth_table[i].swf_depth = new_swf_depth;
+-			return;
+-		}
+-	}
++	const int i = cloneRowOfName(name, NULL);
++	if (i >= 0) cloneRowSetDepth(i, new_swf_depth);
+ }
+ 
+ // ng_sync_root_display_obj, ng_get_root_display_obj — now in ng_shared.c
+@@ -245,6 +310,15 @@ typedef struct {
+ 	                        // non-root attachMovie (see aq_dispatch_pending_attach_init).
+ } PendingAttachInit;
+ 
++// Queued attach inits per hash of the parent and depth, so that an attach without
++// one there need not search the queue. An init dropped by a reset of the queue stays
++// counted; that only costs a search.
++static u32 g_attach_init_n[4096];
++static u32* attach_init_count(const MovieClip* parent, int swf_depth)
++{
++	return &g_attach_init_n[((u32) swf_depth + (u32)((uintptr_t) parent / 64) * 31u) & 4095];
++}
++
+ // Set by aq_dispatch_pending_attach_init around the attached clip's script-only
+ // frame-1 replay: tagPlaceObject2 runs a child sprite's frame-1 init AT its
+ // PlaceObject (Flash/Ruffle tag order) instead of after the whole frame.
+@@ -253,6 +327,7 @@ static void aq_dispatch_pending_attach_init(SWFAppContext* app_context, void* us
+ {
+ 	PendingAttachInit* pai = (PendingAttachInit*) user;
+ 	if (pai == NULL) return;
++	--*attach_init_count(pai->parent, pai->swf_depth);
+ 
+ 	// Set context and base clip to the attached clip for correct variable resolution
+ 	MovieClip* saved_ctx = g_current_context;
+@@ -355,7 +430,7 @@ static void aq_dispatch_pending_attach_init(SWFAppContext* app_context, void* us
+ 	// Persist updated display list state back to the MC's display obj
+ 	if (mc != NULL && mc->display_obj != NULL) {
+ 		DisplayObject* dobj = (DisplayObject*)mc->display_obj;
+-		dobj->sprite_display_list = display_list;
++		dlSetList(dobj, display_list);
+ 		dobj->sprite_max_depth = max_depth;
+ 		dobj->sprite_dl_capacity = display_list_capacity;
+ 		// Mark eligible for AS2 onEnterFrame dispatch on the init tick
+@@ -547,7 +622,7 @@ MovieClip* ng_attachMovie(SWFAppContext* app_context, size_t char_id, const char
+ 			dobj->attach_standalone = 1;   // see swf.h: walked for clip enterFrame
+ 			dobj->sprite_dl_capacity = 64;
+ 			// Use HCALLOC so grow_ptr/ENSURE_SIZE/FREE can operate on it consistently
+-			dobj->sprite_display_list = HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject));
++			dlSetList(dobj, HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 			dobj->sprite_max_depth = 0;
+ 			mcSetDisplayObj(new_mc, dobj);
+ 		} else {
+@@ -737,7 +812,7 @@ MovieClip* ng_attachMovie(SWFAppContext* app_context, size_t char_id, const char
+ 		g_settarget_none = saved_none2;
+ 
+ 		// Persist the updated display list state on the MC's display obj
+-		dobj->sprite_display_list = display_list;
++		dlSetList(dobj, display_list);
+ 		dobj->sprite_max_depth = max_depth;
+ 		dobj->sprite_dl_capacity = display_list_capacity;
+ 
+@@ -779,13 +854,14 @@ MovieClip* ng_attachMovie(SWFAppContext* app_context, size_t char_id, const char
+ 		{
+ 			const char* exp_name = ng_lookupExportName(char_id);
+ 			struct AttachInitMatchCtx _aim = { parent, swf_depth };
+-			PendingAttachInit* pai = (PendingAttachInit*)
++			PendingAttachInit* pai = *attach_init_count(parent, swf_depth) == 0 ? NULL : (PendingAttachInit*)
+ 				actionQueueFindUserByKind(AQ_KIND_ATTACH_INIT,
+ 				                          attach_init_match_depth, &_aim);
+ 			if (pai == NULL) {
+ 				pai = (PendingAttachInit*) malloc(sizeof(PendingAttachInit));
+ 				if (pai == NULL) goto skip_attach_init_queue;
+ 				pai->swf_depth = swf_depth;
++				++*attach_init_count(parent, swf_depth);
+ 				actionQueueCallbackEx(app_context,
+ 				                      aq_dispatch_pending_attach_init,
+ 				                      (void*)pai,
+@@ -851,8 +927,7 @@ MovieClip* ng_attachMovie(SWFAppContext* app_context, size_t char_id, const char
+ 			// use-after-free: growing a radio component's list mid-ctor-drain
+ 			// freed the buffer that later queued ctor entries still pointed at.
+ 			if (target_d >= pdobj->sprite_dl_capacity)
+-				ng_spriteDLRealloc(app_context, &pdobj->sprite_display_list,
+-				                   &pdobj->sprite_dl_capacity, target_d + 16);
++				dlGrowChildList(app_context, pdobj, target_d + 16);
+ 			if (target_d >= pdobj->sprite_dl_capacity)
+ 				goto skip_parent_dl_registration;
+ 			pdobj->sprite_display_list[target_d].char_id = char_id;
+@@ -862,11 +937,11 @@ MovieClip* ng_attachMovie(SWFAppContext* app_context, size_t char_id, const char
+ 			pdobj->sprite_display_list[target_d].attach_registration = 1;
+ 			if (pdobj->sprite_display_list[target_d].instance_name)
+ 				free(pdobj->sprite_display_list[target_d].instance_name);
+-			pdobj->sprite_display_list[target_d].instance_name = strdup(new_name);
++			dlSetName(&pdobj->sprite_display_list[target_d], strdup(new_name));
+ 			// Copy child's display list pointers if it has a display_obj
+ 			if (new_mc->display_obj != NULL) {
+ 				DisplayObject* cdobj = (DisplayObject*)new_mc->display_obj;
+-				pdobj->sprite_display_list[target_d].sprite_display_list = cdobj->sprite_display_list;
++				dlSetList(&pdobj->sprite_display_list[target_d], cdobj->sprite_display_list);
+ 				pdobj->sprite_display_list[target_d].sprite_max_depth = cdobj->sprite_max_depth;
+ 				pdobj->sprite_display_list[target_d].sprite_dl_capacity = cdobj->sprite_dl_capacity;
+ 			}
+@@ -1007,7 +1082,7 @@ void ng_on_place_object2(SWFAppContext* app_context, size_t depth, size_t char_i
+ 		extern const char* g_pending_instance_name;
+ 		if (g_pending_instance_name != NULL)
+ 		{
+-			obj->instance_name = (char*)g_pending_instance_name;
++			dlSetName(obj, (char*)g_pending_instance_name);
+ 			obj->instance_name_owned = 0;
+ 			g_pending_instance_name = NULL;
+ 		}
+@@ -1015,7 +1090,7 @@ void ng_on_place_object2(SWFAppContext* app_context, size_t depth, size_t char_i
+ 		{
+ 			char auto_name[32];
+ 			snprintf(auto_name, sizeof(auto_name), "instance%u", ng_increment_auto_instance_counter());
+-			obj->instance_name = strdup(auto_name);
++			dlSetName(obj, strdup(auto_name));
+ 			obj->instance_name_owned = 1;
+ 		}
+ 	}
+@@ -1106,7 +1181,7 @@ void ng_on_place_object2(SWFAppContext* app_context, size_t depth, size_t char_i
+ 			if (obj->sprite_display_list == NULL)
+ 			{
+ 				obj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-				obj->sprite_display_list = HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject));
++				dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 				obj->sprite_max_depth = 0;
+ 			}
+ 			obj->sprite_needs_init = 1;
+@@ -1128,7 +1203,7 @@ void ng_on_place_object2(SWFAppContext* app_context, size_t depth, size_t char_i
+ 		if (obj->sprite_display_list == NULL)
+ 		{
+ 			obj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-			obj->sprite_display_list = HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject));
++			dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 			obj->sprite_max_depth = 0;
+ 		}
+ 		obj->sprite_needs_init = 1;
+@@ -1421,7 +1496,7 @@ int ng_gotoFrameByMC(SWFAppContext* app_context, MovieClip* mc, u16 frame, int p
+ 		{
+ 			// Allocate sprite display list if needed
+ 			obj->sprite_dl_capacity = 32;
+-			obj->sprite_display_list = HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject));
++			dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 			display_list = obj->sprite_display_list;
+ 			display_list_capacity = obj->sprite_dl_capacity;
+ 		}
+@@ -1547,7 +1622,7 @@ int ng_gotoFrameByMC(SWFAppContext* app_context, MovieClip* mc, u16 frame, int p
+ 				{
+ 					ng_freeSpriteDL(app_context, display_list[j].sprite_display_list,
+ 				                display_list[j].sprite_dl_capacity);
+-					display_list[j].sprite_display_list = NULL;
++					dlSetList(&display_list[j], NULL);
+ 				}
+ 				display_list[j].char_id = 0;
+ 			}
+@@ -1610,7 +1685,7 @@ int ng_gotoFrameByMC(SWFAppContext* app_context, MovieClip* mc, u16 frame, int p
+ 		actionSetCurrentContext(_gfbmc_saved_ctx);
+ 		actionSetBaseClip(_gfbmc_saved_base);
+ 
+-		obj->sprite_display_list = display_list;
++		dlSetList(obj, display_list);
+ 		obj->sprite_max_depth = max_depth;
+ 		obj->sprite_dl_capacity = display_list_capacity;
+ 
+@@ -1656,7 +1731,7 @@ int ng_gotoFrameByMC(SWFAppContext* app_context, MovieClip* mc, u16 frame, int p
+ 				DisplayObject* e = &pdobj->sprite_display_list[d];
+ 				if (e != obj && e->instance_name != NULL &&
+ 				    swf_name_match(e->instance_name, mc->name)) {
+-					e->sprite_display_list = obj->sprite_display_list;
++					dlSetList(e, obj->sprite_display_list);
+ 					e->sprite_max_depth = obj->sprite_max_depth;
+ 					e->sprite_dl_capacity = obj->sprite_dl_capacity;
+ 					break;
+@@ -2307,7 +2382,7 @@ void ng_updateDisplayDepth(SWFAppContext* app_context, const char* name, int new
+ 			size_t new_cap = new_swf_depth + 64;
+ 			DisplayObject* new_dl = (DisplayObject*) calloc(new_cap, sizeof(DisplayObject));
+ 			if (new_dl == NULL) return;
+-			memcpy(new_dl, display_list, (max_depth + 1) * sizeof(DisplayObject));
++			dlEntriesMove(new_dl, display_list, max_depth + 1);
+ 			// The old HCALLOC'd list leaks (cannot be FREEd safely here).
+ 			display_list = new_dl;
+ 			display_list_capacity = new_cap;
+@@ -2330,8 +2405,8 @@ void ng_updateDisplayDepth(SWFAppContext* app_context, const char* name, int new
+ 		size_t pg_old  = display_list[old_depth].place_gen;
+ 		size_t pg_new  = display_list[new_swf_depth].place_gen;
+ 		DisplayObject tmp = display_list[old_depth];
+-		display_list[old_depth] = display_list[new_swf_depth];
+-		display_list[new_swf_depth] = tmp;
++		dlEntryCopy(&display_list[old_depth], &display_list[new_swf_depth]);
++		dlEntryCopy(&display_list[new_swf_depth], &tmp);
+ 		display_list[old_depth].placed_at_frame     = paf_old;
+ 		display_list[new_swf_depth].placed_at_frame = paf_new;
+ 		display_list[old_depth].place_gen           = pg_old;
+@@ -2365,7 +2440,7 @@ void ng_updateDisplayDepth(SWFAppContext* app_context, const char* name, int new
+ 		// target removes this depth (no final_placement at it).
+ 		extern size_t current_frame;
+ 		extern size_t g_place_gen;
+-		display_list[new_swf_depth] = display_list[old_depth];
++		dlEntryCopy(&display_list[new_swf_depth], &display_list[old_depth]);
+ 		display_list[new_swf_depth].placed_at_frame = current_frame;
+ 		display_list[new_swf_depth].place_gen       = g_place_gen;
+ 		display_list[new_swf_depth].depth_swapped   = 1;
+@@ -2494,8 +2569,7 @@ int ng_nestedUpdateDisplayDepth(SWFAppContext* app_context, MovieClip* mc, int n
+ 	if (new_idx >= holder->sprite_dl_capacity)
+ 	{
+ 		if (new_idx >= AVM_CLONE_SLOT_CAP) return 1;  // as the root path: leave it
+-		ng_spriteDLRealloc(app_context, &holder->sprite_display_list,
+-		                   &holder->sprite_dl_capacity, new_idx + 64);
++		dlGrowChildList(app_context, holder, new_idx + 64);
+ 		if (new_idx >= holder->sprite_dl_capacity) return 1;  // OOM
+ 	}
+ 	DisplayObject* dl = holder->sprite_display_list;
+@@ -2506,8 +2580,8 @@ int ng_nestedUpdateDisplayDepth(SWFAppContext* app_context, MovieClip* mc, int n
+ 		size_t paf_old = dl[old_idx].placed_at_frame, paf_new = dl[new_idx].placed_at_frame;
+ 		size_t pg_old = dl[old_idx].place_gen, pg_new = dl[new_idx].place_gen;
+ 		DisplayObject tmp = dl[old_idx];
+-		dl[old_idx] = dl[new_idx];
+-		dl[new_idx] = tmp;
++		dlEntryCopy(&dl[old_idx], &dl[new_idx]);
++		dlEntryCopy(&dl[new_idx], &tmp);
+ 		dl[old_idx].placed_at_frame = paf_old;
+ 		dl[new_idx].placed_at_frame = paf_new;
+ 		dl[old_idx].place_gen = pg_old;
+@@ -2530,7 +2604,7 @@ int ng_nestedUpdateDisplayDepth(SWFAppContext* app_context, MovieClip* mc, int n
+ 	}
+ 	else
+ 	{
+-		dl[new_idx] = dl[old_idx];
++		dlEntryCopy(&dl[new_idx], &dl[old_idx]);
+ 		dl[new_idx].placed_at_frame = current_frame;
+ 		dl[new_idx].place_gen = g_place_gen;
+ 		dl[new_idx].depth_swapped = 1;
+@@ -2584,8 +2658,8 @@ void ng_swapDisplayDepths(const char* name1, const char* name2)
+ 		size_t pg_d1  = display_list[d1].place_gen;
+ 		size_t pg_d2  = display_list[d2].place_gen;
+ 		DisplayObject tmp = display_list[d1];
+-		display_list[d1] = display_list[d2];
+-		display_list[d2] = tmp;
++		dlEntryCopy(&display_list[d1], &display_list[d2]);
++		dlEntryCopy(&display_list[d2], &tmp);
+ 		display_list[d1].placed_at_frame = paf_d1;
+ 		display_list[d2].placed_at_frame = paf_d2;
+ 		display_list[d1].place_gen       = pg_d1;
+@@ -2614,7 +2688,7 @@ void ng_renameDisplayEntry(const char* old_name, const char* new_name)
+ 				free(display_list[d].instance_name);
+ 			}
+ 			// Must strdup since new_name may point to a stack buffer
+-			display_list[d].instance_name = strdup(new_name);
++			dlSetName(&display_list[d], strdup(new_name));
+ 			display_list[d].instance_name_owned = 1;
+ 			return;
+ 		}
+@@ -2723,7 +2797,7 @@ MovieClip* ng_cloneSprite(SWFAppContext* app_context, const char* source_name,
+ 			{
+ 				free(display_list[target_swf_depth].instance_name);
+ 				display_list[target_swf_depth].instance_name_owned = 0;
+-				display_list[target_swf_depth].instance_name = NULL;
++				dlSetName(&display_list[target_swf_depth], NULL);
+ 			}
+ 		}
+ 
+@@ -2751,11 +2825,11 @@ MovieClip* ng_cloneSprite(SWFAppContext* app_context, const char* source_name,
+ 				ng_spriteDLRealloc(app_context, &display_list,
+ 				                   &display_list_capacity,
+ 				                   target_swf_depth + 64);
+-			display_list[target_swf_depth] = display_list[src_depth];
++			dlEntryCopy(&display_list[target_swf_depth], &display_list[src_depth]);
+ 			// Give clone its own strdup'd name
+-			display_list[target_swf_depth].instance_name = strdup(target_name);
++			dlSetName(&display_list[target_swf_depth], strdup(target_name));
+ 			display_list[target_swf_depth].instance_name_owned = 1;
+-			display_list[target_swf_depth].sprite_display_list = NULL;
++			dlSetList(&display_list[target_swf_depth], NULL);
+ 			display_list[target_swf_depth].sprite_max_depth = 0;
+ 			display_list[target_swf_depth].sprite_dl_capacity = 0;
+ 			display_list[target_swf_depth].sprite_needs_init = 0;
+@@ -2951,7 +3025,7 @@ MovieClip* ng_cloneSprite(SWFAppContext* app_context, const char* source_name,
+ 					// HCALLOC (not calloc): growth paths realloc/FREE this buffer on
+ 					// the custom heap (ng_spriteDLRealloc); a calloc'd buffer would
+ 					// SIGABRT heap_free's ownership check.
+-					dobj->sprite_display_list = HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject));
++					dlSetList(dobj, HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 					mcSetDisplayObj(clone_mc, dobj);
+ 				} else if (dobj->sprite_display_list != NULL) {
+ 					// Free nested child sprite lists, then zero the entries (mirrors
+@@ -2961,7 +3035,7 @@ MovieClip* ng_cloneSprite(SWFAppContext* app_context, const char* source_name,
+ 						if (dobj->sprite_display_list[_rj].sprite_display_list != NULL) {
+ 							ng_freeSpriteDL(app_context, dobj->sprite_display_list[_rj].sprite_display_list,
+ 						                dobj->sprite_display_list[_rj].sprite_dl_capacity);
+-							dobj->sprite_display_list[_rj].sprite_display_list = NULL;
++							dlSetList(&dobj->sprite_display_list[_rj], NULL);
+ 						}
+ 					}
+ 					memset(dobj->sprite_display_list, 0,
+@@ -2989,7 +3063,7 @@ MovieClip* ng_cloneSprite(SWFAppContext* app_context, const char* source_name,
+ 				actionSetCurrentContext(saved_ctx);
+ 				g_current_sprite_obj = saved_sprite_obj;
+ 
+-				dobj->sprite_display_list = display_list;
++				dlSetList(dobj, display_list);
+ 				dobj->sprite_max_depth = max_depth;
+ 				dobj->sprite_dl_capacity = display_list_capacity;
+ 
+@@ -3043,7 +3117,7 @@ MovieClip* ng_cloneSpriteFromMC(SWFAppContext* app_context, MovieClip* src_mc,
+ 			{
+ 				free(display_list[target_swf_depth].instance_name);
+ 				display_list[target_swf_depth].instance_name_owned = 0;
+-				display_list[target_swf_depth].instance_name = NULL;
++				dlSetName(&display_list[target_swf_depth], NULL);
+ 			}
+ 		}
+ 		// Ensure capacity — realloc with aliased-pointer rebase (the old
+@@ -3053,10 +3127,10 @@ MovieClip* ng_cloneSpriteFromMC(SWFAppContext* app_context, MovieClip* src_mc,
+ 			ng_spriteDLRealloc(app_context, &display_list,
+ 			                   &display_list_capacity,
+ 			                   target_swf_depth + 64);
+-		display_list[target_swf_depth] = display_list[src_depth];
+-		display_list[target_swf_depth].instance_name = strdup(target_name);
++		dlEntryCopy(&display_list[target_swf_depth], &display_list[src_depth]);
++		dlSetName(&display_list[target_swf_depth], strdup(target_name));
+ 		display_list[target_swf_depth].instance_name_owned = 1;
+-		display_list[target_swf_depth].sprite_display_list = NULL;
++		dlSetList(&display_list[target_swf_depth], NULL);
+ 		display_list[target_swf_depth].sprite_max_depth = 0;
+ 		display_list[target_swf_depth].sprite_dl_capacity = 0;
+ 		display_list[target_swf_depth].sprite_needs_init = 0;
+@@ -3202,7 +3276,7 @@ MovieClip* ng_cloneSpriteFromMC(SWFAppContext* app_context, MovieClip* src_mc,
+ 				dobj->char_id = src_cid;
+ 				dobj->sprite_dl_capacity = 64;
+ 				// HCALLOC (not calloc): see ng_cloneSprite re-clone note above.
+-				dobj->sprite_display_list = HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject));
++				dlSetList(dobj, HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 				dobj->sprite_max_depth = 0;
+ 				mcSetDisplayObj(clone_mc, dobj);
+ 
+@@ -3221,7 +3295,7 @@ MovieClip* ng_cloneSpriteFromMC(SWFAppContext* app_context, MovieClip* src_mc,
+ 				actionSetCurrentContext(saved_ctx);
+ 				g_current_sprite_obj = saved_sprite_obj;
+ 
+-				dobj->sprite_display_list = display_list;
++				dlSetList(dobj, display_list);
+ 				dobj->sprite_max_depth = max_depth;
+ 				dobj->sprite_dl_capacity = display_list_capacity;
+ 
+@@ -3345,7 +3419,7 @@ MovieClip* ng_duplicateMovieClip(SWFAppContext* app_context, const char* source_
+ 					// HCALLOC (not calloc): growth paths realloc/FREE this buffer on
+ 					// the custom heap (ng_spriteDLRealloc); a calloc'd buffer would
+ 					// SIGABRT heap_free's ownership check.
+-					dobj->sprite_display_list = HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject));
++					dlSetList(dobj, HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject)));
+ 					dobj->sprite_max_depth = 0;
+ 					mcSetDisplayObj(clone_mc, dobj);
+ 				}
+@@ -3367,7 +3441,7 @@ MovieClip* ng_duplicateMovieClip(SWFAppContext* app_context, const char* source_
+ 				actionSetCurrentContext(saved_ctx);
+ 				g_current_sprite_obj = saved_sprite_obj;
+ 
+-				dobj->sprite_display_list = display_list;
++				dlSetList(dobj, display_list);
+ 				dobj->sprite_max_depth = max_depth;
+ 				dobj->sprite_dl_capacity = display_list_capacity;
+ 
