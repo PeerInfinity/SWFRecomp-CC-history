@@ -19,6 +19,7 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 13 | w1-frame-loop | `acd6e697e` | none | none | instructions only; `MovieClip` name, parent, depth, display_obj read-only from here on |
 | | coordinator | `0b350c182` | none | none | browser only: the first Stage3D readback gave up after 3 s without a word |
 | 14 | w1-high-text | `a02a2584e` | new `regression/avm2_text_high` | the new row passes (4,136, its limit); `avm2_turned_text` passes on limits cut from 5,700 to 3 and from 150 to 0; no other flips | about 100 HIGH pictures move, nearly all closer; lists in its report. `3_joystick` +1,264 and `blend_shader_luma_lighten` +322 in summed distance |
+| 15 | w2-gradient-spread | `86167da26` | new `regression/avm2_gradient_spread_ties`, `avm2_gradient_wide_ties` (traces) | the 2 new rows pass; no other flips | `gradients/gradients`, `blend_modes/add`, `subtract` to 0; small moves in its table. Follow-up asked for: radial scale in `draw` |
 
 **Not landed yet:** `w1-avm2-ops` (delivered; no status moves expected). Its open point: clang does up to 12 % more work for the generated code. Time the browser build and the frame on a real GPU before deciding on the inline `add`.
 
