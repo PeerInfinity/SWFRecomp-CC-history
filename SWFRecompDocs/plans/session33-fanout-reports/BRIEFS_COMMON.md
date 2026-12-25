@@ -268,3 +268,11 @@ If a removal is really needed, leave it to the end and name it in the report for
 - **Still to land when you start:** `w4-scene-subpixels` SECOND (`hqs_*`, field borders), `w4-cached-low` SECOND (cached clips, `CXFORM_OUT`, AVM1 `draw` with a colorTransform), `w2-enterframe-goto` SECOND (`action_queue.c`), `w2-definefont4` FIFTH (`avm2_text.c`, the cff ink). Merge master again before your final report.
 - Captures of this wave appear in `wave-5-captures/<slug>/`. Slugs start with `w5-`: deliver `<slug>.patch` as well.
 - A Flash capture made with the pin stub may differ from the movie run as the projector's root: `w4-scene-subpixels` found 9 of 16 sub-pixels against 10. Say for every capture how it was taken.
+
+## Wave 7 addendum (2026-12-25)
+
+- Everything in the addenda for waves 2 to 5 still holds. Landed since: `LEDGER.md` #49 to #57.
+- **Landing while you start:** `w5-version-edges` (edges by the SWF version of the ROOT movie: 16.16 fixed point up to version 12, float from 13; `rendering/root_version.h`), `w5-text-runtime` ("advanced" text, text masks), `w2-enterframe-goto` THIRD (loads and gotos in loaded movies), then `w6-edge-switch` (both ways of drawing edges in browser builds). Merge master before your final checks.
+- **How a picture was taken decides its edges.** `run_image.py` is a root of version 13. For a movie of version 12 or less take `direct_shot.py`, or without the window pin `coord-scripts/nopin.py`. Rows whose golden came through the wrapper are listed in `ruffle-tests/wrapper_goldens.txt`.
+- Captures of this wave appear in `wave-7-captures/<slug>/`. Slugs start with `w7-`: deliver `<slug>.patch` as well.
+- After a change of `tag.c` or the renderer a browser build must still link: `bash SWFRecomp/scripts/build_test.sh graphics/three_boxes wasm --graphics`, if you can install emcc.

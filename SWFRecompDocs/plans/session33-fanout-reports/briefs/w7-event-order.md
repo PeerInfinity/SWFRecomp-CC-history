@@ -1,0 +1,10 @@
+**Order of loads and mouse events, and hit tests in the frame of a move, in AVM1 (IMPLEMENTATION, traces).**
+
+1. **Several `loadClip`s in one script.** Ours run oldest first, and `loadMovie`s newest first. `load_ticks` suggests that Flash runs all of them newest first (`w2-enterframe-goto-report.md`, third delivery, last lead; read its "Mechanism"). Probe: two and three `loadClip`s, with and without a `loadMovie` beside them, into clips and levels, one or two `MovieClipLoader`s, with all listener events traced. Then the loop "Phase 2" of `firePendingLoadInits` (`action.c`).
+2. **In the frame in which a timeline tag moves a clip, `hitTest(x, y, true)` still uses the clip's old place** in Flash, while `_x` and `getBounds` give the new one; a clip placed in that frame is hit at once. Red row: `regression/avm1_root_place_after_loaded_movie` (6 of 7 lines), capture in `wave-5-captures/w5-memory-faults/`. Find how far it goes: `hitTest` with two arguments and with a clip, `_droptarget`, a clip moved by its parent, turned or scaled, moved by a script in the same frame, nested clips, and which event sees the new place first.
+3. **`onMouseMove` before `onRollOver`:** our order differs from Flash's in at least one case (`w5-clip-properties-report.md`; search it for `onMouseMove`). Probe move, rollover, rollout, press, release, dragOver, with a listener and with clip handlers. The oracle replays a mouse from `input.json` (`run_trace.py --mouse`).
+4. **Bounds of an empty clip seen from a scaled or turned clip:** not the constant 6710886.4 (`wave-5-captures/w5-clip-properties/requests-2/`, `w5_empty_bounds`).
+5. If time is left: `arrayTrackKey` is quadratic for arrays that grow by key (`w3-delete-property-report.md`).
+Push the probes with an interim report in your first hour ("LOCAL ORACLE REQUESTS"); the answers come to `wave-7-captures/w7-event-order/`. Existing rows with Flash goldens on these paths may not be lost.
+The third delivery of `w2-enterframe-goto` lands on master while you start; your base must hold it (look for `ng_childRewindBegin`).
+Siblings: `w7-field-variables` (text fields in `tag.c`).
