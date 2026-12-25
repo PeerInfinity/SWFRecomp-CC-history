@@ -37,3 +37,15 @@
 | w2-3d-layers | turned-object functions of `avm2_display.c`, the turned quad in `render_webgpu.c` |
 | w2-input-picks | `mc_get_pixel_aabb_ng` and AVM1 `hitTest` in `action.c`, `swf.cpp` button hit records |
 | w1-lowq-scenes (still running) | LOW blending, masks and LOW text in `render_webgpu.c`, `tag.c`, `avm2_text.c` |
+
+## Wave 3
+
+| slot | files / functions |
+|---|---|
+| w3-avm1-children | loader queue and AVM1 children (`avm2_display.c`, `action_queue.c`, `actionUnloadAvm1ChildUnderAvm2` and mouse targets in `action.c`, hover in `tag.c`) |
+| w3-avm1-small | XMLNode, FileReferenceList, string targets, object-method call frame in `action.c`; `applyFilter` alpha only |
+| w3-lowq-residues | `render_webgpu.c`: `lqs_bent`, `lqs_join`, LOW glyph path choice; AVM1 scrollRect crop in `tag.c` |
+| w3-pixel-tail | whatever its rows need at HIGH; not filters, not LOW paths |
+| w3-avm2-media | `avm2_net.c` NetStream, `avm2_dictionary.c`, `avm2_gc.c`, `NO_GO_REGISTER.md` AVM2 lines |
+| w3-speed | `resolveMCDisplayEntry`, `findOrCreateMovieClip`, `verify_output.py` compile flags |
+| w2-filters (still running) | filter passes of `render_webgpu.c`, `avm2_bitmap.c` / `action.c` `applyFilter` |

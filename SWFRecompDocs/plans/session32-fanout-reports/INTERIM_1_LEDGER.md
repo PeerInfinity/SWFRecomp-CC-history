@@ -96,7 +96,7 @@ Interim 3: graphics 5,173 of 5,345 pass (93 rm, 79 mismatch); no-graphics 5,171 
 | w2-global-instances | `345a831b3` | +1: `avm1/global_instance_decls`; gnash `argstest-v6` to `-v8` mismatch to rm; +7 new rows | none | |
 | w2-3d-layers | `3385d5134` | +2 new rows | the same two; `avm2_turned_paint` and `_text` move by a few bytes | |
 | w1-lowq-scenes | `82cd3e5ae` | +2 new rows | +18 (14 `blend_modes`, two `avm2_layer_group_*`, `symbol_class_conflict`, `displayobject_scrollrect`); +2 new | recompiler change |
-| coordinator | after `82cd3e5ae` | +2 new rows (`avm2_localconnection_no_listener`, `_from_complete`) | none | see below |
+| coordinator | `2ef4a2be8` and the two before it | +2 new rows (`avm2_localconnection_no_listener`, `_from_complete`) | none | see below |
 
 Expected in all, with the two rows of the table above: graphics trace 5,199 of 5,364, pictures 672 pass.
 
@@ -106,6 +106,8 @@ Coordinator follow-ups:
   that connects in the tick after `complete` still gets the message. The unstable Linux line was the player's shared memory, which a killed player leaves behind: run such captures under `unshare -Ur --ipc`.
 - **`avm1/get_variable_in_scope`:** Flash 32 prints the primitive warning twice, the golden (an older recording) not at all, ours once. `SetVariable`'s own target counts now, so ours equals Flash.
   The golden needs a ruling, like `getvariable-v6` to `-v8`.
+- **Hairlines at LOW:** `lqs_points_down` (strokes under 1 px round down) is gone. The merged w1-lowq-scenes branch still had it, so `symbol_class_conflict` failed here with 449 channels; Flash rounds the point to nearest. 25 stroke rows checked, none moved.
+- **Runs:** graphics 51704416806, no-graphics 51704419591, at `2ef4a2be8`.
 - **Mouse replay works** (`--type-after` a line that appears once the window is there): `loadMovieTest` and `ButtonEventsTest` differ from their goldens only in trailing blanks (Linux only: the replay does not run on Windows, so a ruling is needed).
 
 ## Flash captures
