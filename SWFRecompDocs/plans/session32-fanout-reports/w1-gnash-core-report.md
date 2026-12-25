@@ -3,6 +3,10 @@
 Base: `origin/master` `da00181c6`. Upstream Ruffle read at `8ac301c93`. Patch: `w1-gnash-core.patch` (source and one fixture).
 Not in the patch: the `flash_fixes` files under `w1-gnash-core/flash_fixes/` and the two policy docs changed on this branch.
 
+**Status when this was written:** the coordinator landed the interim push of this branch as `e2575013` (source, fixture, the `Date` and `NetStream-SquareTest` entries) and extended the
+one-load rule to `LoadVars` from the captures of request 1. The source has not changed since that push, so nothing new needs applying. The patch is against `da00181c6` and does not apply to today's master.
+**Still to land:** the `loadMovieTest` golden (section 3). **Still to do:** the `seek()` rules the new capture shows (section 5).
+
 ## New files
 
 | file | what |
@@ -55,7 +59,9 @@ Same box, `origin/master` `da00181c6` against the patch. Graphics and no-graphic
 - regression: 18 rows on XML, `LoadVars`, SWF 5 strings, version gating and loaded shells.
 - Per-version `__fpN` rows were not run: a `--test` run grades the bare row only.
 
-**The render canary is still running; its result follows in the next commit.**
+**Render canary:** the whole of `render_canary_tests.txt` (236 tests), graphics mode, clean master against the patch: **299 of 299 images identical**, no trace or image status change.
+
+`avm2/mouse_pick_loader_avm1`, the one AVM2 row that sends `Space`, passes with the patch.
 
 ## 1. `Date-v5` to `-v8` and `avm1/date`
 
@@ -86,7 +92,8 @@ It now samples the January and July of the current year. In a browser this affec
 expect two `onLoad` calls and the SWF 8 build expects one, and the recordings agree. So this is neither a refused load nor a cut recording: from SWF 8, a second `load()`
 on a document replaces the one that is still pending. Fix: `xml_supersede_pending_loads` (`action.c:23033`). The output equals the golden byte for byte.
 
-*Not pinned:* which of the two loads survives (both ask for the same file) and whether `LoadVars` does the same. We keep the later one and leave `LoadVars` alone.
+The golden cannot show which of the two loads survives, because both ask for the same file. FP32 has since answered (`wave-1-captures/two_loads_swf{6,7,8}.lnx.txt`): the later one, as in the patch,
+and `LoadVars` follows the same rule. The patch leaves `LoadVars` alone; the coordinator added that part.
 
 ## 3. `loadMovieTest`
 
@@ -127,7 +134,15 @@ Every differing line is decided by the file or by a rule; none is timing noise. 
 | `this` was not bound in `onStatus` and `onMetaData` handlers | 5 | `ns_call_handler` binds the stream |
 | 100 ticks end inside the second playback | the end | `num_ticks = 160` |
 
-The rule for `seek()` on a finished stream rests on this one golden. A `seek()` during playback is unchanged (`avm1/netstream_seek_flv` pins `Seek.Notify` there).
+**The `seek()` rule is only as good as this one golden, and FP32 is richer.** `wave-1-captures/ns_seek.lnx.txt` (request 2, captured after the patch) shows, on the same `square.flv`:
+
+- Events come after the script that called `seek()`, not inside the call. Ours sends `Seek.Notify` inside it.
+- `square.flv` has one keyframe, at 0. `seek(1)` and `seek(0.5)` find none to go to: `Seek.InvalidTime`, `Buffer.Flush`, `Play.Stop`, and the stream stands still. We never send `Seek.InvalidTime`.
+- `seek(0)` from that `Play.Stop` gives `Seek.Notify`, `Seek.Complete`, `onMetaData` again, then `Buffer.Full`. The SquareTest golden has `Buffer.Full`, `Seek.Complete`, no `Seek.Notify`, and one `onMetaData` in all.
+  The two differ in how the stream came to stop (a refused seek here, the end of the file there), and perhaps in player version. The capture never reaches a natural end, so it does not decide between them.
+- While playing, `bufferLength` is the last *video* tag's time (2.000) minus the position; ours uses the last tag of any kind (2.273), which is what the paused golden prints.
+- **Completion mechanism:** a second probe that lets the file end by itself and then seeks, on a file with several keyframes (`avm1/netstream_seek_flv/test_video.flv`). Then deferred seek events, a keyframe search
+  and `Seek.InvalidTime` in `builtin_ns_seek` and `ns_tick`, about 60 lines. No corpus row flips; it matters to players with a seek bar.
 The values of `smoothing` and `deblocking` are the documented defaults; only their presence is measured, and the renderer does not read them.
 
 **Overlap with `w1-gnash-input`:** `parse_key_line` in `input_events.c` and `swf_core.c`, two assignments in each, and one table entry in `verify_output.py`. It is separable; without it only
@@ -151,16 +166,15 @@ Run no-graphics as well: `swf_core.c` changed. `categories=all` is enough, the A
 
 - **`avm2_date.c:249`** has the same February-only sampling of summer time. AVM2 dates are an hour off for part of the year in the browser. Same three-line fix; needs `categories=full`.
 - **`NetStream.close()` is a stub**: a closed stream keeps sending events.
-- **`seek()` during playback does not move `time`.** Ruffle moves it. The probe below measures what Flash does.
+- **`seek()` during playback does not move `time`**, and never fails: see the capture in section 5.
 - An FLV without a `duration` is played for one second.
 - `Video.smoothing` could drive the sampler; nothing in the corpus tests it.
 
 ## LOCAL ORACLE REQUESTS
 
-FP32, Linux debug projector, direct. The probes and their data files are in `w1-gnash-core/oracle/`; `build_probes.py` rebuilds them.
+FP32, Linux debug projector, direct. `w1-gnash-core/oracle/build_probes.py` rebuilds the probes.
 
-1. **`two_loads_swf6.swf`, `two_loads_swf7.swf`, `two_loads_swf8.swf`** (3 s each, no input). Two overlapping loads of different files on one `XML` and one `LoadVars`. Ours prints both XML
-   documents at SWF 6 and 7, only `<b/>` at SWF 8, and both `LoadVars` loads everywhere. Decides which load survives and whether `LoadVars` follows.
-2. **`ns_seek.swf`** (15 s, no input; put `square.flv` from the SquareTest directory next to it). Prints each event with `time` and `bufferLength` around a seek while playing, while paused, in the first
-   `Play.Stop` and after the end. Decides the open points of section 5.
-3. **`loading/loadMovieTest`** with the clicks of its `input.json`: confirms the nine trailing spaces.
+1. `two_loads_swf6/7/8.swf`: **answered** (section 2).
+2. `ns_seek.swf`: **answered** for refused seeks and for a seek from a refused stop; the natural end is still open. **New request:** `avm1/netstream_seek_flv/test_video.flv` (6.5 s, a keyframe every 0.67 s) played to its end,
+   then `seek(0)` in the first `Play.Stop`, printing every event with `time`. In `ns_seek()` of `build_probes.py`: change the file name, drop the steps at frames 24, 36 and 48, and move the last two past frame 420.
+3. **Open:** `loading/loadMovieTest` with the clicks of its `input.json`. It confirms the nine trailing spaces.

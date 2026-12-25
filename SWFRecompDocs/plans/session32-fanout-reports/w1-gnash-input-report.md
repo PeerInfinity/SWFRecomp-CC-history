@@ -1,7 +1,7 @@
 # s32 w1-gnash-input: rows whose test sends mouse or key input
 
 **NEW files:** only this report and `w1-gnash-input.patch`. No new source file, no new fixture.
-Base `origin/master` `da00181c6`. Upstream Ruffle read at `8ac301c93`; tests downloaded at the same time.
+Patch base `origin/master` `312af8e3` (work and full gate on `da00181c6`, then rebased without conflicts; see "Rebase check"). Upstream Ruffle read at `8ac301c93`; tests downloaded at the same time.
 
 **CI needs `categories=full`**: one AVM2 rule and one recompiler emission rule changed. Run both modes on the final grade.
 
@@ -68,8 +68,8 @@ Rule numbers are used in the tables above.
 - **`ButtonEventsTest`, golden fix wanted** (`fixes.json` is the coordinator's). The 3 lines are `PASSED:  == ` where the golden has lost its final blank. It is the
   class already in `fixes.json` as "upstream golden had trailing spaces stripped". `misc-ming.all/VarAndCharClashTest/output.txt` line 6 keeps the
   blank for the same check code. An FP32 capture cannot reach these lines, because the oracle has no mouse. With the three blanks restored the row passes.
-- **`ButtonPropertiesTest`**: 10 lines are the same lost blank. The eleventh is a last `PASSED: instance12 == instance12`, printed by a roll-out that
-  `input.json` does not contain. The recording had one more mouse move than the file. Completion: add that move upstream.
+- **`ButtonPropertiesTest`**: 10 lines are the same lost blank as above. The eleventh is a last `PASSED: instance12 == instance12`, printed by a roll-out that
+  `input.json` does not contain. The recording had one more mouse move than the file. Completion: add that move upstream. The blanks need the same golden fix.
 - **`KeyEventOrder`**: `o2` is missing at the first key press. The test defines `o2` in frame 3 and the first key of `input.json` comes on tick 2.
   No event order can print it; Ruffle lacks it for the same reason. Completion: a `Wait` upstream.
 - **`avm2/sprite_dropTarget`**: ours prints the 2 `TypeError: Error #1009` lines, as Ruffle does. The recording has none. I did not find a rule that would drop
@@ -110,6 +110,12 @@ Graphics and no-graphics gave the same status on every row, before and after.
 The reference is the published CI result of each row (status and, in graphics, every image verdict with its outlier count). I ran the clean tree
 only for the headline rows and for the graphics rows I had done before switching to this method.
 The image failures in the gate, such as `avm1/mouse_events_visible_enabled`, are the same in CI, to the outlier.
+
+### Rebase check
+
+Nine sibling commits landed while I worked. The gate above and the canary ran on `da00181c6`. On the rebased tree I re-ran 135 of those runs: the headline rows
+in both modes, and in graphics every `regression/` row of the gate and every row about buttons, keys, text, scrolling, dragging, unloading or attaching.
+Same 4 flips, same priced loss, nothing else moved. The other gate rows and the canary were not repeated there.
 
 ### Pixels: render canary
 

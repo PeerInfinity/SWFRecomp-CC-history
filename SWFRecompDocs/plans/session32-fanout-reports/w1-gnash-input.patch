@@ -1,0 +1,852 @@
+diff --git a/SWFModernRuntime/include/actionmodern/action.h b/SWFModernRuntime/include/actionmodern/action.h
+index f3944227..36cf1cae 100644
+--- a/SWFModernRuntime/include/actionmodern/action.h
++++ b/SWFModernRuntime/include/actionmodern/action.h
+@@ -115,6 +115,7 @@ struct MovieClip {
+ 	s32 sr_xmin, sr_ymin, sr_xmax, sr_ymax;
+ 	// AS2 event dispatch state
+ 	u8 mc_mouse_inside;    // 1 if mouse is currently inside this MC's hit area
++	u8 scroller_pending;   // 1 while a script-made `scroll` change still has its onScroller call queued
+ 	u8 mc_as_pressed;      // 1 if button was pressed while mouse was inside this MC
+ 	u8 proto_read;         // s31 w2-init-action-order: `__proto__` was read once (action.c initFirstProtoRead)
+ 	u8 ts_stale_source;    // 1 if this MC was used as the source of a duplicateMovieClip call, or inherited the flag from such a source. Ruffle rejects `new TextSnapshot(mc)` for these in AVM1 (as_movie_clip() returns None), so we skip setting NATIVE_TEXTSNAPSHOT and getText returns undefined.
+@@ -330,7 +331,7 @@ int actionMCHasOnUnloadProperty(const char* name, int swf_depth);
+ // Enqueue the AS-set onUnload handler on a MovieClip being removed (deferred — fires at next ShowFrame drain).
+ // Lookup happens at queue time so the (func, mc) pair is captured. The depth shift (mc->depth = -(swf_depth)-1-16384)
+ // and avm1_removed=1 happen at drain time inside the dispatcher so same-frame typeof(mc) returns 'movieclip' until ShowFrame.
+-void actionFireOnUnload(SWFAppContext* app_context, const char* instance_name, int swf_depth);
++int actionFireOnUnload(SWFAppContext* app_context, const char* instance_name, int swf_depth);
+ // Fire all pending deferred onUnload handlers (queued by removeMovieClip); call from tagShowFrame
+ void actionFirePendingUnloads(SWFAppContext* app_context);
+ // Enqueue a tag-level CLIP_EVENT_UNLOAD clip-action callback. The action fn pointer is recompiler-emitted
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index 4e2e96cb..36b9e25e 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -25527,6 +25527,8 @@ static int isLevelRootMC(MovieClip* mc) {
+ 
+ static uint16_t* strip_html_tags_u16(SWFAppContext* app_context, const uint16_t* src, u32 src_len, u32* out_len);
+ static int recomputeMaxScroll(SWFAppContext* app_context, MovieClip* mc);
++static void tfFireOnScroller(SWFAppContext* app_context, MovieClip* tf_mc);
++static void tfQueueOnScroller(MovieClip* tf_mc);
+ static int getLetterSpacingTwips(MovieClip* mc);
+ static void setDeviceFontModeForMC(MovieClip* mc);
+ static size_t extractTextFieldParams(SWFAppContext* app_context, MovieClip* mc,
+@@ -27898,6 +27900,27 @@ static void invokeUnloadHandler(SWFAppContext* app_context, ASFunction* func,
+ 	g_special_depth--;
+ }
+ 
++// A SWF6+ onUnload handler is a closure: its bare names (`getDepth()`, `_x`, a
++// variable) resolve on the clip whose timeline DEFINED it. The queue drains
++// with whatever clip happens to be current, so the defining clip has to be
++// entered explicitly. The dying clip itself is that clip when the handler was
++// assigned from its own frame script (misc-ming.all/ButtonEventsTest: a bare
++// getDepth() must read the shifted depth of the removed clip); a handler
++// defined on the root still runs on the root
++// (regression/avm1_onunload_setvar_scope).
++static void enterUnloadHandlerBaseClip(SWFAppContext* app_context, ASFunction* func,
++                                       MovieClip* this_mc)
++{
++	if (func == NULL || func->base_clip == NULL) return;
++	MovieClip* bc = actionClosureBaseClip(app_context, (MovieClip*) func->base_clip, this_mc);
++	if (bc != NULL) actionSetCurrentContext(bc);
++}
++
++// The clip whose timeline-removal onUnload handler is running. It is already
++// flagged avm1_removed, but Flash runs the handler to its end, so the removed
++// base clip must not halt it (actionBaseClipRemoved).
++static MovieClip* g_unloading_clip = NULL;
++
+ // --- Deferred AS-level onUnload for timeline-removed clips ---
+ // Captures (func, mc, swf_depth) at queue time. At drain time, shifts the MC's
+ // depth to the removed-depth zone and sets avm1_removed=1 BEFORE invoking, so
+@@ -27935,7 +27958,12 @@ static void aq_dispatch_timeline_unload(SWFAppContext* app_context, void* user)
+ 			? (int) pu->func->swf_version : g_swf_version;
+ 		if (_tuv < 6)
+ 			actionSetCurrentContext(pu->mc);
++		else
++			enterUnloadHandlerBaseClip(app_context, pu->func, pu->mc);
++		MovieClip* saved_unloading = g_unloading_clip;
++		g_unloading_clip = pu->mc;
+ 		invokeUnloadHandler(app_context, pu->func, pu->mc);
++		g_unloading_clip = saved_unloading;
+ 		actionSetCurrentContext(saved_context);
+ 	}
+ 	free(pu);
+@@ -27943,12 +27971,13 @@ static void aq_dispatch_timeline_unload(SWFAppContext* app_context, void* user)
+ 
+ // Enqueue the AS-set onUnload handler for a timeline-removed MC. Resolution
+ // happens at queue time (capturing func+mc) but the handler doesn't fire until
+-// the next ShowFrame's actionFirePendingUnloads.
+-void actionFireOnUnload(SWFAppContext* app_context, const char* instance_name, int swf_depth)
++// the next ShowFrame's actionFirePendingUnloads. Returns 1 when a handler was
++// queued: such a clip stays on the stage until the handler has run.
++int actionFireOnUnload(SWFAppContext* app_context, const char* instance_name, int swf_depth)
+ {
+ 	(void)app_context;
+-	if (instance_name == NULL || instance_name[0] == '\0') return;
+-	if (g_execution_halted) return;
++	if (instance_name == NULL || instance_name[0] == '\0') return 0;
++	if (g_execution_halted) return 0;
+ 
+ 	// Find the live MC by name+depth (skip pending/dead MCs with same name)
+ 	int as_depth = swf_depth - 16384;
+@@ -27963,22 +27992,23 @@ void actionFireOnUnload(SWFAppContext* app_context, const char* instance_name, i
+ 			break;
+ 		}
+ 	}
+-	if (target_mc == NULL || target_mc->dynamic_props == NULL) return;
++	if (target_mc == NULL || target_mc->dynamic_props == NULL) return 0;
+ 
+ 	// Look up "onUnload" property on the MC's dynamic_props
+ 	ActionVar* handler = getProperty((ASObject*)target_mc->dynamic_props, "onUnload", 8);
+-	if (handler == NULL || handler->type != ACTION_STACK_VALUE_FUNCTION) return;
++	if (handler == NULL || handler->type != ACTION_STACK_VALUE_FUNCTION) return 0;
+ 
+ 	ASFunction* func = (ASFunction*) handler->data.numeric_value;
+-	if (func == NULL) return;
++	if (func == NULL) return 0;
+ 
+ 	PendingTimelineUnload* pu = (PendingTimelineUnload*) malloc(sizeof(PendingTimelineUnload));
+-	if (pu == NULL) return;
++	if (pu == NULL) return 0;
+ 	pu->func = func;
+ 	pu->mc = target_mc;
+ 	pu->swf_depth = swf_depth;
+ 	actionQueueCallback(NULL, aq_dispatch_timeline_unload, (void*)pu,
+ 	                    AQ_PRIORITY_NORMAL, NULL, /*is_unload=*/1);
++	return 1;
+ }
+ 
+ // --- Deferred unloadMovie state ---
+@@ -30393,6 +30423,8 @@ static void aq_dispatch_unload(SWFAppContext* app_context, void* user)
+ 			? (int) pu->func->swf_version : g_swf_version;
+ 		if (_uv < 6)
+ 			actionSetCurrentContext(pu->mc);
++		else
++			enterUnloadHandlerBaseClip(app_context, pu->func, pu->mc);
+ 		// this_mc = pu->mc reproduces this site's this-stack push (the only
+ 		// onUnload site that ever had one). Inert deltas vs the old inline
+ 		// push: the core's bound is MAX_THIS_DEPTH (64) where this site
+@@ -38967,6 +38999,7 @@ static void mcSetEffectiveHeight(SWFAppContext* app_context, MovieClip* mc, doub
+  *
+  * Note: This function returns the pre-computed target path stored in the MovieClip
+  */
++static MovieClip g_hidden_clip;  // see its definition by actionDispatchRootOnLoad
+ static const char* constructPath(MovieClip* mc, char* buffer, size_t buffer_size) {
+ 	if (!mc || !buffer || buffer_size == 0) {
+ 		if (buffer && buffer_size > 0) {
+@@ -39224,7 +39257,8 @@ int actionBaseClipRemoved(void) {
+ 	// Check the current function's base_clip (the MC where the function was defined).
+ 	// This is the Ruffle "continue_if_base_clip_exists" check.
+ 	if (g_current_executing_func != NULL && g_current_executing_func->base_clip != NULL) {
+-		if (((MovieClip*)g_current_executing_func->base_clip)->avm1_removed) return 1;
++		if (((MovieClip*)g_current_executing_func->base_clip)->avm1_removed)
++			return g_current_executing_func->base_clip != g_unloading_clip;
+ 		// A SWF6+ function defined on a live clip runs to its end, also when the
+ 		// frame script that called it belongs to a removed clip (gnash
+ 		// action_execution_order_test: mc_blu's frame 2 calls _root.note, FP32;
+@@ -39446,6 +39480,12 @@ ActionStackValueType convertString(SWFAppContext* app_context, char* var_str)
+ 					STACK_TOP_N = 0;
+ 				}
+ 			}
++			else if (mc == &g_hidden_clip)
++			{
++				u32 u16_len;
++				VAL(u64, &STACK_TOP_VALUE) = (u64) ascii_to_u16(app_context, "_global", 7, &u16_len);
++				STACK_TOP_N = u16_len;
++			}
+ 			else if (mc != NULL && mc != &root_movieclip && mc->name[0] != '\0')
+ 			{
+ 				// Child MovieClip: use full dot-path "_level0.parent.child" from mc->target
+@@ -43304,6 +43344,75 @@ void actionGotoFrame2(SWFAppContext* app_context, u8 play_flag, u16 scene_bias)
+ 	}
+ }
+ 
++#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
++// The clip or text field being dragged, and how (Ruffle DragObject). The
++// name-keyed globals (g_drag_target_name, g_drag_virt_x/y) stay the source of
++// the drop-target and pick code; this record moves the object itself.
++static struct {
++	MovieClip* mc;
++	int lock_center;
++	int has_constraint;
++	double x0, y0, x1, y1;   // parent space, px
++	double last_mx, last_my; // stage px
++} g_drag_move;
++
++static void dragMoveBegin(SWFAppContext* app_context, MovieClip* mc, int lock_center,
++                          int has_constraint, double x0, double y0, double x1, double y1)
++{
++	g_drag_move.mc = mc;
++	g_drag_move.lock_center = lock_center;
++	g_drag_move.has_constraint = has_constraint;
++	g_drag_move.x0 = x0 < x1 ? x0 : x1;
++	g_drag_move.x1 = x0 < x1 ? x1 : x0;
++	g_drag_move.y0 = y0 < y1 ? y0 : y1;
++	g_drag_move.y1 = y0 < y1 ? y1 : y0;
++	g_drag_move.last_mx = app_context->mouse.stage_x / 20.0;
++	g_drag_move.last_my = app_context->mouse.stage_y / 20.0;
++}
++
++// Move the dragged object to the mouse (Ruffle Player::update_drag): with
++// lockCenter its registration point goes to the pointer, otherwise it keeps its
++// offset. The constraint rectangle is in the parent's space.
++static void dragMoveUpdate(void)
++{
++	MovieClip* mc = g_drag_move.mc;
++	if (mc == NULL) return;
++	if (mc->avm1_removed || mc->depth == INT_MIN) { g_drag_move.mc = NULL; return; }
++	syncTransformIfNeeded(mc);
++	double a = 1, b = 0, c = 0, d = 1, tx = 0, ty = 0;
++	if (mc->parent != NULL) getConcatMatrixForMC(mc->parent, &a, &b, &c, &d, &tx, &ty);
++	double det = a * d - b * c;
++	if (det == 0.0) return;
++	// g_drag_virt_x/y is the pointer while a drag is active (stage twips).
++	double mx = g_drag_virt_x / 20.0, my = g_drag_virt_y / 20.0;
++	double vx, vy, nx, ny;
++	if (g_drag_move.lock_center) { vx = mx - tx; vy = my - ty; }
++	else { vx = mx - g_drag_move.last_mx; vy = my - g_drag_move.last_my; }
++	nx = (d * vx - c * vy) / det;
++	ny = (a * vy - b * vx) / det;
++	if (!g_drag_move.lock_center) { nx += mc->x; ny += mc->y; }
++	if (g_drag_move.has_constraint)
++	{
++		if (nx < g_drag_move.x0) nx = g_drag_move.x0;
++		if (nx > g_drag_move.x1) nx = g_drag_move.x1;
++		if (ny < g_drag_move.y0) ny = g_drag_move.y0;
++		if (ny > g_drag_move.y1) ny = g_drag_move.y1;
++	}
++	nx = nearbyint(nx * 20.0) / 20.0;
++	ny = nearbyint(ny * 20.0) / 20.0;
++	// Only the part of the pointer's travel the object followed is used up, so a
++	// clamped object starts to move again when the pointer comes back to it.
++	double ddx = nx - mc->x, ddy = ny - mc->y;
++	g_drag_move.last_mx += a * ddx + c * ddy;
++	g_drag_move.last_my += b * ddx + d * ddy;
++	if (ddx == 0.0 && ddy == 0.0) return;
++	mc->x = (float) nx;
++	mc->y = (float) ny;
++	mc->as_set_flags |= 3;
++	markTransformedByScript(mc);
++}
++#endif
++
+ /**
+  * actionEndDrag - Stops dragging the currently dragged sprite/MovieClip
+  *
+@@ -43322,6 +43431,9 @@ void actionEndDrag(SWFAppContext* app_context)
+ 		is_dragging = 0;
+ 
+ #if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
++		// startDrag + stopDrag in one script still moves the object once.
++		dragMoveUpdate();
++		g_drag_move.mc = NULL;
+ 		// Compute _droptarget: find the clip under the dragged hotspot (g_drag_virt_x/y),
+ 		// skipping the dragged clip itself.  Use g_drag_target_name because dragged_target
+ 		// may be wrong (GetVariable("this") returns root, not the clip's own name).
+@@ -43546,7 +43658,9 @@ int actionFindDynamicDropTarget(float stage_x_twips, float stage_y_twips,
+ static void ng_update_drag_droptarget(void)
+ {
+ #if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+-	if (!is_dragging || g_drag_target_name[0] == '\0') return;
++	if (!is_dragging) return;
++	dragMoveUpdate();
++	if (g_drag_target_name[0] == '\0') return;
+ 	const char* base = strrchr(g_drag_target_name, '.');
+ 	base = base ? base + 1 : g_drag_target_name;
+ 	MovieClip* drag_mc = actionFindMovieClipByName(base);
+@@ -47094,49 +47208,43 @@ int actionHasPendingOnLoads(void)
+ 	return (int) actionActionQueuePending();
+ }
+ 
+-// s28 w2-root-onload-proto: the extra Flash call of a MovieClip.prototype
+-// onLoad at the initial root's load event (see actionDispatchRootOnLoad).
+-// Flash 32 (direct, --no-pin) prints `proto onLoad _global` BEFORE
+-// `proto onLoad _level0` for a frame-1 `MovieClip.prototype.onLoad` that
+-// traces `"proto onLoad " + this` (regression/avm1_root_onload_proto).
+-// The receiver is not the `_global` object: `"x" + _global` gives
+-// "x undefined" (no toString/valueOf on _global, Global.as:72), and _global
+-// has no __proto__, so it cannot reach MovieClip.prototype.onLoad. It is a
+-// receiver that inherits MovieClip.prototype and stringifies as "_global"
+-// (the root's own `this.onLoad` fires once only, avm1/root_onload, so it is
+-// not a second dispatch on _level0). Its identity is not yet measured
+-// (LOCAL ORACLE REQUESTS in w2-root-onload-proto-report.md); until then we
+-// model only what Flash shows: one call of the prototype handler with
+-// `this` = the string "_global", ahead of the root's own load event.
+-static void rootOnLoadProtoPseudoReceiver(SWFAppContext* app_context, ASFunction* func)
+-{
+-	PUSH_STR("_global", 7);
+-	ActionVar _pr_this;
+-	popVar(app_context, &_pr_this);
+-	u32 _pr_flags = INV_CAPTURED_SCOPE | INV_LOCAL_SCOPE | INV_VERSION_SWITCH;
+-	u8 _pr_act = 0;
+-	InvokeOpts _pr_opts = {0};
+-	if (func->function_type == 2)
+-	{
+-		// A primitive receiver reaches a DefineFunction2 preload-this through
+-		// g_override_this (the ABI this_obj is NULL for a string), the same
+-		// route Function.call/apply use for a primitive thisArg.
+-		_pr_act = INV_ACT_THIS;
+-		_pr_flags |= INV_OVERRIDE_THIS;
+-		_pr_opts.override_this = &_pr_this;
+-	}
+-	else
+-		_pr_flags |= INV_FORCE_CAPTURED_WITH | INV_THIS_STACK | INV_BIND_THIS;
+-	MovieClip* _pr_saved = g_current_context;
+-	extern MovieClip root_movieclip;
+-	if (g_swf_version >= 6 && func->base_clip != NULL)
+-		g_current_context = actionClosureBaseClip(app_context, (MovieClip*)func->base_clip, &root_movieclip);
+-	_pr_opts.flags = _pr_flags;
+-	_pr_opts.act_flags = _pr_act;
+-	g_call_depth++;
+-	(void) invokeFunctionValue(app_context, func, &_pr_this, NULL, 0, &_pr_opts);
+-	g_call_depth--;
+-	g_current_context = _pr_saved;
++// Flash's hidden clip. Besides the clips a movie can reach, Flash 11+ sends
++// events to one more MovieClip that no script created. It inherits
++// MovieClip.prototype, so only a handler defined THERE ever shows it: it
++// stringifies as "_global", `typeof` gives "movieclip", it is neither _global
++// nor _level0, and _name/_target/_parent/_url are undefined (FP32 capture,
++// SWFRecomp-CC-history:SWFRecompDocs/plans/session28-fanout-reports/
++// w1-local-oracles/w2-root-onload-proto/v4_this_probe). The events seen on it:
++//   - onLoad, just ahead of _root's own (regression/avm1_root_onload_proto);
++//   - onMouseDown and onKeyUp (golden from_gnash/misc-ming.all/
++//     PrototypeEventListeners, `_global.onMouseDown` / `_global.onKeyDown`).
++//     onMouseUp, onMouseMove and onKeyDown follow the same path.
++// The key event is what sets it apart from an ordinary clip, which gets key
++// events only when focused.
++static MovieClip g_hidden_clip;
++// child_mc_count when the first script ran. The clip is as old as the player's
++// script state: older than the clips scripts create, younger than those the
++// first frame's tags placed (same golden: clip2, clip1, _global,
++// Dejagnu.instance1, Dejagnu; events go newest first).
++static int g_hidden_clip_order = 0;
++
++static void initHiddenClip(void)
++{
++	MovieClip* mc = &g_hidden_clip;
++	snprintf(mc->target, sizeof(mc->target), "_global");
++	snprintf(mc->original_target, sizeof(mc->original_target), "_global");
++	mc->xscale = mc->yscale = 100.0;
++	mc->alpha = 100.0f;
++	mc->visible = 1;
++	mc->totalframes = mc->framesloaded = mc->currentframe = 1;
++	mc->ng_textfield_idx = -1;
++	mc->swf_version = (u16) root_movieclip.swf_version;
++	g_hidden_clip_order = child_mc_count;
++}
++
++static void hiddenClipDispatch(SWFAppContext* app_context, const char* name, u32 name_len)
++{
++	mc_call_as2_handler_ng(app_context, &g_hidden_clip, name, name_len, NULL, 0);
+ }
+ 
+ // Dispatch _root.onLoad (fires once after first frame).
+@@ -47164,7 +47272,7 @@ void actionDispatchRootOnLoad(SWFAppContext* app_context)
+ 			proto_fn = (ASFunction*) pol->data.numeric_value;
+ 	}
+ 	if (proto_fn != NULL)
+-		rootOnLoadProtoPseudoReceiver(app_context, proto_fn);
++		actionInvokeMCOnLoadFunc(app_context, &g_hidden_clip, proto_fn);
+ 
+ 	ASFunction* own_fn = NULL;
+ 	if (root_movieclip.dynamic_props != NULL)
+@@ -53298,6 +53406,7 @@ static void ensureGlobalInit(SWFAppContext* app_context)
+ 
+ 	// Initialize _level0 to root_movieclip
+ 	g_levels[0] = &root_movieclip;
++	initHiddenClip();
+ 	// Use the main movie's version (captured by main.c), not the live
+ 	// g_swf_version — ensureGlobalInit can first run inside an ImportAssets
+ 	// context (e.g. Dejagnu.swf, SWF5) where g_swf_version is transiently
+@@ -65486,6 +65595,9 @@ void actionSetMember(SWFAppContext* app_context)
+ 				if (ival > max_scroll) ival = max_scroll;
+ 				value_var.type = ACTION_STACK_VALUE_F64;
+ 				VAL(double, &value_var.data.numeric_value) = (double)ival;
++				ActionVar* old_scroll = getProperty((ASObject*) mc->dynamic_props, "scroll", 6);
++				double old_ival = old_scroll != NULL ? varToDoubleSimple(old_scroll) : 1.0;
++				if (old_ival != (double) ival) tfQueueOnScroller(mc);
+ 			}
+ 			// TextField hscroll setter: coerce to int, clamp to [0, maxhscroll]
+ 			if (prop_name_len == 7 && strncmp(prop_name, "hscroll", 7) == 0
+@@ -67960,6 +68072,26 @@ static void actionGetMemberImpl(SWFAppContext* app_context)
+ 			pushUndefined(app_context);
+ 			return;
+ 		}
++		// The hidden clip has no built-in properties, only what it inherits.
++		if (mc == &g_hidden_clip)
++		{
++			ASObject* hc_proto = getMovieClipPrototype(g_swf_version);
++			ActionVar* hc_val = NULL;
++			if (mc->dynamic_props != NULL)
++				hc_val = getProperty((ASObject*) mc->dynamic_props, prop_name, prop_name_len);
++			if (hc_val == NULL && hc_proto != NULL)
++			{
++				if (prop_name_len == 9 && memcmp(prop_name, "__proto__", 9) == 0)
++				{
++					PUSH(ACTION_STACK_VALUE_OBJECT, (u64) hc_proto);
++					return;
++				}
++				hc_val = getPropertyWithPrototype(hc_proto, prop_name, prop_name_len);
++			}
++			if (hc_val != NULL) pushVar(app_context, hc_val);
++			else pushUndefined(app_context);
++			return;
++		}
+ 
+ 		// Check child clips by instance name BEFORE builtins, but ONLY for _ prefixed names
+ 		// In Flash/Ruffle, child clip names take priority over builtin MC properties
+@@ -87729,6 +87861,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 				g_drag_virt_x = app_context->mouse.stage_x;
+ 				g_drag_virt_y = app_context->mouse.stage_y;
+ 				snprintf(g_drag_target_name, sizeof(g_drag_target_name), "%s", mc->name);
++				dragMoveBegin(app_context, mc, lock_flag, has_constraint, x1_d, y1_d, x2_d, y2_d);
+ #endif
+ 			}
+ 			(void)lock_flag; (void)has_constraint;
+@@ -88901,6 +89034,7 @@ void actionStartDrag(SWFAppContext* app_context)
+ 	}
+ 
+ 	is_dragging = 1;
++	MovieClip* drag_mc = NULL;
+ 	if (target_name && *target_name) {
+ 		size_t len = strlen(target_name);
+ 		dragged_target = (char*) malloc(len + 1);
+@@ -88911,7 +89045,7 @@ void actionStartDrag(SWFAppContext* app_context)
+ 		// stopDrag). Mirrors method-form mc.startDrag() above; Ruffle gets
+ 		// this side-effect via update_drag → set_x/set_y, which we don't run
+ 		// in headless mode.
+-		MovieClip* drag_mc = getMovieClipByTarget(target_name);
++		drag_mc = getMovieClipByTarget(target_name);
+ 		if (!drag_mc) drag_mc = getMovieClipByRelativeName(target_name);
+ 		if (drag_mc) markTransformedByScript(drag_mc);
+ 	} else {
+@@ -88927,6 +89061,7 @@ void actionStartDrag(SWFAppContext* app_context)
+ 	// Remember which clip is being dragged (persists after stopDrag for PRESS hit-testing)
+ 	if (target_name && *target_name)
+ 		snprintf(g_drag_target_name, sizeof(g_drag_target_name), "%s", target_name);
++	dragMoveBegin(app_context, drag_mc, lock_flag, has_constraint, x1, y1, x2, y2);
+ #endif
+ 	(void)lock_flag; (void)has_constraint; (void)x1; (void)y1; (void)x2; (void)y2;
+ }
+@@ -89255,6 +89390,21 @@ static int mc_get_pixel_aabb_ng(MovieClip* mc, float* x1, float* y1, float* x2,
+ 		}
+ 	}
+ 
++	// A button is picked on its HIT state in every state, never on the children
++	// it shows: those change with the state, and a state without records shows
++	// none (misc-ming.all/ButtonPropertiesTest, OVER). Same rule as
++	// ng_update_button_states_in_dl, which steps the state machine.
++	if (mc->is_button_mc && dobj != NULL && dobj->char_id != 0) {
++		extern int ng_getButtonHighlightBounds(size_t char_id, s32* out_xmin,
++			s32* out_xmax, s32* out_ymin, s32* out_ymax);
++		s32 hx0, hx1, hy0, hy1;
++		if (ng_getButtonHighlightBounds(dobj->char_id, &hx0, &hx1, &hy0, &hy1) > 0) {
++			bxmin = (float) hx0 / 20.0f; bxmax = (float) hx1 / 20.0f;
++			bymin = (float) hy0 / 20.0f; bymax = (float) hy1 / 20.0f;
++			has_bounds = 1;
++		}
++	}
++
+ 	if (!has_bounds) {
+ #if !defined(NO_GRAPHICS) && !defined(OFFSCREEN_RENDER)
+ 		// Browser-WASM: a "container" MC with no graphics of its own (e.g. an
+@@ -90014,13 +90164,19 @@ void actionDispatchMCMouseMove(SWFAppContext* app_context)
+ // Iterates in reverse order: highest-depth / most-recently-created clips fire first.
+ void actionDispatchMCMouseMoveGlobal(SWFAppContext* app_context)
+ {
++	int hidden_left = 1;  // the hidden clip takes its place by age
+ 	for (int i = child_mc_count - 1; i >= 0; i--) {
++		if (hidden_left && i < g_hidden_clip_order) {
++			hidden_left = 0;
++			hiddenClipDispatch(app_context, "onMouseMove", 11);
++		}
+ 		MovieClip* mc = child_mc_cache[i];
+ 		// No dynamic_props guard — see actionDispatchMCMouseDown (G1).
+ 		if (mc == NULL) continue;
+ 		if (mc->is_button_mc || mc->ng_textfield_idx >= 0) continue;
+ 		mc_call_as2_handler_ng(app_context, mc, "onMouseMove", 11, NULL, 0);
+ 	}
++	if (hidden_left) hiddenClipDispatch(app_context, "onMouseMove", 11);
+ }
+ 
+ // Global AS2 onMouseDown dispatch — fires on all sprite MCs that have onMouseDown handler.
+@@ -90029,7 +90185,12 @@ void actionDispatchMCMouseMoveGlobal(SWFAppContext* app_context)
+ // Iterates in reverse order: highest-depth / most-recently-created clips fire first.
+ void actionDispatchMCMouseDown(SWFAppContext* app_context)
+ {
++	int hidden_left = 1;  // the hidden clip takes its place by age
+ 	for (int i = child_mc_count - 1; i >= 0; i--) {
++		if (hidden_left && i < g_hidden_clip_order) {
++			hidden_left = 0;
++			hiddenClipDispatch(app_context, "onMouseDown", 11);
++		}
+ 		MovieClip* mc = child_mc_cache[i];
+ 		// NOTE: no dynamic_props guard — mc_call_as2_handler_ng falls back to
+ 		// MovieClip.prototype (w2-avm1-events G1), which is the whole point for
+@@ -90038,6 +90199,7 @@ void actionDispatchMCMouseDown(SWFAppContext* app_context)
+ 		if (mc->is_button_mc || mc->ng_textfield_idx >= 0) continue;
+ 		mc_call_as2_handler_ng(app_context, mc, "onMouseDown", 11, NULL, 0);
+ 	}
++	if (hidden_left) hiddenClipDispatch(app_context, "onMouseDown", 11);
+ 	// Also dispatch on root MovieClip (it's not in child_mc_cache, fires after children)
+ 	extern MovieClip root_movieclip;
+ 	if (root_movieclip.dynamic_props != NULL)
+@@ -90048,13 +90210,19 @@ void actionDispatchMCMouseDown(SWFAppContext* app_context)
+ // Iterates in reverse order: highest-depth / most-recently-created clips fire first.
+ void actionDispatchMCMouseUp(SWFAppContext* app_context)
+ {
++	int hidden_left = 1;  // the hidden clip takes its place by age
+ 	for (int i = child_mc_count - 1; i >= 0; i--) {
++		if (hidden_left && i < g_hidden_clip_order) {
++			hidden_left = 0;
++			hiddenClipDispatch(app_context, "onMouseUp", 9);
++		}
+ 		MovieClip* mc = child_mc_cache[i];
+ 		// No dynamic_props guard — see actionDispatchMCMouseDown (G1).
+ 		if (mc == NULL) continue;
+ 		if (mc->is_button_mc || mc->ng_textfield_idx >= 0) continue;
+ 		mc_call_as2_handler_ng(app_context, mc, "onMouseUp", 9, NULL, 0);
+ 	}
++	if (hidden_left) hiddenClipDispatch(app_context, "onMouseUp", 9);
+ 	// Also dispatch on root MovieClip (it's not in child_mc_cache, fires after children)
+ 	extern MovieClip root_movieclip;
+ 	if (root_movieclip.dynamic_props != NULL)
+@@ -90076,8 +90244,8 @@ void actionDispatchMCMouseUp(SWFAppContext* app_context)
+ // Deliberately narrow: only a TextField under the pointer is scrolled (Ruffle's
+ // generic hovered-object route reaches EditText for every other target anyway,
+ // since no other AVM1 display object handles ClipEvent::MouseWheel), and
+-// onScroller is fired ONLY from here — never from the script-side `scroll`
+-// setter, which Ruffle treats as `programmatic = true`.
++// it fires onScroller at once. The script-side `scroll` setter queues its call
++// instead (tfQueueOnScroller).
+ void actionDispatchMouseWheel(SWFAppContext* app_context, int lines)
+ {
+ 	// 1. Mouse.onMouseWheel(delta) broadcast to Mouse listeners.
+@@ -90157,8 +90325,13 @@ void actionDispatchMouseWheel(SWFAppContext* app_context, int lines)
+ 	VAL(double, &new_scroll.data.numeric_value) = (double) target;
+ 	setProperty(app_context, tf_props, "scroll", 6, &new_scroll);
+ 
+-	// on_scroller(programmatic = false): the field itself is listener 0, so the
+-	// handler assigned as `tf.onScroller = function(x)` runs with x = the field.
++	tfFireOnScroller(app_context, tf_mc);
++}
++
++// The field itself is listener 0, so the handler assigned as
++// `tf.onScroller = function(x)` runs with x = the field.
++static void tfFireOnScroller(SWFAppContext* app_context, MovieClip* tf_mc)
++{
+ 	ActionVar sc_arg;
+ 	memset(&sc_arg, 0, sizeof(sc_arg));
+ 	sc_arg.type = ACTION_STACK_VALUE_MOVIECLIP;
+@@ -90166,6 +90339,27 @@ void actionDispatchMouseWheel(SWFAppContext* app_context, int lines)
+ 	mc_call_as2_handler_ng(app_context, tf_mc, "onScroller", 10, &sc_arg, 1);
+ }
+ 
++static void aq_dispatch_scroller(SWFAppContext* app_context, void* user)
++{
++	MovieClip* tf_mc = (MovieClip*) user;
++	tf_mc->scroller_pending = 0;
++	if (tf_mc->avm1_removed || tf_mc->depth == INT_MIN) return;
++	tfFireOnScroller(app_context, tf_mc);
++}
++
++// A script that changes `scroll` gets ONE onScroller, after the frame's scripts
++// and before the tick's input, however often it changed the value: golden
++// avm1/edittext_onscroller sets scroll = 2, then 1, and reads one call with
++// scroll == 1. (Ruffle fires none.) Shares the after-script queue of the deferred
++// rollOver / rollOut events.
++static void tfQueueOnScroller(MovieClip* tf_mc)
++{
++	if (tf_mc->scroller_pending) return;
++	tf_mc->scroller_pending = 1;
++	actionQueueCallbackEx(NULL, aq_dispatch_scroller, (void*) tf_mc,
++	                      AQ_PRIORITY_NORMAL, NULL, /*is_unload=*/0, AQ_KIND_ROLL);
++}
++
+ // ====== Focus and Tab Navigation System ======
+ 
+ // Convert mc->target (Flash slash-path) to ActionScript dot-path format.
+@@ -91311,6 +91505,7 @@ void actionEndVirtualHoverOnMouse(SWFAppContext* app_context)
+ void actionDispatchKeyDownToFocused(SWFAppContext* app_context, int key_code)
+ {
+ 	(void)key_code;
++	hiddenClipDispatch(app_context, "onKeyDown", 9);
+ 	if (g_focused_mc == NULL) return;
+ 	if (g_highlight_state < 1) return; // highlight must be active
+ 	// Text fields don't dispatch onKeyDown to the focused MC
+@@ -91346,6 +91541,7 @@ void actionDispatchKeyPressToFocused(SWFAppContext* app_context, int key_code)
+ void actionDispatchKeyUpToFocused(SWFAppContext* app_context, int key_code)
+ {
+ 	(void)key_code;
++	hiddenClipDispatch(app_context, "onKeyUp", 7);
+ 	if (g_focused_mc == NULL) return;
+ 	if (g_highlight_state < 1) return; // highlight must be active
+ 	// Text fields don't dispatch onKeyUp to the focused MC
+diff --git a/SWFModernRuntime/src/avm2/avm2_display.c b/SWFModernRuntime/src/avm2/avm2_display.c
+index 84790a46..15b21def 100644
+--- a/SWFModernRuntime/src/avm2/avm2_display.c
++++ b/SWFModernRuntime/src/avm2/avm2_display.c
+@@ -17647,6 +17647,42 @@ static Avm2Value doc_are_inaccessible_objects_under_point(Avm2Activation* act)
+ 	return avm2_bool(false);
+ }
+ 
++// The frontmost display object of ANY kind whose own shape covers the stage
++// point (twips), or NULL. Same visibility, mask and clip-layer rules as
++// getObjectsUnderPoint above, but children are tried front to back and before
++// the node itself, so the first hit is the one drawn on top.
++static Avm2Object* topmost_object_under_point(Avm2Context* ctx, Avm2Object* node,
++                                              double px, double py)
++{
++	Avm2DisplayObjectExt* next = avm2_display_ext_of(ctx, node);
++	if (next == NULL) return NULL;
++	if (node != ctx->stage)
++	{
++		if (!next->visible && next->maskee == NULL) return NULL;
++		if (next->mask != NULL
++		    && !hit_test_shape_obj(ctx, next->mask, px, py, HT_SKIP_INVISIBLE))
++			return NULL;
++	}
++	if (node->cls != NULL && next->btn_up != NULL
++	    && class_is_a(node->cls, ctx->builtins.simple_button_class))
++	{
++		Avm2Object* hit = topmost_object_under_point(ctx, next->btn_up, px, py);
++		if (hit != NULL) return hit;
++	}
++	for (uint32_t i = next->render_len; i > 0; i--)
++	{
++		if (goup_clip_layer_hidden(ctx, next, i - 1)) continue;
++		Avm2Object* hit = topmost_object_under_point(ctx, next->render_list[i - 1],
++		                                             px, py);
++		if (hit != NULL) return hit;
++	}
++	if (node != ctx->stage
++	    && hit_test_shape_obj(ctx, node, px, py,
++	                          HT_SKIP_MASK | HT_SKIP_INVISIBLE | HT_SKIP_CHILDREN))
++		return node;
++	return NULL;
++}
++
+ // --- Drag (Sprite.startDrag / stopDrag / dropTarget; Ruffle update_drag) ---
+ static Avm2Object* g_drag_object;
+ static int g_drag_lock_center;
+@@ -17690,10 +17726,15 @@ static void update_drag(Avm2Context* ctx)
+ 	}
+ 	ext->mtx_tx = (int32_t) nearbyint(nx);
+ 	ext->mtx_ty = (int32_t) nearbyint(ny);
+-	// dropTarget = object under the mouse with the dragged object hidden.
++	// dropTarget = the frontmost display object under the mouse with the dragged
++	// object hidden. Flash returns the Shape itself, not the Sprite that would
++	// receive the click (golden avm2/sprite_dropTarget: `instance1`..`instance4`
++	// are the shapes inside drop1..drop3).
+ 	uint8_t was_vis = ext->visible;
+ 	ext->visible = 0;
+-	g_drag_drop_target = run_mouse_pick(ctx);
++	g_drag_drop_target = ctx->stage != NULL
++		? topmost_object_under_point(ctx, ctx->stage, g_mouse_x * 20.0, g_mouse_y * 20.0)
++		: NULL;
+ 	ext->visible = was_vis;
+ }
+ 
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index 8b030753..b6b4fc56 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -7167,10 +7167,9 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
+ 				}
+ 
+ 				// Phase 1e: build transient enumeration list from the
+-				// snapshot. Depths whose old child wasn't preserved by
+-				// the new state (different char_id or removed) remain
+-				// visible to for-in for one tick — mirrors Ruffle's
+-				// deferred destruction of removed button-state children.
++				// snapshot. A child the new state did not preserve (different
++				// char_id or removed) stays visible to for-in for one tick when
++				// it has an unload handler still to run.
+ 				// Done BEFORE actionDrainOnloadAndScript so the for-in
+ 				// inside the just-queued script_2 already sees them.
+ 				for (size_t i = 0; i < g_btn_transient_count; i++)
+@@ -7191,11 +7190,6 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
+ 					size_t new_char = (j <= obj->sprite_max_depth)
+ 						? obj->sprite_display_list[j].char_id : 0;
+ 					if (new_char == g_btn_state_old_chars[j]) continue; // preserved
+-					if (g_btn_transient_count >= BTN_STATE_SNAP_MAX) break;
+-					g_btn_transient_names[g_btn_transient_count++] =
+-						strdup(g_btn_state_old_names[j]);
+-
+-
+ 					// Fire AS-level onUnload on the just-removed button-state
+ 					// child. Mirrors Ruffle's set_state → remove_child →
+ 					// avm1_unload path. ButtonEventsTest registers
+@@ -7213,12 +7207,21 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
+ 					// shift `mc->depth = -j - 16386` is exactly the value
+ 					// the test's `myDepth = -(getDepth()+32769-16383)`
+ 					// formula needs to recover the original SWF depth.
++					//
++					// Only a child with an unload handler stays reachable: Flash
++					// keeps such a clip until the handler has run and removes any
++					// other child at once (misc-ming.all/ButtonPropertiesTest: a
++					// for-in in onRollOver no longer finds the UP state's clip).
++					if (actionFireOnUnload(app_context, g_btn_state_old_names[j],
++					                       (int)j + 1))
+ 					{
+-						extern void actionFireOnUnload(SWFAppContext*, const char*, int);
+-						actionFireOnUnload(app_context,
+-							g_btn_state_old_names[j],
+-							(int)j + 1);
++						if (g_btn_transient_count < BTN_STATE_SNAP_MAX)
++							g_btn_transient_names[g_btn_transient_count++] =
++								strdup(g_btn_state_old_names[j]);
+ 					}
++					else
++						actionInvalidateCachedMovieClip(app_context,
++							g_btn_state_old_names[j], (int)j + 1);
+ 				}
+ 
+ 				// Drain AQ_KIND_SCRIPT entries queued by the state's new
+@@ -13108,8 +13111,28 @@ void dispatch_clip_event_roll(SWFAppContext* app_context)
+ // ---------------------------------------------------------------------------
+ // These are GLOBAL clip events — fire on ALL clips in the display list that
+ // have a matching clip action, regardless of mouse position.
++//
++// Order: newest clip first (the instantiation order `place_seq` records,
++// descending), whatever the depths. Flash golden: misc-ming.all/key_event_test
++// places ls1 at a higher depth than ls2 but creates it first, and fires
++// ls3, ls2, ls1. Same rule as the onEnterFrame clip events.
++//
++// The clips are collected before any handler runs, because a handler can place
++// or remove clips and can reallocate a display list. No DisplayObject pointer
++// is kept across a call; a clip an earlier handler removed is skipped.
++typedef struct {
++	MovieClip* mc;
++	const ClipAction* actions;
++	size_t action_count;
++	size_t place_seq;
++} ClipFlagEntry;
++
++typedef struct {
++	ClipFlagEntry* v;
++	size_t n, cap;
++} ClipFlagList;
+ 
+-static void dispatch_clip_event_flag_dl(SWFAppContext* app_context,
++static void clip_event_flag_collect(SWFAppContext* app_context, ClipFlagList* out,
+     DisplayObject* dl, size_t dl_max_depth, uint32_t flag, MovieClip* parent_mc)
+ {
+ 	for (size_t i = 1; i <= dl_max_depth; i++)
+@@ -13117,52 +13140,62 @@ static void dispatch_clip_event_flag_dl(SWFAppContext* app_context,
+ 		DisplayObject* obj = &dl[i];
+ 		if (obj->char_id == 0) continue;
+ 
+-		// Fire matching clip actions on this entry
+-		if (obj->clip_action_count > 0)
++		int has_flag = 0;
++		for (size_t a = 0; a < obj->clip_action_count; a++)
++			if (obj->clip_actions[a].event_flags & flag) { has_flag = 1; break; }
++		int has_children = obj->sprite_display_list != NULL && obj->sprite_max_depth > 0;
++		if (!has_flag && !has_children) continue;
++
++		MovieClip* mc = NULL;
++		if (obj->instance_name)
++			mc = actionFindOrCreateMovieClip(app_context, obj->instance_name, parent_mc);
++
++		if (has_flag)
+ 		{
+-			int has_flag = 0;
+-			for (size_t a = 0; a < obj->clip_action_count; a++)
++			if (out->n == out->cap)
+ 			{
+-				if (obj->clip_actions[a].event_flags & flag) { has_flag = 1; break; }
++				size_t nc = out->cap ? out->cap * 2 : 16;
++				ClipFlagEntry* nv = realloc(out->v, nc * sizeof(ClipFlagEntry));
++				if (nv == NULL) return;
++				out->v = nv;
++				out->cap = nc;
+ 			}
+-			if (has_flag)
++			ClipFlagEntry e = { mc, obj->clip_actions, obj->clip_action_count, obj->place_seq };
++			// Insertion keeps the list sorted, newest first. Equal keys (0 = a
++			// clip no placement path stamped) keep their walk order.
++			size_t k = out->n++;
++			while (k > 0 && out->v[k - 1].place_seq < e.place_seq)
+ 			{
+-				MovieClip* saved_ctx = g_current_context;
+-				if (obj->instance_name)
+-				{
+-					MovieClip* mc = actionFindOrCreateMovieClip(app_context,
+-					    obj->instance_name, parent_mc);
+-					if (mc) actionSetCurrentContext(mc);
+-				}
+-				for (size_t a = 0; a < obj->clip_action_count; a++)
+-				{
+-					if (obj->clip_actions[a].event_flags & flag)
+-						obj->clip_actions[a].action(app_context);
+-				}
+-				actionSetCurrentContext(saved_ctx);
+-			}
+-		}
+-
+-		// Recurse into sprite children
+-		if (obj->sprite_display_list != NULL && obj->sprite_max_depth > 0)
+-		{
+-			MovieClip* child_parent = parent_mc;
+-			if (obj->instance_name)
+-			{
+-				MovieClip* mc = actionFindOrCreateMovieClip(app_context,
+-				    obj->instance_name, parent_mc);
+-				if (mc) child_parent = mc;
++				out->v[k] = out->v[k - 1];
++				k--;
+ 			}
+-			dispatch_clip_event_flag_dl(app_context,
+-			    obj->sprite_display_list, obj->sprite_max_depth, flag, child_parent);
++			out->v[k] = e;
+ 		}
++		if (has_children)
++			clip_event_flag_collect(app_context, out, obj->sprite_display_list,
++			    obj->sprite_max_depth, flag, mc ? mc : parent_mc);
+ 	}
+ }
+ 
+ void dispatch_clip_event_flag(SWFAppContext* app_context, uint32_t flag)
+ {
+-	dispatch_clip_event_flag_dl(app_context, display_list, max_depth, flag,
++	ClipFlagList list = {0};
++	clip_event_flag_collect(app_context, &list, display_list, max_depth, flag,
+ 	    &root_movieclip);
++	for (size_t i = 0; i < list.n; i++)
++	{
++		ClipFlagEntry* e = &list.v[i];
++		if (e->mc != NULL && (e->mc->avm1_removed || e->mc->pending_removal
++		                      || e->mc->depth == INT_MIN))
++			continue;
++		MovieClip* saved_ctx = g_current_context;
++		if (e->mc != NULL) actionSetCurrentContext(e->mc);
++		for (size_t a = 0; a < e->action_count; a++)
++			if (e->actions[a].event_flags & flag)
++				e->actions[a].action(app_context);
++		actionSetCurrentContext(saved_ctx);
++	}
++	free(list.v);
+ }
+ 
+ void tagDefineShape(SWFAppContext* app_context, CharacterType type, size_t char_id,
+diff --git a/SWFRecomp/src/swf.cpp b/SWFRecomp/src/swf.cpp
+index 4d3835d3..f500f55c 100644
+--- a/SWFRecomp/src/swf.cpp
++++ b/SWFRecomp/src/swf.cpp
+@@ -7904,9 +7904,10 @@ namespace SWFRecomp
+ 					}
+ 				}
+ 
+-				// Fallback: empty states fall back to up
+-				if (over_records.empty()) over_records = up_records;
+-				if (down_records.empty()) down_records = over_records;
++				// A state without records shows nothing: Flash takes the previous
++				// state's children off the stage and puts none on (golden
++				// from_gnash/misc-ming.all/ButtonPropertiesTest, which has no OVER
++				// record). It does not fall back to another state.
+ 
+ 				// Generate per-state frame functions
+ 				const char* state_names[] = { "up", "over", "down" };

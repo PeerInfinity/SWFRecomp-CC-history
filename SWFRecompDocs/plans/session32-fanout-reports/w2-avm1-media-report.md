@@ -1,6 +1,7 @@
 # s32 w2-avm1-media: NetStream seeking and closing, AVM2 summer time, Stage in full screen, two bitmap probes
 
-Base: `origin/master` `f774a516`. Upstream Ruffle read at `8ac301c93`. Patch: `w2-avm1-media.patch` (source, `verify_output.py`, two fixtures).
+Base: `origin/master` `35b262ef`, merged at the end; the before and after table was measured on `f774a516`. On the merged tree 15 of its rows were run again and gave the same results (the 8 headline tests, `Stage-v8__fp9`,
+`Stage-v8__fp10` and 5 rows on class members). The before leg and the canary were not repeated there. Upstream Ruffle read at `8ac301c93`. Patch: `w2-avm1-media.patch` (source, `verify_output.py`, two fixtures).
 On the branch but not in the patch: two table rows at the end of `ruffle-tests/tests/swfs/regression/README.md`, the `flash_fixes` files, the oracle probes, and `ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md` (one entry at the end, one sentence changed in the entry
 "s32 Recording hosts, stripped spaces, and NetStream events").
 
@@ -109,6 +110,7 @@ The fixture prints `new Date(2025, 2, 9, 2, 30)`: 3:30 before, 1:30 now. 1:30 fo
 With `noScale`, each change of `displayState` sends `onFullScreen` and then `onResize`, with the screen's size and then the stage's (`action.c` `stageReportedSize`, `stageUpdateSize`, `stageResizeForDisplayState`). The FP9 recording has the
 two events the other way round, so the order follows FP32. `test.toml` names the screen: `mock_screen_size = "2048x2600"` (`verify_output.py` `screen_size_defines`; a malformed value is an error).
 
+- The key becomes a define that `action.c` reads, so only the tests that have it compile that file anew (commit `66ee80c7`); every other test keeps its command line.
 - Without the key nothing changes: no `onResize` in full screen. A browser build has no key, so its `Stage.width` still does not follow the real screen.
 - These tests have no `output.txt`; the graded file of the bare row is **`output.fp32.txt`**, and that is the file the entries replace. Adding an `output.txt` would change which rows exist.
 - `test.toml` is shared with the `__fp9` and `__fp10` rows. None of them loses a line.

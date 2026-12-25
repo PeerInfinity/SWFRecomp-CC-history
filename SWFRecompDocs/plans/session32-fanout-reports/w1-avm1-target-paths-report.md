@@ -110,6 +110,9 @@ Final patch, own box, Ruffle mirrors at upstream `8ac301c93`. Every row passes, 
 - The `__fpN` variant rows were not run one by one. Their bare rows are byte-identical to the goldens, and nothing here reads the player version.
 - **Watch on CI:** the debug line is new output for `getProperty` / `SetTarget` on a string, number or boolean. A row outside this gate that does that would show one extra
   `Parameters of primitive types...` line. I know of none.
+- **Master moved while I worked.** The patch is the diff against `da00181c6`, and every result above is on that base. It also applies to `b91f8341` without conflicts
+  (offsets only). On `b91f8341` + patch I ran 69 rows of the gate, no-graphics: 69 pass, including the four headline rows, `set_property_values/swf5-7`, `path_string`,
+  gnash `MovieClip-*`, `targetPath-*`, `getvariable-*`, `delete-*`. The other gate rows, graphics mode and the canary were not repeated there.
 - No new fixture: all rules are covered by the three corpus goldens, which are FP32. No recompiler change, so `--recompile` was not needed.
 
 ## Expected-flip ledger

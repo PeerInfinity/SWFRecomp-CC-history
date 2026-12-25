@@ -31,7 +31,7 @@ No corpus row changes status. The gain is that rules which were guesses are now 
 
 ## Before and after
 
-Graphics mode at -O2, `--recompile`, same box. Before = clean `f774a516`; after = this branch. The fixtures were copied into the *before* tree.
+Graphics mode at -O2, `--recompile`, same box. Before = clean `b85d1220`; after = this branch with that master merged in. The *before* leg was also run on `f774a516`, where the work started, and the *after* leg on `cb009077`, the master the patch is made against: the same results each time. The fixtures were copied into the *before* tree.
 
 | Test | Before | After |
 |---|---|---|
@@ -55,7 +55,8 @@ The fixtures were also run without `--mode=graphics`: the same results on both t
 
 ## Wider checks
 
-Graphics mode, on the final sources. To save time these three runs were built at -O0; the table above is -O2, like CI.
+Graphics mode, on `f774a516` plus this patch. To save time these runs were built at -O0; the table above is -O2, like CI. Master then moved to `b85d1220`; its only AVM2 changes are a Date rule and
+one size helper. After that merge I ran 69 rows again at -O2 (the headline rows, all non-Stage3D dictionary rows under GC stress, `avm2_date_clock_changes`, a sample of the rest): same results. `cb009077` (gradients) then got the headline rows only. The canary was not repeated on either.
 
 - **Dictionary rows under GC stress** (`AVM2_GC_STRESS=1`): 61 rows. That is every row of avm2, from_avmplus, from_shumway and regression whose SWF names `Dictionary` (55), the other new fixtures and two GC rows.
   All 61 traces pass. Five Stage3D pictures fail with exactly the baseline's channel counts: `away3d_advanced_shallow_water_demo` 1,064,190, `stage3d_bitmap` 177, `stage3d_fractal` 1,104,160, `stage3d_raytrace` 660,000, `stage3d_texture` 4,042.
@@ -137,13 +138,12 @@ missing `ACCEPTED_DIFFS.md` entry is now written.
 
 ## Notes for landing
 
+- The patch is against `cb009077`. `RUFFLE_VS_FLASH_DIFFERENCES.md` conflicts whenever another worker appends to it: keep both entries.
 - `avm2_null_object()` is gone; use `avm2_null()` (object) or `avm2_null_string()`. A sibling patch that calls the old name will not compile.
 - `avm2_{display,text}.c`: one-line edits only (String null getters, one comment).
 
 ## New unclaimed leads
 
-- `verify_output.py` passes `SWF_FILE_SIZE`, `SWF_ONDISK_SIZE`, `SWF_URL` and `MAX_FRAMES` to every file, so ccache cannot use its direct mode and `action.c` and `avm2_display.c` are compiled again for every
-  row (about 40 s at -O2 here). Passing them only to the 9 files that name them, or moving the constants to one small file, would make a single row take about 5 s. I used a local ccache wrapper for that; it is not in the patch.
 - Flash's immediate loss of a plain weak key could be had with a reference count on dictionary keys only. No row needs it.
 
 ## LOCAL ORACLE REQUESTS
