@@ -152,6 +152,33 @@ Pictures: grade by name; the rows above are the prediction.
   report lists, plus `avm2/blend_scroll`, which has the same 391 channels as in interim 3 and the same picture without the HIGH rule.
 - **The two `_high` rows pass on a budget** of 4,226 and 3,828 channels, which is what we differ by today, at edges. Without the rule the alpha row has 6,334; the erase row does not change.
 
+**Interim 5 result (both runs done, merged into master).** Row lists: `interim-5-graphics.json`, `interim-5-no-graphics.json`.
+
+| axis | interim 4 | interim 5 | lost |
+|---|---|---|---|
+| trace, graphics | 5,199 of 5,364 (89 rm, 76 mismatch) | **5,233** of 5,396 (86 rm, 77 mismatch) | 3 |
+| trace, no-graphics | 5,197 of 5,364 (89, 78) | **5,232** of 5,396 (86, 78) | the first 2 |
+| pictures | 672 pass, 88 fail | **707** pass, 75 fail (13 gains; 10 new rows, all pass) | none |
+
+Expected 5,235. The five gains and 32 new rows are as predicted. The losses:
+- `regression/avm2_timeline_gradients`: predicted.
+- `regression/avm2_graphics_runtime`: not predicted. Its golden line `grad_mid=7c8300` was our own old value. Flash 32 says `807f00` (Linux and Windows), ours said `7f8000`: a linear ramp read exactly between two entries.
+  `BitmapData.draw` now uses the GPU's tie rule (`grad_tie` in `render_webgpu.c`, `grad_tie_low` in `avm2_cpu_raster.c`) and gives Flash's value; the golden is Flash's.
+- `from_shumway/as3-loader/bug1157243/empty`, graphics only: the known load-sensitive row (`.claude/pipeline-handoff.md`); it passes locally.
+
+### Landed after interim 5 started (graded by the final run)
+
+| Slot | Commit | Expected trace | Expected pictures | Notes |
+|---|---|---|---|---|
+| w3-speed | `6815e5e9d` | none | none | 167 rows compared with clean master, 0 differences; the index checks itself with `-DSWF_CLIP_INDEX_VERIFY` |
+| w4-high-raster + coordinator | `ed3b45eab` | +1 new row (`avm2_gradient_ties`); +3: `avm2_graphics_runtime` and `avm2_timeline_gradients` back to pass, and `bug1157243/empty` if it is lucky | +4: `avm2/graphics_draw_triangles`, `visual/drawing_api/lines_in_open_fill`, `acid-scale`, `visual/cache_as_bitmap/avm1_color`; -1: `acid-blend-2` `output.10` (one channel, 131 off against 130). `acid-mask`, `avm2_button`, `strokes/scale` closer, still fail | about 123 HIGH pictures move |
+
+**Expected of the FINAL runs:** graphics trace **5,237 of 5,397** (5,236 without `empty`); no-graphics 5,235; pictures **710 pass, 72 fail**.
+
+- **A bug that only the merge had:** master crops filter passes to what `render_webgpu_draw_shape` noted; the HIGH scan returned before that. Both sides call `filter_ext_note_draw` now.
+- **Lead 1 of the w4 report is done** (cached objects cut their alpha as in a layer): `avm1_color` and `bitmapdata_draw_cab_quality` are exact.
+- **Gradient ties:** 19 bits, start to the nearest, step cut (1,612 of 1,612 in the FP32 probe). Open: turned boxes, where AVM1's 18-bit rule is the one that passes `GradientFillTest`.
+
 ### Open
 
 - **Oracle requests still open:** none of the wave 2 ones, except item 3 of `w2-3d-layers-report.md`, which is with w3-lowq-residues. The others are in `wave-1-captures/wave-4-prep/`.

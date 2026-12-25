@@ -1,0 +1,1296 @@
+diff --git a/SWFModernRuntime/include/actionmodern/action.h b/SWFModernRuntime/include/actionmodern/action.h
+index 03dca68e..8ce06362 100644
+--- a/SWFModernRuntime/include/actionmodern/action.h
++++ b/SWFModernRuntime/include/actionmodern/action.h
+@@ -913,6 +913,7 @@ typedef struct {
+ 	u32 raw_n;
+ 	u32 raw_style;             // cap / join codes + miter limit, see renderer.h
+ 	const StrokeOutline* line_hole;  // painted from its outline (actionDrawingHolePost)
++	int last_path;             // the clip's last one (renderer_hq_group)
+ } DrawingRenderInfo;
+ 
+ // Non-zero union of a stroke triangle soup (translucent drawing-API strokes);
+diff --git a/SWFModernRuntime/include/rendering/render_webgpu.h b/SWFModernRuntime/include/rendering/render_webgpu.h
+index 7a9e04f6..e4b8c611 100644
+--- a/SWFModernRuntime/include/rendering/render_webgpu.h
++++ b/SWFModernRuntime/include/rendering/render_webgpu.h
+@@ -478,6 +478,7 @@ struct StrokeSnapSrc;
+ // `vertex_count` vertices holds; style = cap | cap << 2 | join << 4 (SWF
+ // codes) | 0x40 (AVM1: square 2-px corners) | miter limit * 256 << 16. No-ops at other qualities.
+ void render_webgpu_lowq_fill_path(WebGPURenderContext* context, const float (*path)[3], u32 n, int nonzero, u32 vertex_count);
++void render_webgpu_hq_group(WebGPURenderContext* context, int open);
+ void render_webgpu_lowq_stroke_path(WebGPURenderContext* context, const float (*path)[3], u32 n, double decl_twips, u32 flags, u32 style, u32 vertex_count);
+ const float* render_webgpu_stroke_snap(WebGPURenderContext* context, const struct StrokeSnapSrc* src, u32 transform_id, u32* out_n);
+ void render_webgpu_draw_gradient_tris(WebGPURenderContext* context, const float* xy_pairs, u32 vertex_count, u8 gradient_type, u8 spread_mode, u8 interpolation, float focal_ratio, const u8* gradient_ramp, const float* gradient_matrix, u32 transform_id, u32 cxform_id);
+diff --git a/SWFModernRuntime/include/rendering/renderer.h b/SWFModernRuntime/include/rendering/renderer.h
+index ffc74dca..5b413243 100644
+--- a/SWFModernRuntime/include/rendering/renderer.h
++++ b/SWFModernRuntime/include/rendering/renderer.h
+@@ -42,6 +42,8 @@ typedef WebGPURenderContext RenderContext;
+ #define renderer_stroke_snap(ctx, src, t, n) render_webgpu_stroke_snap(ctx, src, t, n)
+ #define renderer_lowq_fill_path(ctx, p, n, nz, vc) render_webgpu_lowq_fill_path(ctx, p, n, nz, vc)
+ #define renderer_lowq_stroke_path(ctx, p, n, w, f, st, vc) render_webgpu_lowq_stroke_path(ctx, p, n, w, f, st, vc)
++// HIGH: the paths drawn between (ctx, 1) and (ctx, 0) are one object (hqs_*).
++#define renderer_hq_group(ctx, open)               render_webgpu_hq_group(ctx, open)
+ #define renderer_begin_clip_mask(ctx)              render_webgpu_begin_clip_mask(ctx)
+ #define renderer_end_clip_mask(ctx)                render_webgpu_end_clip_mask(ctx)
+ #define renderer_end_clip(ctx)                     render_webgpu_end_clip(ctx)
+@@ -141,6 +143,7 @@ typedef FlashbangContext RenderContext;
+ #define renderer_fit_dynamic_bitmap(ctx, w, h) (0)
+ #define renderer_stroke_snap(ctx, src, t, n) ((void) (n), (const float*) 0)
+ #define renderer_lowq_fill_path(ctx, p, n, nz, vc) ((void)0)
++#define renderer_hq_group(ctx, open) ((void)0)
+ #define renderer_lowq_stroke_path(ctx, p, n, w, f, st, vc) ((void)0)
+ #define renderer_begin_clip_mask(ctx)              ((void)0)
+ #define renderer_end_clip_mask(ctx)                ((void)0)
+diff --git a/SWFModernRuntime/include/stroke_snap.h b/SWFModernRuntime/include/stroke_snap.h
+index 5562b53b..36dff424 100644
+--- a/SWFModernRuntime/include/stroke_snap.h
++++ b/SWFModernRuntime/include/stroke_snap.h
+@@ -77,12 +77,22 @@ typedef struct StrokeSnapSrc {
+ 	void (*post)(float** xy, unsigned* n);
+ } StrokeSnapSrc;
+ 
+-// s31 w3-low-residues: at quality=LOW (MSAA_SAMPLES == 1) the renderer scan-
++// s31 w3-low-residues, s32 w4-high-raster: the renderer scan-
+ // converts drawing-API fills and strokes from their RAW commands
+-// (render_webgpu.c lowq_scan), so each finalized path keeps them: rows of
++// (render_webgpu.c lowq_scan, hqs_*), so each finalized path keeps them: rows of
+ // { 5, x, y } moveTo, { 2, x, y } lineTo, { 3, x, y } control + { 4, x, y }
+ // anchor, local twips (the path_data commands of a timeline shape).
+-#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
++// HIGH_SCAN: how HIGH scans (render_webgpu.c, hqs_*): 0 = not at all, 1 = as
++// Flash does, 2 = the same for speed. Off in real-time builds: -DHIGH_SCAN=2
++// (for the generated files too) turns it on there.
++#ifndef HIGH_SCAN
++#ifdef OFFSCREEN_RENDER
++#define HIGH_SCAN 1
++#else
++#define HIGH_SCAN 0
++#endif
++#endif
++#if (defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1) || HIGH_SCAN
+ #define LOWQ_RAW_PATH 1
+ #endif
+ typedef struct LowqRawPath {
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index 98cc70bc..4c907714 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -39588,6 +39588,8 @@ static int fillDrawingInfos(MovieClip* mc, DrawingRenderInfo* out, int max_out)
+ 		if ((path->fill_vert_count == 0 || !path->has_fill) &&
+ 		    (path->line_vert_count == 0 || !path->has_line)) continue;
+ 		DrawingRenderInfo* info = &out[count++];
++		if (count > 1) info[-1].last_path = 0;
++		info->last_path = 1;
+ 		info->fill_verts = path->fill_verts;
+ 		info->raw = path->raw.n ? (const float (*)[3]) path->raw.v : NULL;
+ 		info->raw_n = path->raw.n;
+diff --git a/SWFModernRuntime/src/avm2/avm2_display.c b/SWFModernRuntime/src/avm2/avm2_display.c
+index a39812e5..abe0544f 100644
+--- a/SWFModernRuntime/src/avm2/avm2_display.c
++++ b/SWFModernRuntime/src/avm2/avm2_display.c
+@@ -12469,6 +12469,29 @@ static int gfx_culling_mode(const Avm2String* c)
+ 	return 0;
+ }
+ 
++// The scan's path (LowqRawPath): each triangle a closed contour, all of one
++// orientation, filled non-zero, so overlapping ones do not cancel.
++static void gfx_triangles_raw(Avm2GfxPath* p)
++{
++#if HIGH_SCAN && MSAA_SAMPLES != 1   // LOW: not checked against Flash
++	p->winding = 1;
++	for (uint32_t t = 0; t + 3 <= p->fill_vert_count; t += 3)
++	{
++		const float* v = p->fill_verts + t * 2;
++		// A triangle with a NaN corner is not drawn (the String cases of the golden).
++		if (!isfinite(v[0] + v[1] + v[2] + v[3] + v[4] + v[5])) continue;
++		const double o = ((double) v[2] - v[0]) * ((double) v[5] - v[1]) - ((double) v[3] - v[1]) * ((double) v[4] - v[0]);
++		const int b = o < 0.0 ? 2 : 1, c = 3 - b;
++		lowq_raw_add(&p->raw, 5.0f, v[0], v[1]);
++		lowq_raw_add(&p->raw, 2.0f, v[2 * b], v[2 * b + 1]);
++		lowq_raw_add(&p->raw, 2.0f, v[2 * c], v[2 * c + 1]);
++		lowq_raw_close(&p->raw);
++	}
++#else
++	(void) p;
++#endif
++}
++
+ // Every vertex counts towards the bounds, whether a triangle uses it or not,
+ // culled or drawn, with no fill and no line too (FP32 capture,
+ // regression/avm2_draw_triangles_bounds). The current line strokes each drawn
+@@ -12544,6 +12567,7 @@ static void gfx_append_triangles(Avm2DisplayObjectExt* ext,
+ 		Avm2GfxPath* p = gfx_new_fill_path(g);
+ 		p->fill_verts = out;
+ 		p->fill_vert_count = vc;
++		gfx_triangles_raw(p);
+ 	}
+ 	else free(out);
+ 	if (tris != NULL)
+@@ -21899,6 +21923,7 @@ static void avm2_render_graphics(Avm2Context* ctx, Avm2Object* obj,
+ 	(void) alpha;
+ 	uint32_t cxid = avm2_alloc_cx_slot();
+ 
++	renderer_hq_group(context, 1);
+ 	for (uint32_t i = 0; i < g->path_count; i++)
+ 	{
+ 		Avm2GfxPath* p = &g->paths[i];
+@@ -21948,7 +21973,7 @@ static void avm2_render_graphics(Avm2Context* ctx, Avm2Object* obj,
+ 				// LOW scans a holed outline (stroke_outline.h) from its path too.
+ 				renderer_lowq_stroke_path(context, (const float (*)[3]) p->raw.v, p->raw.n,
+ 				                          p->ldecl_twips, p->lflags,
+-				                          gfx_lowq_stroke_style(p),
++				                          gfx_lowq_stroke_style(p) | (p->outline.hole ? 0x80u : 0u),
+ 				                          ln);
+ 			}
+ 			// The stroke's own fill style (lineGradientStyle / lineBitmapStyle
+@@ -21972,6 +21997,7 @@ static void avm2_render_graphics(Avm2Context* ctx, Avm2Object* obj,
+ 				                   p->lr, p->lg, p->lb, p->la, xid, cxid);
+ 		}
+ 	}
++	renderer_hq_group(context, 0);
+ }
+ 
+ // avm2_text.c: layout-engine glyph collection (field-local twips placements).
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index e5087dd4..462ffd10 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -10562,6 +10562,7 @@ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user
+ // Helper: render a single drawing path (fill + stroke), handling gradients
+ static void render_drawing_path(const DrawingRenderInfo* info)
+ {
++	renderer_hq_group(context, 1);
+ 	if (info->fill_count > 0) {
+ 		renderer_lowq_fill_path(context, info->raw, info->raw_n, 0, info->fill_count);
+ 		if (info->has_bitmap_fill && info->bitmap_pixels && info->bitmap_matrix) {
+@@ -10603,7 +10604,7 @@ static void render_drawing_path(const DrawingRenderInfo* info)
+ 			if (sv != NULL && sn > 0) { lv = sv; ln = sn; }
+ 			// LOW scans a holed outline (stroke_outline.h) from its path too.
+ 			renderer_lowq_stroke_path(context, info->raw, info->raw_n, info->line_decl_twips,
+-				info->line_snap_flags, info->raw_style | 0x40u, ln);
++				info->line_snap_flags, info->raw_style | 0x40u | (info->line_hole != NULL ? 0x80u : 0u), ln);
+ 		}
+ 		if (info->has_line_gradient && info->line_gradient_ramp && info->line_gradient_matrix) {
+ 			renderer_draw_gradient_tris(context, lv, ln,
+@@ -10616,6 +10617,7 @@ static void render_drawing_path(const DrawingRenderInfo* info)
+ 				info->transform_id, info->cxform_id);
+ 		}
+ 	}
++	if (info->last_path) renderer_hq_group(context, 0);
+ }
+ 
+ // Callback for actionIterateDrawings: render Drawing API fills and strokes (unmasked).
+diff --git a/SWFModernRuntime/src/rendering/render_webgpu.c b/SWFModernRuntime/src/rendering/render_webgpu.c
+index 1a5f520c..6914bac7 100644
+--- a/SWFModernRuntime/src/rendering/render_webgpu.c
++++ b/SWFModernRuntime/src/rendering/render_webgpu.c
+@@ -260,8 +260,11 @@ EM_JS(void, swf_render_stats, (double wb_calls, double wb_bytes, double draws, d
+ "    let p = out.position;\n" \
+ "    let d = vec2f((p.x / p.w * 0.5 + 0.5) * hq_wh.x, (0.5 - p.y / p.w * 0.5) * hq_wh.y);\n" \
+ "    var q = d;\n" \
+-"    if (all(fract(pos.xy) == vec2f(0.0))) { q = floor(d * 4.0 + 0.5) * 0.25; }\n" \
+-"    q.y += 0.05078125;\n" \
++"    if ((in.style.x & 0x80000u) != 0u) { q = floor(d + 0.5); }\n" \
++"    else {\n" \
++"      if (all(fract(pos.xy) == vec2f(0.0))) { q = floor(d * 4.0 + 0.5) * 0.25; }\n" \
++"      q.y += 0.05078125;\n" \
++"    }\n" \
+ "    out.position = vec4f((q.x / hq_wh.x * 2.0 - 1.0) * p.w, (1.0 - q.y / hq_wh.y * 2.0) * p.w, p.z, p.w);\n" \
+ "    let hq_m = stage_transform.matrix * transform;\n" \
+ "    let det = hq_m[0].x * hq_m[1].y - hq_m[1].x * hq_m[0].y;\n" \
+@@ -277,6 +280,32 @@ EM_JS(void, swf_render_stats, (double wb_calls, double wb_bytes, double draws, d
+ #define LOWQ_PAINT_POS "hq_grad"
+ #define LOWQ_BMP_POS "hq_paint"
+ #endif
++// s32 w4-high-raster: rects of the HIGH scan (hqs_*). Style bit 0x80000 = on
++// whole pixels already; bits 20 to 30 = coverage in 1/1024 (0 = full), carried
++// to the fragment stage in the upper half of v_cxform_id; fill type 1 = the
++// colour itself (RGBA8) in style.y.
++#if MSAA_SAMPLES != 1 && HIGH_SCAN
++#define HQS_VS "  if (out.v_style_type == 0x01u) { out.v_args = unpack4x8unorm(in.style.y); out.v_style_type = 0u; }\n" \
++"  out.v_cxform_id = cxform_id | (((in.style.x >> 20u) & 0xFFFu) << 16u);\n"
++#define HQS_CXFORM_ID "(in.v_cxform_id & 0xFFFFu)"
++// Flash cuts the average to a whole level, the blend unit rounds: the paint's
++// own share is cut here, which is exact over black and closer over the rest
++// (over the ROUNDED alpha: the target blends in 8 bits). Style bit 31 = the
++// target is a transparent layer: there the alpha is cut as well.
++// A dynamic bitmap (pools 8 and up) is premultiplied: all of it is scaled.
++#define HQS_FS "  let hq_cov = (in.v_cxform_id >> 16u) & 0x7FFu;\n" \
++"  if (hq_cov != 0u && color.a > 0.0) {\n" \
++"    let cov = f32(hq_cov) / 1024.0;\n" \
++"    if ((in.v_style_type & 0xF0u) == 0x40u && (in.v_style_id >> 16u) >= 8u) { return color * cov; }\n" \
++"    let a = color.a * cov * 255.0;\n" \
++"    let hq_a = max(select(round(a), floor(a + 0.01), in.v_cxform_id >= 0x8000000u), 1.0);\n" \
++"    color = vec4f(floor(color.rgb * a + 0.01) / hq_a, hq_a / 255.0);\n" \
++"  }\n"
++#else
++#define HQS_VS "  out.v_cxform_id = cxform_id;\n"
++#define HQS_CXFORM_ID "in.v_cxform_id"
++#define HQS_FS ""
++#endif
+ // Reflect / repeat gradients: Flash uses the gradient matrix's translation
+ // scaled by 255/256 (shape-local; the law fits every spread cell of the probe
+ // pixel-exact, from 0.03 to 40 ramp entries, and gradients/gradients' reflect
+@@ -660,7 +689,7 @@ BITMAP_OBJ_VS
+ "  } else {\n"
+ "    out.v_args = vec4f(0.0);\n"
+ "  }\n"
+-"  out.v_cxform_id = cxform_id;\n"
++HQS_VS
+ "  return out;\n"
+ "}\n";
+ 
+@@ -977,7 +1006,8 @@ HQ_CLAMP_FS
+ "  // without the guard that column masked at 25 percent instead of 0.\n"
+ BITMAP_OBJ_BLACK_FS
+ "  if ((in.v_style_type & 0xF0u) == 0x40u && color.a <= 0.0) { return color; }\n"
+-"  color = apply_cxform(color, in.v_cxform_id);\n"
++"  color = apply_cxform(color, " HQS_CXFORM_ID ");\n"
++HQS_FS
+ LOWQ_LOST_FS
+ LOWQ_PREMUL_FS
+ BITMAP_OBJ_OUT
+@@ -2991,7 +3021,13 @@ static void create_buffers_and_upload(WebGPURenderContext* ctx)
+ 	// blanked every field below it). Cost: the dynamic vertex staging mirror and
+ 	// its GPU region grow 0.5 MB -> 4 MB, the colour region 16 KB -> 64 KB.
+ 	#define MAX_DYNAMIC_RECTS 4096      // max color slots for dynamic rendering
++	// The HIGH scan (hqs_*) draws one rect per edge pixel: from_shumway/acid/
++	// acid-shapes needs 1.1 M vertices.
++#if MSAA_SAMPLES != 1 && HIGH_SCAN
++	#define MAX_DYNAMIC_VERTICES 2097152
++#else
+ 	#define MAX_DYNAMIC_VERTICES 262144 // max vertices for dynamic rendering
++#endif
+ 	{
+ 		u32 orig_verts = (u32)(ctx->shape_data_size / (4 * sizeof(u32)));
+ 		size_t extra_bytes = (size_t)MAX_DYNAMIC_VERTICES * 4 * sizeof(u32);
+@@ -5152,7 +5188,6 @@ const float* render_webgpu_stroke_snap(WebGPURenderContext* ctx, const StrokeSna
+ 	return out;
+ }
+ 
+-#if MSAA_SAMPLES == 1
+ // ---------------------------------------------------------------------------
+ // lowq_scan — Flash Player 32's quality=LOW fill rasteriser, scan-converted
+ // on the CPU (s31 w3-low-residues). It is the HIGH rasteriser (LOWQ_VS_POSITION,
+@@ -5365,6 +5400,52 @@ static int lqs_cmp(const void* a, const void* b)
+ 	return p->x < q->x ? -1 : p->x > q->x;
+ }
+ 
++// Sorts the crossings by row, then x; equal ones keep their order.
++static int lqs_sort(void)
++{
++	static LowqCross* tmp = NULL; static size_t tmp_cap = 0;
++	static u32* at = NULL; static size_t at_cap = 0;
++	const size_t n = lqs_cross_n;
++	int lo = lqs_cross[0].r, hi = lo;
++	for (size_t i = 1; i < n; i++)
++	{
++		if (lqs_cross[i].r < lo) lo = lqs_cross[i].r;
++		if (lqs_cross[i].r > hi) hi = lqs_cross[i].r;
++	}
++	const size_t rows = (size_t) (hi - lo) + 1;
++	if (rows > 4 * n + 1024) { qsort(lqs_cross, n, sizeof(LowqCross), lqs_cmp); return 1; }
++	if (n > tmp_cap)
++	{
++		LowqCross* p = (LowqCross*) realloc(tmp, lqs_cross_cap * sizeof(LowqCross));
++		if (p == NULL) return 0;
++		tmp = p; tmp_cap = lqs_cross_cap;
++	}
++	if (rows + 1 > at_cap)
++	{
++		u32* p = (u32*) realloc(at, 2 * (rows + 1) * sizeof(u32));
++		if (p == NULL) return 0;
++		at = p; at_cap = 2 * (rows + 1);
++	}
++	memset(at, 0, (rows + 1) * sizeof(u32));
++	for (size_t i = 0; i < n; i++) at[lqs_cross[i].r - lo + 1]++;
++	for (size_t r = 0; r < rows; r++) at[r + 1] += at[r];
++	for (size_t i = 0; i < n; i++)
++	{
++		const LowqCross c = lqs_cross[i];
++		tmp[at[c.r - lo]++] = c;   // at[r] becomes the end of row r
++	}
++	for (size_t r = 0; r < rows; r++)
++		for (u32 b = r ? at[r - 1] : 0, i = b + 1; i < at[r]; i++)
++		{
++			const LowqCross c = tmp[i];
++			u32 j = i;
++			for (; j > b && tmp[j - 1].x > c.x; j--) tmp[j] = tmp[j - 1];
++			tmp[j] = c;
++		}
++	memcpy(lqs_cross, tmp, n * sizeof(LowqCross));
++	return 1;
++}
++
+ // Crossings -> rects, appended to lqs_span; a span equal to one of the row
+ // above extends that rect. 0 = the outline is open (or out of memory).
+ static int lqs_fill(int nonzero)
+@@ -5372,7 +5453,7 @@ static int lqs_fill(int nonzero)
+ 	const size_t first = lqs_span_n;
+ 	if (lqs_fail) return 0;
+ 	if (lqs_cross_n == 0) return 1;
+-	qsort(lqs_cross, lqs_cross_n, sizeof(LowqCross), lqs_cmp);
++	if (!lqs_sort()) return 0;
+ 	if (first + lqs_cross_n > lqs_span_cap)
+ 	{
+ 		const size_t cap = (first + lqs_cross_n) * 2;
+@@ -5997,6 +6078,9 @@ static int lqs_stroke(const float (*path)[3], u32 n, double x0, double y0, int W
+ static int stroke_device_affine(const WebGPURenderContext* ctx, u32 transform_id,
+                                 double k[7], double* out_scale);
+ 
++// The drawing-API path the next draw holds (render_webgpu_lowq_*_path).
++static struct { const float (*path)[3]; u32 n, vertex_count, flags, style; int stroke, nonzero; double decl; } g_lowq_next;
++
+ // A uniform perspective divisor (AVM2 z without a tilt), which
+ // stroke_device_affine does not carry: leave those triangles alone.
+ static int lowq_scan_divided(u32 transform_id)
+@@ -6005,6 +6089,7 @@ static int lowq_scan_divided(u32 transform_id)
+ 	return w != 1.0f && w != 0.0f;
+ }
+ 
++#if MSAA_SAMPLES == 1
+ // Takes the blit snap of a cached / filtered entry (tag.c cab_tie_exempt) off
+ // the translation of k: Flash rounds the path points where they were BEFORE the
+ // snap (visual/cache_as_bitmap/scroll_rect: a stroke centre at 329, not at the
+@@ -6138,6 +6223,7 @@ static int lowq_scan_on(void)
+ 	return on;
+ }
+ 
++#endif
+ // Device width of timeline stroke run r in px (as hairline_restage).
+ static double lowq_scan_run_width(u32 r, const double k[7], double scale)
+ {
+@@ -6152,6 +6238,7 @@ static double lowq_scan_run_width(u32 r, const double k[7], double scale)
+ 	return (double) hairline_runs[r][3] * s / 20.0;
+ }
+ 
++#if MSAA_SAMPLES == 1
+ static int lowq_scan_stroke_on(void)
+ {
+ 	static int on = -1;
+@@ -6270,8 +6357,6 @@ static void lowq_scan_restage(WebGPURenderContext* ctx, size_t offset, size_t* s
+ #endif
+ }
+ 
+-// The drawing-API path the next draw holds (render_webgpu_lowq_*_path).
+-static struct { const float (*path)[3]; u32 n, vertex_count, flags, style; int stroke, nonzero; double decl; } g_lowq_next;
+ 
+ // "Advanced" (FlashType) text at LOW. Flash does not alias it: each pixel gets a
+ // level from the distance d (device px, inside > 0) between its centre and the
+@@ -6660,24 +6745,780 @@ int render_webgpu_lowq_draw_run(u32 vert, u32* run_n, const double w[6], int W,
+ }
+ #endif
+ 
++#if MSAA_SAMPLES != 1
++// ---------------------------------------------------------------------------
++// hqs — Flash Player 32's quality=HIGH fill rasteriser (s32 w4-high-raster).
++// HIGH is the LOW rasteriser (lowq_scan) on a grid 4 times finer in x and y;
++// the colour of a pixel is the average of its 4 x 4 sub-pixels, cut to a whole
++// level. So the path points, the crossings and the stroke pen all round to 1/4
++// px, ties to even (avm2/graphics_draw_triangles, Flash golden: 0 channels off;
++// exact crossings: 19).
++// Inside one shape every sub-pixel belongs to ONE fill or stroke, the topmost,
++// and the colours are averaged. Blending the coverages one after another lets
++// the background through a shared edge (the same golden: 163 channels off).
++// hqs_compose therefore takes the spans of all items of a shape together. It
++// emits one pixel-aligned rect per run of pixels of the same mixture:
++//   - one item only: its own paint x coverage / 16;
++//   - opaque solid items: the averaged colour itself (fill type 1);
++//   - else one rect per item, its alpha set so that the later ones leave it
++//     its share.
++// Separate objects are blended by coverage, as everything else on the GPU is.
++// Bitmap quads, text and cached surfaces keep their own sampling.
++//
++// A stroke that Flash snaps to whole pixels (W != 0, see stroke_snap_centre)
++// and that has a horizontal or vertical segment keeps its triangles: those are
++// whole pixels already. So does everything lowq_scan refuses.
++//
++// HIGH_SCAN (stroke_snap.h) builds it in and gives the default: 1 where pictures
++// are graded (OFFSCREEN_RENDER), 0 in real-time builds. The environment variable
++// SWF_HIGH_SCAN then picks 0 = off, 1 = on, 2 = on, for speed.
++// The vertices of a shape are kept while nothing about it changes (hqs_kept).
++// At 2 a shape is scanned in a frame of its own, a whole number of px from the
++// stage's, so its vertices also survive a move by whole px. That loses two
++// details of lqs_bent: the 16 strips, and the float ties at absolute positions.
++// ---------------------------------------------------------------------------
++// Stroke style bit (renderer_lowq_stroke_path): Flash leaves a hole where this
++// thick stroke folds over. The scan's joins would close it (Flash Player 32,
++// regression/avm2_thick_curve_paint), so stroke_outline.h's triangles stay.
++#define HQS_HOLED 0x80u
++
++typedef struct { size_t a, b; u32 sx, sy; float A; u8 solid, breaks; } HqsItem;   // spans [a, b)
++typedef struct { int x0, y0, x1, y1; u32 item; } HqsSpan;       // y in sub-rows
++typedef struct { int x0, x1, y0; uint64_t pat[4]; } HqsRun;     // px
++
++static int hqs_on(void)
++{
++#if HIGH_SCAN
++	static int on = -1;
++	if (on < 0) on = lowq_scan_opt("SWF_HIGH_SCAN", HIGH_SCAN);
++	return on;
++#else
++	return 0;
++#endif
++}
++
++static u32 hqs_layer;      // style bit 31 of the rects: the target is a layer
++static int hqs_frame[2];   // mode 2: the shape's own frame, px
++
++static void* hqs_grow(void* p, size_t* cap, size_t need, size_t size)
++{
++	if (p != NULL && need <= *cap) return p;
++	size_t c = *cap ? *cap : 256;
++	while (c < need) c *= 2;
++	void* q = realloc(p, c * size);
++	if (q != NULL) *cap = c;
++	return q;
++}
++
++static u32* hqs_v = NULL;              // the shape's new vertices
++static size_t hqs_vn = 0, hqs_vcap = 0;
++static float* hqs_cx_alpha = NULL;     // per cxform slot: alpha of an opaque colour
++static size_t hqs_cx_cap = 0;
++
++static void hqs_note_cxform(u32 slot, const float* cx)
++{
++	const size_t had = hqs_cx_cap;
++	float* p = (float*) hqs_grow(hqs_cx_alpha, &hqs_cx_cap, (size_t) slot + 1, sizeof(float));
++	if (p == NULL) return;
++	for (size_t i = had; i < hqs_cx_cap; i++) p[i] = 1.0f;
++	hqs_cx_alpha = p;
++	p[slot] = cx[15] + cx[19];
++}
++
++static float hqs_cxform_alpha(const WebGPURenderContext* ctx, u32 slot)
++{
++	float a = 1.0f;
++	if (slot < hqs_cx_cap) a = hqs_cx_alpha[slot];
++	else if (ctx->cxform_data != NULL && ((size_t) slot + 1) * 80 <= ctx->cxform_data_size)
++	{
++		const float* c = (const float*) ctx->cxform_data + (size_t) slot * 20;
++		a = c[15] + c[19];
++	}
++	return a < 0.0f ? 0.0f : a > 1.0f ? 1.0f : a;
++}
++
++static const float* hqs_color(const WebGPURenderContext* ctx, u32 id)
++{
++	if (id >= ctx->dynamic_color_base)
++		return ctx->dyn_color_staging != NULL && id - ctx->dynamic_color_base < MAX_DYNAMIC_RECTS
++		       ? ctx->dyn_color_staging + (size_t) (id - ctx->dynamic_color_base) * 4 : NULL;
++	return ctx->color_data != NULL && ((size_t) id + 1) * 16 <= ctx->color_data_size
++	       ? (const float*) ctx->color_data + (size_t) id * 4 : NULL;
++}
++
++// Describes spans [a, b) painted with style (sx, sy).
++static u8 hqs_grad_clear[MAX_DYNAMIC_GRADIENTS];   // dynamic gradients that are not opaque
++
++static int hqs_ramp_clear(const u8* ramp)
++{
++	for (int i = 0; i < 256; i++) if (ramp[4 * i + 3] != 0xFF) return 1;
++	return 0;
++}
++
++// 1 = the gradient or bitmap of this style may let through what is below it.
++static int hqs_see_through(const WebGPURenderContext* ctx, u32 sx, u32 sy)
++{
++	static u8* known = NULL;   // static gradients: 0 = not looked at, 1 = opaque, 2 = not
++	const u32 id = sy & 0xFFFFu;
++	if ((sx & 0xF0u) != 0x10u) return 1;
++	if (id >= ctx->static_gradient_count)
++		return id - ctx->static_gradient_count >= MAX_DYNAMIC_GRADIENTS || hqs_grad_clear[id - ctx->static_gradient_count];
++	if (known == NULL && (known = (u8*) calloc(ctx->static_gradient_count, 1)) == NULL) return 1;
++	if (known[id] == 0) known[id] = (u8) (1 + hqs_ramp_clear((const u8*) ctx->gradient_data + (size_t) id * 1024));
++	return known[id] == 2;
++}
++
++static HqsItem hqs_item(const WebGPURenderContext* ctx, size_t a, size_t b, u32 sx, u32 sy, u32 cxform_id, int over)
++{
++	HqsItem e = { a, b, sx, sy, 1.0f, 0, 0 };
++	if ((sx & 0xFFu) == 0)
++	{
++		const float* c = hqs_color(ctx, sy & 0xFFFFu);
++		if (c != NULL) { e.A = c[3]; e.solid = 1; }
++	}
++	e.A *= hqs_cxform_alpha(ctx, cxform_id);
++	// Translucent paint over the same shape's earlier fills: blend, not replace.
++	e.breaks = over && (e.A < 0.999f || (!e.solid && hqs_see_through(ctx, sx, sy)));
++	return e;
++}
++
++static double hqs_inv[6];   // px -> local twips of the shape being composed
++static void hqs_set_inverse(const double k[7])
++{
++	const double det = k[0] * k[4] - k[1] * k[3];
++	hqs_inv[0] = k[4] / det; hqs_inv[1] = -k[1] / det;
++	hqs_inv[2] = -k[3] / det; hqs_inv[3] = k[0] / det;
++	hqs_inv[4] = k[2]; hqs_inv[5] = k[5];
++}
++
++static int hqs_rect(int x0, int y0, int x1, int y1, u32 sx, u32 sy)
++{
++	u32* v = (u32*) hqs_grow(hqs_v, &hqs_vcap, hqs_vn + 6, 4 * sizeof(u32));
++	if (v == NULL) return 0;
++	hqs_v = v;
++	v += hqs_vn * 4;
++	union { float f; u32 u; } p[4][2];
++	for (int c = 0; c < 4; c++)
++	{
++		const double X = ((c & 1) ? x1 : x0) - hqs_inv[4], Y = ((c & 2) ? y1 : y0) - hqs_inv[5];
++		p[c][0].f = (float) (hqs_inv[0] * X + hqs_inv[1] * Y);
++		p[c][1].f = (float) (hqs_inv[2] * X + hqs_inv[3] * Y);
++	}
++	static const u8 at[6] = { 0, 1, 3, 0, 3, 2 };
++	for (int j = 0; j < 6; j++, v += 4)
++	{
++		v[0] = p[at[j]][0].u; v[1] = p[at[j]][1].u; v[2] = sx; v[3] = sy;
++	}
++	hqs_vn += 6;
++	return 1;
++}
++
++// Paints one run [y0, y1) of pixels whose sub-pixels belong to pat (item + 1).
++static int hqs_paint_run(const WebGPURenderContext* ctx, const HqsItem* it, const HqsRun* r, int y1)
++{
++	u32 own[16], n[16];
++	int m = 0, all = 0, mix = 1;
++	for (int j = 0; j < 16; j++)
++	{
++		const u32 o = (u32) (r->pat[j >> 2] >> (16 * (j & 3))) & 0xFFFFu;
++		if (o == 0) continue;
++		int q = 0;
++		while (q < m && own[q] != o) q++;
++		if (q == m) { own[m] = o; n[m++] = 0; }
++		n[q]++;
++		all++;
++	}
++	for (int q = 0; q < m; q++) mix &= it[own[q] - 1].solid && it[own[q] - 1].A > 0.999f;
++	if (m > 1 && mix)
++	{
++		u32 rgba = 0xFF000000u;
++		for (int c = 0; c < 3; c++)
++		{
++			u32 sum = 0;
++			for (int q = 0; q < m; q++)
++				sum += n[q] * (u32) (hqs_color(ctx, it[own[q] - 1].sy & 0xFFFFu)[c] * 255.0f + 0.5f);
++			rgba |= (sum / (u32) all) << (8 * c);
++		}
++		return hqs_rect(r->x0, r->y0, r->x1, y1, 0x80001u | hqs_layer | (all < 16 ? (u32) all * 64u << 20 : 0u), rgba);
++	}
++	// In item order; the last one is on top.
++	for (int a = 1; a < m; a++)
++		for (int b = a; b > 0 && own[b] < own[b - 1]; b--)
++		{
++			u32 t = own[b]; own[b] = own[b - 1]; own[b - 1] = t;
++			t = n[b]; n[b] = n[b - 1]; n[b - 1] = t;
++		}
++	for (int q = 0; q < m; q++)
++	{
++		const HqsItem* e = &it[own[q] - 1];
++		double left = 16.0;
++		for (int p = q + 1; p < m; p++) left -= (double) it[own[p] - 1].A * n[p];
++		const u32 cov = (u32) (1024.0 * n[q] / left + 0.5);
++		if (!hqs_rect(r->x0, r->y0, r->x1, y1, (e->sx & 0xFFFFFu) | 0x80000u | hqs_layer | (cov < 1024 ? cov << 20 : 0u), e->sy)) return 0;
++	}
++	return 1;
++}
++
++static int hqs_span_cmp(const void* a, const void* b)
++{
++	const HqsSpan* p = (const HqsSpan*) a;
++	const HqsSpan* q = (const HqsSpan*) b;
++	if (p->y0 != q->y0) return p->y0 < q->y0 ? -1 : 1;
++	return p->item < q->item ? -1 : p->item > q->item;
++}
++
++// Composes items [0, m), whose spans are in lqs_span (sub-pixel units), and
++// appends the rects to hqs_v. 0 = out of memory.
++static int hqs_compose(const WebGPURenderContext* ctx, const HqsItem* it, u32 m)
++{
++	static HqsSpan* sp = NULL; static size_t sp_cap = 0;
++	static u32* act = NULL; static size_t act_cap = 0;
++	static int* bp = NULL; static size_t bp_cap = 0;
++	static uint64_t* bit = NULL; static size_t bit_cap = 0;   // columns where a cell begins or ends
++	static int* rank = NULL; static size_t rank_cap = 0;      // breakpoints before each word
++	static u16* own = NULL; static size_t own_cap = 0;
++	static HqsRun* run = NULL; static size_t run_cap = 0;
++	size_t n = 0;
++	int xl = 0x7FFFFFFF, xr = -0x7FFFFFFF;
++	for (u32 i = 0; i < m; i++) n += it[i].b - it[i].a;
++	if (n == 0) return 1;
++	if (m > 0xFFFE) return 0;
++	#define HQS_GROW(p, cap, need) do { void* q_ = hqs_grow(p, &cap, need, sizeof(*p)); if (q_ == NULL) return 0; p = q_; } while (0)
++	HQS_GROW(sp, sp_cap, n);
++	HQS_GROW(act, act_cap, n);
++	n = 0;
++	for (u32 i = 0; i < m; i++)
++		for (size_t s = it[i].a; s < it[i].b; s++)
++		{
++			const HqsSpan v = { lqs_span[s].x0, lqs_span[s].y0, lqs_span[s].x1, lqs_span[s].y1, i };
++			if (v.x0 < xl) xl = v.x0;
++			if (v.x1 > xr) xr = v.x1;
++			sp[n++] = v;
++		}
++	xl >>= 2;
++	const size_t words = (size_t) ((xr >> 2) + 1 - xl) / 64 + 1;
++	HQS_GROW(bit, bit_cap, words);
++	HQS_GROW(rank, rank_cap, words);
++	memset(bit, 0, words * sizeof(uint64_t));
++	if (m > 1) qsort(sp, n, sizeof(HqsSpan), hqs_span_cmp);
++	size_t next = 0, na = 0;
++	size_t ra = 0, rn = 0;   // open runs run[ra .. ra + rn)
++	int y = 0;
++	while (next < n || na != 0)
++	{
++		if (na == 0)
++		{
++			for (size_t i = 0; i < rn; i++) if (!hqs_paint_run(ctx, it, &run[ra + i], y)) return 0;
++			rn = 0;
++			y = sp[next].y0 >> 2;
++		}
++		// Active spans, in item order.
++		while (next < n && sp[next].y0 < 4 * y + 4)
++		{
++			size_t i = na++;
++			for (; i > 0 && sp[act[i - 1]].item > sp[next].item; i--) act[i] = act[i - 1];
++			act[i] = (u32) next++;
++		}
++		int step = next < n ? (sp[next].y0 >> 2) - y : 0x7FFFFFFF;
++		for (size_t i = 0; i < na; i++)
++		{
++			const HqsSpan* s = &sp[act[i]];
++			if (s->y0 > 4 * y || s->y1 < 4 * y + 4) step = 1;
++			else if ((s->y1 >> 2) - y < step) step = (s->y1 >> 2) - y;
++			const int c[4] = { (s->x0 >> 2) - xl, ((s->x0 + 3) >> 2) - xl, (s->x1 >> 2) - xl, ((s->x1 + 3) >> 2) - xl };
++			for (int j = 0; j < 4; j++) bit[c[j] >> 6] |= 1ull << (c[j] & 63);
++		}
++		size_t nb = 0;
++		HQS_GROW(bp, bp_cap, 4 * na);
++		for (size_t w = 0; w < words; w++)
++		{
++			rank[w] = (int) nb;
++			for (uint64_t v = bit[w]; v != 0; v &= v - 1) bp[nb++] = xl + (int) (64 * w) + __builtin_ctzll(v);
++		}
++		// Who owns the sub-pixels: 16 per cell [bp[c], bp[c + 1]).
++		HQS_GROW(own, own_cap, 16 * nb);
++		memset(own, 0, 16 * nb * sizeof(u16));
++		for (size_t i = 0; i < na; i++)
++		{
++			const HqsSpan* s = &sp[act[i]];
++			const int b0 = (s->x0 >> 2) - xl;
++			const size_t lo = (size_t) rank[b0 >> 6] + (size_t) __builtin_popcountll(bit[b0 >> 6] & ((1ull << (b0 & 63)) - 1));
++			for (size_t c = lo; c + 1 < nb && bp[c] * 4 < s->x1; c++)
++			{
++				const int q0 = bp[c] * 4 < s->x0 ? s->x0 & 3 : 0;
++				const int q1 = bp[c + 1] * 4 > s->x1 && bp[c + 1] - bp[c] == 1 ? s->x1 & 3 : 4;
++				for (int j = 0; j < 4; j++)
++					if (4 * y + j >= s->y0 && 4 * y + j < s->y1)
++						for (int q = q0; q < q1; q++) own[16 * c + 4 * j + q] = (u16) (s->item + 1);
++			}
++		}
++		memset(bit, 0, words * sizeof(uint64_t));
++		// Runs of this row; one that repeats the run above extends it.
++		const size_t rb = ra + rn;
++		HQS_GROW(run, run_cap, rb + nb);
++		size_t nr = 0, p = 0;
++		for (size_t c = 0; c + 1 < nb;)
++		{
++			HqsRun r;
++			memcpy(r.pat, own + 16 * c, sizeof(r.pat));
++			r.x0 = bp[c];
++			size_t e = c + 1;
++			while (e + 1 < nb && memcmp(own + 16 * e, r.pat, sizeof(r.pat)) == 0) e++;
++			r.x1 = bp[e];
++			c = e;
++			if ((r.pat[0] | r.pat[1] | r.pat[2] | r.pat[3]) == 0) continue;
++			r.y0 = y;
++			while (p < rn && run[ra + p].x0 < r.x0)
++				if (!hqs_paint_run(ctx, it, &run[ra + p++], y)) return 0;
++			if (p < rn && run[ra + p].x0 == r.x0)
++			{
++				if (run[ra + p].x1 == r.x1 && memcmp(run[ra + p].pat, r.pat, sizeof(r.pat)) == 0) r.y0 = run[ra + p].y0;
++				else if (!hqs_paint_run(ctx, it, &run[ra + p], y)) return 0;
++				p++;
++			}
++			run[rb + nr++] = r;
++		}
++		while (p < rn) if (!hqs_paint_run(ctx, it, &run[ra + p++], y)) return 0;
++		memmove(run, run + rb, nr * sizeof(HqsRun));
++		ra = 0; rn = nr;
++		y += step;
++		size_t left = 0;
++		for (size_t i = 0; i < na; i++) if (sp[act[i]].y1 > 4 * y) act[left++] = act[i];
++		na = left;
++	}
++	for (size_t i = 0; i < rn; i++) if (!hqs_paint_run(ctx, it, &run[ra + i], y)) return 0;
++	#undef HQS_GROW
++	return 1;
++}
++
++// Composes the items group by group: a translucent stroke starts a new one.
++static int hqs_compose_all(const WebGPURenderContext* ctx, const HqsItem* it, u32 m, const double k[7])
++{
++	u32 a = 0;
++	hqs_set_inverse(k);
++	for (u32 i = 1; i <= m; i++)
++		if (i == m || it[i].breaks)
++		{
++			if (!hqs_compose(ctx, it + a, i - a)) return 0;
++			a = i;
++		}
++	return 1;
++}
++
++// The device affine of a slot: kd as drawn (px), k on the 4 x 4 grid.
++static int hqs_affine(const WebGPURenderContext* ctx, u32 transform_id, double kd[7], double k[7], double* scale)
++{
++	if (!stroke_device_affine(ctx, transform_id, kd, scale) || lowq_scan_divided(transform_id)) return 0;
++	if (!(fabs(kd[0] * kd[4] - kd[1] * kd[3]) > 1e-12)) return 0;
++	hqs_frame[0] = hqs_frame[1] = 0;
++	if (hqs_on() == 2 && fabs(kd[2]) < 1.0e6 && fabs(kd[5]) < 1.0e6)
++	{
++		kd[2] = floor(kd[2] * 1024.0 + 0.5) / 1024.0;
++		kd[5] = floor(kd[5] * 1024.0 + 0.5) / 1024.0;
++		kd[2] -= hqs_frame[0] = (int) floor(kd[2]);
++		kd[5] -= hqs_frame[1] = (int) floor(kd[5]);
++	}
++	for (int i = 0; i < 6; i++) k[i] = 4.0 * kd[i];
++	k[6] = kd[6];
++	lqs_stage_o[0] = 2.0 * (double) ctx->width * (1.0 + (double) hairline_stage[12]);
++	lqs_stage_o[1] = 2.0 * (double) ctx->height * (1.0 - (double) hairline_stage[13]);
++	return 1;
++}
++
++static void hqs_begin(const WebGPURenderContext* ctx)
++{
++	lqs_cross_n = 0;
++	lqs_fail = 0;
++	lqs_x0 = -4 * (int) ctx->width; lqs_x1 = 8 * (int) ctx->width;
++	lqs_y0 = -4 * (int) ctx->height; lqs_y1 = 8 * (int) ctx->height;
++	lqs_strip = 4 * (int) ctx->height / 16;
++	if (hqs_on() == 2)
++	{
++		lqs_x0 = lqs_y0 = -16384; lqs_x1 = lqs_y1 = 16384;
++		lqs_strip = 0;
++	}
++}
++
++// --- Cache of scanned shapes, by a hash of all that goes into the vertices.
++typedef struct { uint64_t key[2]; u32* v; size_t n; u8 bad; } HqsKept;   // bad = not scannable
++#define HQS_KEPT_SLOTS 4096
++#define HQS_KEPT_MAX (48u << 20)   // bytes; then the cache starts again
++static HqsKept hqs_kept[HQS_KEPT_SLOTS];
++static size_t hqs_kept_bytes = 0;
++
++static void hqs_hash(uint64_t h[2], const void* data, size_t n)
++{
++	const u32* p = (const u32*) data;
++	for (size_t i = 0; i < n / 4; i++)
++	{
++		h[0] = (h[0] ^ p[i]) * 0x9E3779B97F4A7C15ull; h[0] ^= h[0] >> 32;
++		h[1] = (h[1] + p[i]) * 0xC2B2AE3D27D4EB4Full; h[1] ^= h[1] >> 29;
++	}
++}
++
++static void hqs_hash_place(uint64_t h[2], const double kd[7], u32 cxform_id, const WebGPURenderContext* ctx)
++{
++	const float a = hqs_cxform_alpha(ctx, cxform_id);
++	hqs_layer = ctx->offscreen_depth > 0 ? 0x80000000u : 0u;
++	hqs_hash(h, &hqs_layer, sizeof(hqs_layer));
++	hqs_hash(h, kd, 7 * sizeof(double));
++	hqs_hash(h, lqs_stage_o, sizeof(lqs_stage_o));
++	hqs_hash(h, &a, sizeof(a));
++}
++
++static HqsKept* hqs_find(const uint64_t h[2])
++{
++	HqsKept* e = &hqs_kept[(h[0] ^ h[1]) & (HQS_KEPT_SLOTS - 1)];
++	return e->key[0] == h[0] && e->key[1] == h[1] ? e : NULL;
++}
++
++static void hqs_keep(const uint64_t h[2], const u32* v, size_t n, int bad)
++{
++	const size_t bytes = n * 16;
++	if (hqs_kept_bytes + bytes > HQS_KEPT_MAX)
++	{
++		for (int i = 0; i < HQS_KEPT_SLOTS; i++) free(hqs_kept[i].v);
++		memset(hqs_kept, 0, sizeof(hqs_kept));
++		hqs_kept_bytes = 0;
++		if (bytes > HQS_KEPT_MAX) return;
++	}
++	HqsKept* e = &hqs_kept[(h[0] ^ h[1]) & (HQS_KEPT_SLOTS - 1)];
++	hqs_kept_bytes -= e->n * 16;
++	free(e->v);
++	memset(e, 0, sizeof(*e));
++	if (n != 0)
++	{
++		e->v = (u32*) malloc(bytes);
++		if (e->v == NULL) return;
++		memcpy(e->v, v, bytes);
++	}
++	e->n = n;
++	e->bad = (u8) bad;
++	e->key[0] = h[0]; e->key[1] = h[1];
++	hqs_kept_bytes += bytes;
++}
++
++// Has the path a segment that is horizontal or vertical on the screen? (The
++// matrix keeps the axes; see the snap rule in stroke_snap_centre.)
++static int hqs_axis_segment(const float (*path)[3], u32 n, float x, float y)
++{
++	for (u32 i = 0; i < n; i++)
++	{
++		const float c = path[i][0];
++		if (c == 3.0f) continue;
++		if (c != 2.0f && c != 4.0f && c != 5.0f) break;
++		if (c == 2.0f && (path[i][1] == x) != (path[i][2] == y)) return 1;
++		x = path[i][1]; y = path[i][2];
++	}
++	return 0;
++}
++
++// Scans a stroke of w_px device px into lqs_span; 0 = keep the triangles.
++static int hqs_stroke(const WebGPURenderContext* ctx, const float (*path)[3], u32 n, double x0, double y0,
++                      double w_px, int hinted, u32 style, const double k[7])
++{
++	if (style & HQS_HOLED) return 0;
++	const int u = (int) floor(4.0 * w_px + 0.5);
++	int W = 0;
++	if (hinted) W = u / 4 < 1 ? 1 : u / 4;
++	else if (u <= 4) W = 1;
++	else if (u == 8) W = 2;
++	else if (u == 12) W = 3;
++	if (W != 0)
++	{
++		const double ax = fabs(k[0]) + fabs(k[1]), ay = fabs(k[3]) + fabs(k[4]);
++		const int axis = (fabs(k[1]) <= 1e-6 * ax && fabs(k[3]) <= 1e-6 * ay)
++		              || (fabs(k[0]) <= 1e-6 * ax && fabs(k[4]) <= 1e-6 * ay);
++		if (axis && hqs_axis_segment(path, n, (float) x0, (float) y0)) return 0;
++	}
++	int pen = W ? 4 * W : 2 * (u / 2);
++	if (pen < 4) pen = 4;
++	hqs_begin(ctx);
++	return lqs_stroke(path, n, x0, y0, pen, style & ~LQS_FULL_JOIN, k) && lqs_fill(1);
++}
++
++// Stages n vertices; 0 = no room.
++static int hqs_stage(WebGPURenderContext* ctx, const u32* v, size_t n, size_t* offset)
++{
++	if (ctx->dynamic_vertex_used + n > MAX_DYNAMIC_VERTICES) return 0;
++	const u32 base = ctx->dynamic_vertex_base + ctx->dynamic_vertex_used;
++	if (n != 0) stage_dyn_verts(ctx, base, v, (u32) n);
++	ctx->dynamic_vertex_used += (u32) n;
++	*offset = base;
++	return 1;
++}
++
++static HqsItem* hqs_items = NULL;
++static size_t hqs_item_cap = 0;
++
++// render_webgpu_draw_shape's pass for a TIMELINE draw: as lowq_scan_restage,
++// but the runs between two unscanned pieces are composed together.
++static void hqs_restage(WebGPURenderContext* ctx, size_t offset, size_t* num_verts,
++                        size_t* src, u32 transform_id, u32 cxform_id)
++{
++	*src = offset;
++#if !defined(DYNAMIC_HOST) && HIGH_SCAN
++	if (&fill_run_count == NULL || fill_run_data == NULL || path_data == NULL) return;
++	const size_t nv = *num_verts, end = offset + nv;
++	u32 f0 = 0, hi = fill_run_count;
++	while (f0 < hi)
++	{
++		const u32 mid = f0 + (hi - f0) / 2;
++		if (fill_run_data[mid][0] < offset) f0 = mid + 1;
++		else hi = mid;
++	}
++	u32 f1 = f0;
++	while (f1 < fill_run_count && fill_run_data[f1][0] + fill_run_data[f1][1] <= end) f1++;
++	u32 s0 = 0, s1 = 0;
++	if (hairline_run_n != 0 && stroke_path_data != NULL)
++	{
++		hi = hairline_run_n;
++		while (s0 < hi)
++		{
++			const u32 mid = s0 + (hi - s0) / 2;
++			if (hairline_runs[mid][0] < offset) s0 = mid + 1;
++			else hi = mid;
++		}
++		s1 = s0;
++		while (s1 < hairline_run_n && hairline_runs[s1][0] + hairline_runs[s1][1] <= end) s1++;
++	}
++	if (f1 == f0 && s1 == s0) return;
++	double kd[7], k[7], scale = 0.0;
++	if (!hqs_affine(ctx, transform_id, kd, k, &scale)) return;
++	uint64_t h[2] = { 1, 2 };
++	const u32 range[2] = { (u32) offset, (u32) nv };
++	hqs_hash(h, range, sizeof(range));
++	hqs_hash_place(h, kd, cxform_id, ctx);
++	const HqsKept* kept = hqs_find(h);
++	if (kept != NULL)
++	{
++		if (!kept->bad && hqs_stage(ctx, kept->v, kept->n, src)) *num_verts = kept->n;
++		return;
++	}
++	// Pieces that are not scanned come from the stroke pass's copy.
++	const u32 used = ctx->dynamic_vertex_used;
++	size_t copy = offset;
++	const u32* from = (const u32*) ctx->shape_data + offset * 4;
++	HqsItem* q = (HqsItem*) hqs_grow(hqs_items, &hqs_item_cap, (size_t) (f1 - f0) + (s1 - s0), sizeof(HqsItem));
++	if (q == NULL) return;
++	hqs_items = q;
++	hqs_vn = 0;
++	u32 m = 0, layer = 0;
++	int scanned = 0, done = 0;
++	lqs_span_n = 0;
++	size_t at = 0;   // vertices of the range dealt with
++	for (u32 f = f0, s = s0; !done;)
++	{
++		size_t vs = nv, vn = 0;
++		int ok = 0, over = 0;   // over = may cover earlier items
++		const size_t a = lqs_span_n;
++		if (f < f1 && (s >= s1 || fill_run_data[f][0] < hairline_runs[s][0]))
++		{
++			const u32* d = fill_run_data[f++];
++			over = m != 0 && d[4] >> 16 != layer;
++			layer = d[4] >> 16;
++			vs = d[0] - offset; vn = d[1];
++			hqs_begin(ctx);
++			ok = lqs_path((const float (*)[3]) path_data + d[2], d[3], (int) (d[4] >> 16), d[4] & 0xFFFFu, k) && lqs_fill((int) d[5]);
++		}
++		else if (s < s1)
++		{
++			const u32* d = stroke_path_data[s];
++			vs = hairline_runs[s][0] - offset; vn = hairline_runs[s][1];
++			union { float f; u32 u; } x, y;
++			x.u = d[2]; y.u = d[3];
++			ok = hqs_stroke(ctx, (const float (*)[3]) path_data + d[0], d[1], x.f, y.f, lowq_scan_run_width(s, kd, scale),
++			                hairline_run_flags != NULL && (hairline_run_flags[s] & 1u), d[4], k);
++			over = 1;
++			s++;
++		}
++		// A piece that is not scanned: what came before it is painted first.
++		if (vs > at || !ok)
++		{
++			if (!hqs_compose_all(ctx, hqs_items, m, kd)) break;
++			m = 0;
++			const size_t upto = ok ? vs : vs + vn;
++			if (over && !ok && copy == offset)
++			{
++				copy = hairline_restage(ctx, offset, nv, transform_id);
++				if (copy != offset)
++				{
++					if (ctx->dyn_vtx_staging == NULL) break;
++					from = ctx->dyn_vtx_staging + (copy - ctx->dynamic_vertex_base) * 4;
++				}
++			}
++			u32* v = (u32*) hqs_grow(hqs_v, &hqs_vcap, hqs_vn + (upto - at), 4 * sizeof(u32));
++			if (v == NULL) break;
++			hqs_v = v;
++			memcpy(v + hqs_vn * 4, from + at * 4, (upto - at) * 4 * sizeof(u32));
++			hqs_vn += upto - at;
++			at = upto;
++		}
++		if (ok)
++		{
++			hqs_items[m++] = hqs_item(ctx, a, lqs_span_n, from[vs * 4 + 2], from[vs * 4 + 3], cxform_id, over);
++			at = vs + vn;
++			scanned = 1;
++		}
++		done = vn == 0;
++	}
++	ctx->dynamic_vertex_used = used;   // the copy is in hqs_v now
++	if (!done) return;
++	hqs_keep(h, hqs_v, scanned ? hqs_vn : 0, !scanned);
++	if (scanned && hqs_stage(ctx, hqs_v, hqs_vn, src)) *num_verts = hqs_vn;
++#else
++	(void) ctx; (void) offset; (void) src; (void) num_verts; (void) transform_id; (void) cxform_id;
++#endif
++}
++
++// --- Drawing API: one draw per path. Between render_webgpu_hq_group(ctx, 1) and
++// (ctx, 0) the paths of one object wait, so that they are composed together;
++// hqs_flush paints them, before anything else is drawn. A path that was scanned
++// before is not scanned again unless the whole object has to be.
++typedef struct { const float (*path)[3]; u32 n, style; int stroke, nonzero, hinted; double w_px; u32 sx, sy; int done; } HqsPath;
++static struct { u32 m, transform_id, cxform_id; int open, defer; double kd[7], k[7]; uint64_t h[2]; } g_hqs;
++static HqsPath* hqs_paths = NULL;
++static size_t hqs_path_cap = 0;
++
++// Scans path i of the waiting object into hqs_items[i].
++static int hqs_scan_path(const WebGPURenderContext* ctx, u32 i)
++{
++	const HqsPath* p = &hqs_paths[i];
++	const size_t a = lqs_span_n;
++	if (p->stroke)
++	{
++		if (!hqs_stroke(ctx, p->path, p->n, p->path[0][1], p->path[0][2], p->w_px, p->hinted, p->style, g_hqs.k)) return 0;
++	}
++	else
++	{
++		hqs_begin(ctx);
++		if (!lqs_path(p->path, p->n, -1, 0, g_hqs.k) || !lqs_fill(p->nonzero)) return 0;
++	}
++	hqs_items[i] = hqs_item(ctx, a, lqs_span_n, p->sx, p->sy, g_hqs.cxform_id, 1);
++	hqs_paths[i].done = 1;
++	return 1;
++}
++
++static void filter_ext_note_draw(const WebGPURenderContext* ctx, size_t offset, size_t n, u32 transform_id);
++static void hqs_flush(WebGPURenderContext* ctx)
++{
++	if (g_hqs.m == 0) return;
++	const u32 m = g_hqs.m;
++	size_t offset = 0;
++	const u32* v = NULL;
++	size_t n = 0;
++	g_hqs.m = 0;
++	const HqsKept* kept = hqs_find(g_hqs.h);
++	if (kept != NULL) { v = kept->v; n = kept->n; }
++	else
++	{
++		for (u32 i = 0; i < m; i++)
++			if (!hqs_paths[i].done && !hqs_scan_path(ctx, i)) return;
++		hqs_vn = 0;
++		if (!hqs_compose_all(ctx, hqs_items, m, g_hqs.kd)) return;
++		hqs_keep(g_hqs.h, hqs_v, hqs_vn, 0);
++		v = hqs_v; n = hqs_vn;
++	}
++	if (n == 0 || !hqs_stage(ctx, v, n, &offset)) return;
++	filter_ext_note_draw(ctx, offset, n, g_hqs.transform_id);
++	wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, ctx->vertex_buffer,
++	                                     (uint64_t) offset * 16, (uint64_t) n * 16);
++	wgpuRenderPassEncoderDraw(ctx->render_pass, (u32) n, 1, 0, g_hqs.transform_id | (g_hqs.cxform_id << 16));
++}
++
++// Takes the soup at `offset` if the path handed over for it can be scanned.
++static int hqs_dynamic(WebGPURenderContext* ctx, size_t offset, size_t num_verts, u32 transform_id, u32 cxform_id)
++{
++	const float (*path)[3] = g_lowq_next.path;
++	g_lowq_next.path = NULL;
++	if (path == NULL || g_lowq_next.vertex_count != num_verts || g_lowq_next.n == 0 || path[0][0] != 5.0f) return 0;
++	if (ctx->dyn_vtx_staging == NULL || offset < ctx->dynamic_vertex_base || num_verts == 0) return 0;
++	const u32* from = ctx->dyn_vtx_staging + (offset - ctx->dynamic_vertex_base) * 4;
++	if (from[2] & 0x10000u) return 0;   // text
++	double kd[7], k[7], scale = 0.0;
++	if (!hqs_affine(ctx, transform_id, kd, k, &scale)) return 0;
++	if (g_hqs.m != 0 && (transform_id != g_hqs.transform_id || cxform_id != g_hqs.cxform_id)) hqs_flush(ctx);
++	HqsPath p = { path, g_lowq_next.n, g_lowq_next.style, g_lowq_next.stroke, g_lowq_next.nonzero,
++	              (g_lowq_next.flags & STROKE_FLAG_PIXEL_HINTING) != 0, 0.0, from[2], from[3], 0 };
++	if (p.stroke)
++	{
++		double s = scale;
++		const u32 f = g_lowq_next.flags & 6u;
++		if (f == 6u) s = kd[6];
++		else if (f == STROKE_FLAG_NO_VSCALE) s = stroke_noscale_axis(20.0 * (kd[0] + kd[1]));
++		else if (f == STROKE_FLAG_NO_HSCALE) s = stroke_noscale_axis(20.0 * (kd[3] + kd[4]));
++		p.w_px = g_lowq_next.decl * s / 20.0;
++	}
++	else p.style = p.hinted = 0;
++	const u32 m = g_hqs.m;
++	HqsItem* q = (HqsItem*) hqs_grow(hqs_items, &hqs_item_cap, (size_t) m + 1, sizeof(HqsItem));
++	if (q == NULL) return 0;
++	hqs_items = q;
++	HqsPath* r = (HqsPath*) hqs_grow(hqs_paths, &hqs_path_cap, (size_t) m + 1, sizeof(HqsPath));
++	if (r == NULL) return 0;
++	hqs_paths = r;
++	hqs_paths[m] = p;
++	if (m == 0)
++	{
++		lqs_span_n = 0;
++		g_hqs.h[0] = 3; g_hqs.h[1] = 4;
++		g_hqs.transform_id = transform_id;
++		g_hqs.cxform_id = cxform_id;
++		memcpy(g_hqs.kd, kd, sizeof(kd));
++		memcpy(g_hqs.k, k, sizeof(k));
++	}
++	uint64_t h[2] = { 5, 6 };
++	const u32 what[5] = { p.n, p.style, (u32) p.stroke, (u32) p.nonzero, (u32) p.hinted };
++	hqs_hash(h, what, sizeof(what));
++	hqs_hash(h, &p.w_px, sizeof(p.w_px));
++	hqs_hash(h, path, (size_t) p.n * sizeof(*path));
++	hqs_hash_place(h, kd, cxform_id, ctx);
++	const HqsKept* kept = hqs_find(h);
++	if (kept != NULL && kept->bad) return 0;
++	if (kept == NULL)
++	{
++		const int ok = hqs_scan_path(ctx, m);
++		hqs_keep(h, NULL, 0, !ok);
++		if (!ok) return 0;
++	}
++	const float* c = (p.sx & 0xFFu) == 0 ? hqs_color(ctx, p.sy & 0xFFFFu) : NULL;
++	const u32 clear = c == NULL && hqs_see_through(ctx, p.sx, p.sy);
++	hqs_hash(g_hqs.h, &clear, sizeof(clear));
++	hqs_hash(g_hqs.h, h, sizeof(h));
++	hqs_hash(g_hqs.h, &p.sx, sizeof(p.sx));
++	hqs_hash(g_hqs.h, &p.sy, sizeof(p.sy));
++	if (c != NULL) hqs_hash(g_hqs.h, c, 4 * sizeof(float));
++	g_hqs.m = m + 1;
++	// The soup itself is not drawn: give its room back.
++	if (offset + num_verts == ctx->dynamic_vertex_base + ctx->dynamic_vertex_used) ctx->dynamic_vertex_used -= (u32) num_verts;
++	return 1;
++}
++#endif
++
++void render_webgpu_hq_group(WebGPURenderContext* ctx, int open)
++{
++#if MSAA_SAMPLES != 1
++	if (!ctx->renderer_ok) return;
++	if (!open) hqs_flush(ctx);
++	g_hqs.open = open;
++#else
++	(void) ctx; (void) open;
++#endif
++}
++
+ void render_webgpu_lowq_fill_path(WebGPURenderContext* ctx, const float (*path)[3], u32 n, int nonzero, u32 vertex_count)
+ {
+ 	(void) ctx;
+-#if MSAA_SAMPLES == 1
+ 	g_lowq_next.path = n ? path : NULL;
+ 	g_lowq_next.n = n;
+ 	g_lowq_next.vertex_count = vertex_count;
+ 	g_lowq_next.stroke = 0;
+ 	g_lowq_next.nonzero = nonzero;
+-#else
+-	(void) path; (void) n; (void) nonzero; (void) vertex_count;
+-#endif
+ }
+ 
+ void render_webgpu_lowq_stroke_path(WebGPURenderContext* ctx, const float (*path)[3], u32 n, double decl_twips, u32 flags, u32 style, u32 vertex_count)
+ {
+ 	(void) ctx;
+-#if MSAA_SAMPLES == 1
+ 	g_lowq_next.path = n ? path : NULL;
+ 	g_lowq_next.n = n;
+ 	g_lowq_next.vertex_count = vertex_count;
+@@ -6685,9 +7526,6 @@ void render_webgpu_lowq_stroke_path(WebGPURenderContext* ctx, const float (*path
+ 	g_lowq_next.decl = decl_twips;
+ 	g_lowq_next.flags = flags;
+ 	g_lowq_next.style = style;
+-#else
+-	(void) path; (void) n; (void) decl_twips; (void) flags; (void) style; (void) vertex_count;
+-#endif
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -6848,6 +7686,18 @@ void render_webgpu_draw_shape(WebGPURenderContext* ctx, size_t offset,
+                               size_t num_verts, u32 transform_id, u32 cxform_id)
+ {
+ 	if (!ctx->renderer_ok) return;
++#if MSAA_SAMPLES != 1
++	const int defer = g_hqs.defer && g_hqs.open;
++	g_hqs.defer = 0;
++	if (g_lowq_next.path != NULL && hqs_on() && ctx->mask_capture_depth == 0
++	    && hqs_dynamic(ctx, offset, num_verts, transform_id, cxform_id))
++	{
++		if (!defer) hqs_flush(ctx);
++		return;
++	}
++	g_lowq_next.path = NULL;
++	hqs_flush(ctx);
++#endif
+ 	// Ruffle rasterises only a masker's fill geometry into the stencil.
+ 	num_verts = mask_stencil_vert_count(ctx, offset, num_verts);
+ 	// Timeline strokes thinner than one device pixel are re-expanded.
+@@ -6863,7 +7713,15 @@ void render_webgpu_draw_shape(WebGPURenderContext* ctx, size_t offset,
+ 		if (num_verts == 0) return;
+ 	}
+ #else
+-	offset = hairline_restage(ctx, offset, num_verts, transform_id);
++	{
++		const size_t range = offset;
++		if (hqs_on() && ctx->mask_capture_depth == 0)
++		{
++			hqs_restage(ctx, range, &num_verts, &offset, transform_id, cxform_id);
++			if (num_verts == 0) return;
++		}
++		if (offset == range) offset = hairline_restage(ctx, offset, num_verts, transform_id);
++	}
+ #endif
+ 	filter_ext_note_draw(ctx, offset, num_verts, transform_id);
+ 	// Set vertex buffer with byte offset
+@@ -7159,6 +8017,9 @@ static void restore_draw_pipeline(WebGPURenderContext* ctx)
+ //   * no mask — the plain premul pipeline, byte-for-byte the old behaviour.
+ static void bind_premul_pipeline(WebGPURenderContext* ctx)
+ {
++#if MSAA_SAMPLES != 1
++	hqs_flush(ctx);
++#endif
+ 	if (!ctx->renderer_ok || ctx->render_pass == NULL) return;
+ 	if (ctx->mask_capture_depth > 0)
+ 	{
+@@ -7252,6 +8113,9 @@ void render_webgpu_draw_tris(WebGPURenderContext* ctx,
+ 	free(verts);
+ 
+ 	// Issue draw call
++#if MSAA_SAMPLES != 1
++	g_hqs.defer = 1;
++#endif
+ 	render_webgpu_draw_shape(ctx, vert_base, vertex_count, transform_id, cxform_id);
+ }
+ 
+@@ -7313,6 +8177,9 @@ void render_webgpu_draw_gradient_tris(WebGPURenderContext* ctx,
+ 	u32 grad_id = ctx->static_gradient_count + ctx->dynamic_gradient_used;
+ 	ctx->dynamic_gradient_used++;
+ 
++#if MSAA_SAMPLES != 1
++	hqs_grad_clear[grad_id - ctx->static_gradient_count] = (u8) hqs_ramp_clear(gradient_ramp);
++#endif
+ 	// Upload gradient ramp to this texture row
+ 	{
+ 		WGPUTexelCopyTextureInfo dest = {0};
+@@ -7383,6 +8250,9 @@ void render_webgpu_draw_gradient_tris(WebGPURenderContext* ctx,
+ 	stage_dyn_verts(ctx, vert_base, verts, vertex_count);
+ 	free(verts);
+ 
++#if MSAA_SAMPLES != 1
++	g_hqs.defer = 1;
++#endif
+ 	render_webgpu_draw_shape(ctx, vert_base, vertex_count, transform_id, cxform_id);
+ }
+ 
+@@ -8404,6 +9274,9 @@ void render_webgpu_write_cxform(WebGPURenderContext* ctx,
+                                 u32 cxform_slot, const float cxform[20])
+ {
+ 	if (!ctx->renderer_ok) return;
++#if MSAA_SAMPLES != 1
++	hqs_note_cxform(cxform_slot, cxform);
++#endif
+ 	uint64_t offset = (uint64_t)cxform_slot * 20 * sizeof(float);
+ 	wgpuQueueWriteBuffer(ctx->queue, ctx->cxform_buffer, offset,
+ 	                     cxform, 20 * sizeof(float));
+diff --git a/SWFRecomp/include/swf.hpp b/SWFRecomp/include/swf.hpp
+index db0dc99c..13750988 100644
+--- a/SWFRecomp/include/swf.hpp
++++ b/SWFRecomp/include/swf.hpp
+@@ -302,8 +302,8 @@ namespace SWFRecomp
+ 		size_t current_stroke_run = 0;
+ 		// Timeline fill runs {vert_start, vert_count, path_start, path_count,
+ 		// layer << 16 | fill index, nonzero winding}: which path_data edges
+-		// bound each tessellated fill. The LOW runtime scan-converts the raw
+-		// path instead of drawing the triangles (render_webgpu.c, lowq_scan).
++		// bound each tessellated fill. The runtime scan-converts the raw
++		// path instead of drawing the triangles (render_webgpu.c, lowq_scan, hqs_*).
+ 		std::stringstream fill_run_data;
+ 		size_t current_fill_run = 0;
+ 		// Per stroke run {path_start, path_count, x, y (float bits of the start
+diff --git a/SWFRecomp/src/swf.cpp b/SWFRecomp/src/swf.cpp
+index 49918998..92e3c075 100644
+--- a/SWFRecomp/src/swf.cpp
++++ b/SWFRecomp/src/swf.cpp
+@@ -1617,9 +1617,10 @@ namespace SWFRecomp
+ 						  << "{" << endl
+ 						  << (current_stroke_centre ? stroke_centre_data.str() : "\t{0}\n")
+ 						  << "};" << endl;
+-		// Raw paths of the fill and stroke runs, for quality=LOW builds only
+-		// (see SWF::fill_run_data); weak in the runtime.
+-		context.out_draws << "#if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1" << endl
++		// Raw paths of the fill and stroke runs, for builds that scan them:
++		// quality=LOW, and HIGH with HIGH_SCAN (stroke_snap.h; on for
++		// OFFSCREEN_RENDER). See SWF::fill_run_data; weak in the runtime.
++		context.out_draws << "#if (defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1) || defined(OFFSCREEN_RENDER) || (HIGH_SCAN + 0)" << endl
+ 						  << "u32 fill_run_count = " << to_string(current_fill_run) << ";" << endl
+ 						  << "u32 fill_run_data[" << to_string(current_fill_run ? current_fill_run : 1) << "][6] =" << endl
+ 						  << "{" << endl
