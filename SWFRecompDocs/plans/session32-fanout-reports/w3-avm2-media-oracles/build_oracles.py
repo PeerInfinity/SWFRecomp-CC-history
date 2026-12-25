@@ -3,8 +3,8 @@
 
     python3 build_oracles.py ruffle-tests/tests/swfs OUT
 
-Each OUT/<name>/ gets test.swf, and the .flv it plays. Needs the downloaded avm2 and from_gnash suites
-(from_gnash only for ns_end: skipped when square.flv is not there). 30 fps unless the name says otherwise.
+Each OUT/<name>/ gets test.swf, and the .flv it plays. Needs the downloaded avm2 suite. 30 fps unless the
+name says otherwise.
 
 ns_seek        AVM2 NetStream: seek() while playing (forward, back, to 0), while paused, and resume()
 ns_close       play(null), resume() after it, a seek past the end while playing, seek(0) after that,
@@ -16,17 +16,21 @@ weak_second_{10,30,60}  weak keys: BitmapData (made at frame 0 and at 1.5 s), a 
                allocated by the script. Does a BitmapData key go after one second, whatever the rate?
 lex_call       the callproplex instruction on a method, and on a function in a slot:
                what is `this` in each?
+drop_target    the corpus test avm2/sprite_dropTarget, with a script before its own that traces "ready", and
+               its input.json: run it with --mouse --type-after ready
 """
 import os
 import shutil
+import struct
 import sys
+import zlib
 
 root, out_dir = sys.argv[1:3]
 sys.path.insert(0, os.path.join(root, 'regression/_lib'))
 from abcasm import Movie, u30  # noqa: E402
 
 VIDEO = os.path.join(root, 'avm2/netstream_seek_flv/test_video.flv')
-SQUARE = os.path.join(root, 'from_gnash/misc-ming.all/NetStream-SquareTest/square.flv')
+SQUARE = os.path.join(root, 'regression/avm1_netstream_seek/square.flv')
 
 
 def place(name, flv=None):
@@ -210,3 +214,39 @@ def lex_call():
 
 
 lex_call()
+
+
+def tags(body):
+    """(code, start, end) of each tag."""
+    at = (5 + 4 * (body[0] >> 3) + 7) // 8 + 4
+    while at < len(body):
+        head, = struct.unpack_from('<H', body, at)
+        size, start = head & 63, at
+        at += 2
+        if size == 63:
+            size, = struct.unpack_from('<I', body, at)
+            at += 4
+        at += size
+        yield head >> 6, start, at
+
+
+def drop_target():
+    source = os.path.join(root, 'avm2/sprite_dropTarget')
+    data = open(os.path.join(source, 'test.swf'), 'rb').read()
+    body = zlib.decompress(data[8:]) if data[:1] == b'C' else data[8:]
+    m = Movie(version=data[3], base='Object', name='Ready')
+    m.cinit.trace('ready')
+    path = place('drop_target')
+    m.save(path)
+    ready = open(path, 'rb').read()
+    ready = zlib.decompress(ready[8:]) if ready[:1] == b'C' else ready[8:]
+    abc = next(ready[a:b] for code, a, b in tags(ready) if code == 82)
+    head = 6 if abc[0] & 63 == 63 else 2
+    abc = abc[:head] + bytes(4) + abc[head + 4:]            # not lazy: its script runs when it is loaded
+    end = next(b for code, a, b in tags(body) if code == 82)
+    body = body[:end] + abc + body[end:]
+    open(path, 'wb').write(b'FWS' + data[3:4] + struct.pack('<I', len(body) + 8) + body)
+    shutil.copyfile(os.path.join(source, 'input.json'), os.path.join(out_dir, 'drop_target/input.json'))
+
+
+drop_target()
