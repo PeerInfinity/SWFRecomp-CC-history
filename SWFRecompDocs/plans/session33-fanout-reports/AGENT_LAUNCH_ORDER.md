@@ -78,3 +78,11 @@ Launched 2026-12-25 10:46 PT, base master `b0b826f6c`.
 ## Local one-task sessions
 
 - Browser ladder #1 `browser-loaded-clicks`: brief `browser-loaded-clicks-prompt.md`; launched 00:29 PT.
+
+## Wave 6 (cloud)
+
+| # | slug | session id / outcome |
+|---|---|---|
+| 1 | w6-edge-switch | SESSIONID6 |
+
+Maintainer's ruling behind it (⚖ the maintainer 2026-12-25, 12:00 PT, through the decisions liaison; record checked in its transcript): a Fast / Accurate switch in browser builds, accurate by default if real games (N, Snake, Doodle Jump) stay smooth, otherwise fast.
