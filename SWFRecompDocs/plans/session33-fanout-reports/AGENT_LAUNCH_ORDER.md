@@ -19,9 +19,12 @@ Baseline: graphics and pictures `51735087421` (results `533cd79d3`), no-graphics
 | 10 | w1-text-rows | session_018CoDi6uzYMnyvYFN8hZW6L |
 | 11 | w1-pixel-tail | session_018CoDi7qq2ijxydavgx54JG |
 | 12 | w1-trace-small | session_018CoDi6nEU1uhtH3d8WnRfk |
+| 13 | w1-high-text | session_018CoDi6nGwQeQ2YfvaNYwUn |
+| 14 | w1-turned-gradients | session_018CoDi7JAHKY2jLHaEnxYWm |
+| 15 | w1-clip-masks | session_018CoDi3RWwChZqfSoS8qnva |
 
-Slots 1 to 12 launched 2026-12-25 00:01 PT (base: master `2ebe3ad2e`, code `d69e2afb5`). Slots 13 to 15 (`w1-high-text`, `w1-turned-gradients`, `w1-clip-masks`) wait for the captures.
+Slots 1 to 12 launched 2026-12-25 00:01 PT (base: master `2ebe3ad2e`, code `d69e2afb5`). Slots 13 to 15 (`w1-high-text`, `w1-turned-gradients`, `w1-clip-masks`) launched about 00:35 PT, after the captures (`pre-launch-oracles/`).
 
 ## Local one-task sessions
 
-- Browser ladder #1 `browser-loaded-clicks`: brief `browser-loaded-clicks-prompt.md`; starts after the quiet window.
+- Browser ladder #1 `browser-loaded-clicks`: brief `browser-loaded-clicks-prompt.md`; launched 00:29 PT.
