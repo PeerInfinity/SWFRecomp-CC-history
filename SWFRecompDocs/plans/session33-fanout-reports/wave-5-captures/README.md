@@ -4,6 +4,7 @@ Made with `tools/flash-oracle/` from the movies on the slots' branches. In the f
 
 - `w5-version-edges/`: all requests of its interim report. `.nopin.png` = the movie as the projector's first root, without the window pin.
 - `w5-clip-properties/`: requests 1 to 7. `avm1_scrolled_mouse` was replayed with its mouse steps.
+- `w5-memory-faults/`: traces of its three fixtures and of `probe_receivers`. All as predicted but one line: **in the frame in which a timeline tag moves a clip, `hitTest(x, y, true)` still uses the clip's old place** (`_x` and `getBounds` give the new one). A clip placed in that frame is hit at once.
 - `w5-text-runtime/`: all five movies. Flash took `avm2_adv_hints` as well.
 
 ## What the scene of `w5-version-edges` says at LOW (pixels that differ, 400 x 300)
