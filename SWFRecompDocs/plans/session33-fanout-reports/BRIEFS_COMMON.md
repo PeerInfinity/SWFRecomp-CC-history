@@ -240,3 +240,9 @@ what you and CI grade against (the original is kept as `<file>.upstream`). Read 
 - **One final delivery.** Do not push again after the report says final, not even to remake the patch: the coordinator merges three ways and needs no patch against the newest master.
 - **Archiving takes only files whose name starts with your slug.** Put everything beside your report under `<slug>/` or `<slug>-*`.
 - Captures of this session: `wave-1-captures/` and `pre-launch-oracles/`, both in the session dir, plus `wave-2-captures/` as they come.
+
+## Do not delete files in a cloud session (added 2026-12-25)
+
+Three sessions stopped for hours on a permission prompt. Each had called `rm` on a path with a shell variable in it. Nobody is there to answer a prompt.
+So plan the work without removals: give each run a new output directory (`run1`, `run2`), stage files by name instead of cleaning the tree first, and leave old build output where it is.
+If a removal is really needed, leave it to the end and name it in the report for the coordinator.
