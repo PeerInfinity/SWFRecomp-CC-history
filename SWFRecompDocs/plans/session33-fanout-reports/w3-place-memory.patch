@@ -1,0 +1,974 @@
+diff --git a/SWFModernRuntime/include/actionmodern/action.h b/SWFModernRuntime/include/actionmodern/action.h
+index 8bd2d334..86a499f8 100644
+--- a/SWFModernRuntime/include/actionmodern/action.h
++++ b/SWFModernRuntime/include/actionmodern/action.h
+@@ -100,7 +100,8 @@ struct MovieClip {
+ 	// Inverse of mask_mc: the MovieClip* this MC masks (Ruffle's masker->maskee
+ 	// link). Set/cleared only through the setMask pair registry in action.c.
+ 	// NEVER store a DisplayObject* for mask pairing — MovieClip structs are
+-	// immortal (tombstoned at depth == INT_MIN, never freed), display-list
++	// tombstoned at depth == INT_MIN and stay while something known to the
++	// clip sweep (action.c actionSweepClipMemory) holds them, display-list
+ 	// entries are relocatable and reclaimable. See
+ 	// SWFRecomp-CC-history:SWFRecompDocs/plans/session13-fanout-reports/wave1-gfx-maskB.md §2/§3.
+ 	void* maskee_mc;
+@@ -156,7 +157,7 @@ struct MovieClip {
+ 	// fillDrawingInfos' hairline-stroke scale reads this instead.
+ 	float dyn_xform_lin[4];
+ 	// AVM1 runtime `mc.filters = [...]` lowered to the render chain
+-	// (`FilterListData*`, malloc'd on first assignment, owned by this immortal
++	// (`FilterListData*`, malloc'd on first assignment, owned by this
+ 	// MovieClip, kept as void* so this header does not pull in tag.h). Written
+ 	// by the filters setter at ASSIGNMENT time (Flash value semantics: later
+ 	// mutation of the AS array changes nothing until reassigned). A placed
+@@ -224,6 +225,7 @@ struct MovieClip {
+ 	// 1 + the clip's slot in child_mc_cache, 0 = in none. Written by clipSlotSet.
+ 	int cache_slot;
+ 	int hit_area_idx;   // action.c ng_hit_area_of
++	int all_idx;        // slot in g_clips_all, the clips the clip sweep can free
+ };
+ 
+ static inline int mc_same_number(double a, double b)
+@@ -973,7 +975,7 @@ int actionGetMCDrawingPathsByName(const char* instance_name, DrawingRenderInfo*
+ 
+ // --- AVM1 setMask pairing (mask defect B) -----------------------------------
+ // The registry of live `maskee.setMask(masker)` pairs. All state lives on
+-// MovieClip (immortal); no DisplayObject* is ever stored. tag.c's paint loops
++// MovieClip (roots of the clip sweep); no DisplayObject* is ever stored. tag.c's paint loops
+ // use these to (a) suppress a live masker as ordinary content and (b) push the
+ // masker's geometry into the stencil around the maskee.
+ //
+@@ -992,7 +994,7 @@ void* actionAvm1MaskerForMC(const void* mc_ptr);
+ // Same shape as the setMask registry above, and for the same reason: the
+ // renderer works in display-list entries, but a DisplayObject* stored across
+ // frames is a use-after-free (ng_spriteDLRealloc / ng_freeSpriteDL / depth
+-// reuse). Only immortal MovieClip*s are registered; tag.c re-reads
++// reuse). Only MovieClip*s (roots of the clip sweep) are registered; tag.c re-reads
+ // `mc->display_obj` at the point of use.
+ typedef struct Avm1ScrollRect {
+ 	s32 xmin, ymin, xmax, ymax;   // twips
+diff --git a/SWFModernRuntime/include/actionmodern/object.h b/SWFModernRuntime/include/actionmodern/object.h
+index dabfc90f..a96255f3 100644
+--- a/SWFModernRuntime/include/actionmodern/object.h
++++ b/SWFModernRuntime/include/actionmodern/object.h
+@@ -383,6 +383,7 @@ void swfGcMarkFunctionPtr(void* fn);
+ // ALWAYS drains pending destroys first (see swfDrainPendingDestroys), so it is
+ // not a no-op even with the collector off.
+ void swfGcMaybeCollect(SWFAppContext* app_context);
++int swfGcVisitClips(SWFAppContext* app_context, void (*visit)(const void* clip));
+ 
+ // Destroy everything that reached refcount 0 since the last call. Safe ONLY at
+ // a tick boundary, where the VM is quiescent (eval stack reset, no script frame
+diff --git a/SWFModernRuntime/include/libswf/swf.h b/SWFModernRuntime/include/libswf/swf.h
+index 74bf5985..45bc800f 100644
+--- a/SWFModernRuntime/include/libswf/swf.h
++++ b/SWFModernRuntime/include/libswf/swf.h
+@@ -292,8 +292,8 @@ typedef struct DisplayObject
+ 	void* resolved_mc;
+ 	// The loaded-movie HOLDER whose frame tag created this entry, or NULL when
+ 	// the main movie placed it. `MovieClip*`, kept as void* so this header does
+-	// not pull in action.h; MovieClip structs are immortal (tombstoned at
+-	// depth == INT_MIN, never freed) so the pointer can never dangle.
++	// not pull in action.h; the clip sweep (action.c actionSweepClipMemory)
++	// keeps the clip while an entry points at it.
+ 	//
+ 	// This is the PLACING movie, not the DEFINING one — the same distinction
+ 	// `place_transform_data` below draws, and the opposite of
+@@ -411,6 +411,13 @@ typedef struct DisplayObject
+ // Zeroing an entry with memset is allowed: the indexes may know too much, never
+ // too little, because every hit is tested again.
+ void dlSetName(DisplayObject* e, char* name);
++// A child list, and an entry that is in no list (an attached or cloned clip's own).
++// Both are known to the clip sweep (tag.c "Clip sweep"), which frees the ones that
++// nothing refers to any more. A list is freed with ng_freeSpriteDL, or with
++// dlFreeList when nothing can point into it.
++DisplayObject* dlNewList(struct SWFAppContext* app_context, size_t cap);
++DisplayObject* dlNewEntry(void);
++void dlFreeList(struct SWFAppContext* app_context, DisplayObject* base);
+ void dlEntryListChanged(DisplayObject* e);
+ static inline void dlSetList(DisplayObject* e, DisplayObject* list)
+ {
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index cfc1eb89..89d9f808 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -11307,13 +11307,13 @@ static ASFunction* lookupFunctionFromVar(ActionVar* var) {
+ // it is cheap in practice: the MT_KIND_DPROPS tag rejects every non-clip
+ // receiver in one load (the overwhelmingly common case), and a one-entry cache
+ // absorbs repeated getter calls on the same clip.
++static void* s_dp_last_key = NULL;
++static MovieClip* s_dp_last_mc = NULL;
+ static MovieClip* ng_mc_for_dynamic_props(void* dprops)
+ {
+ 	extern MovieClip* child_mc_cache[];
+ 	extern int child_mc_count;
+ 	extern MovieClip root_movieclip;
+-	static void* s_dp_last_key = NULL;
+-	static MovieClip* s_dp_last_mc = NULL;
+ 
+ 	if (dprops == NULL) return NULL;
+ 	if (((ASObject*)dprops)->mt_kind != MT_KIND_DPROPS) return NULL;
+@@ -26252,6 +26252,33 @@ extern void ng_swapDisplayDepths(const char* name1, const char* name2);
+  *
+  * Note: The caller is responsible for freeing the returned MovieClip
+  */
++static MovieClip** g_clips_all = NULL;   // every clip from createMovieClip (MovieClip.all_idx)
++static int g_clips_all_n = 0, g_clips_all_cap = 0;
++static MovieClip* g_clip_pool = NULL;    // swept clips, linked by parent_rw
++extern void dlSweepCount(size_t bytes);
++
++// Zeroed. A swept clip is used again as a clip and never goes back to malloc, so a
++// pointer that the sweep did not know about still finds a clip there.
++static MovieClip* clipAlloc(void)
++{
++	MovieClip* mc = g_clip_pool;
++	if (mc != NULL) {
++		g_clip_pool = mc->parent_rw;
++		memset((void*) mc, 0, sizeof(*mc));
++	} else if ((mc = (MovieClip*) calloc(1, sizeof(MovieClip))) == NULL) return NULL;
++	dlSweepCount(sizeof(MovieClip));
++	if (g_clips_all_n == g_clips_all_cap) {
++		const int cap = g_clips_all_cap ? g_clips_all_cap * 2 : 256;
++		MovieClip** n = (MovieClip**) realloc(g_clips_all, (size_t) cap * sizeof(MovieClip*));
++		if (n == NULL) return mc;   // never swept
++		g_clips_all = n;
++		g_clips_all_cap = cap;
++	}
++	g_clips_all[g_clips_all_n++] = mc;
++	mc->all_idx = g_clips_all_n;
++	return mc;
++}
++
+ static MovieClip* createMovieClip(const char* instance_name, MovieClip* parent) {
+ 	// calloc zero-initializes every field. Fields that need a non-zero default
+ 	// are set explicitly below; adding a new field to struct MovieClip is
+@@ -26260,7 +26287,7 @@ static MovieClip* createMovieClip(const char* instance_name, MovieClip* parent)
+ 	// fields) uninitialized, which mcGetOriginalBounds read on the first
+ 	// branch — manifesting as non-deterministic _width/_height on dynamic MCs
+ 	// whenever the surrounding heap layout shifted.
+-	MovieClip* mc = (MovieClip*)calloc(1, sizeof(MovieClip));
++	MovieClip* mc = clipAlloc();
+ 	if (!mc) {
+ 		return NULL;
+ 	}
+@@ -29519,9 +29546,9 @@ void actionQueueDynamicChildUnloads(MovieClip* parent_mc)
+ // MAX_CHILD_MOVIECLIPS even with bounded live clips (overflow breaks MC reuse
+ // and disables the GC). NULL the dead slots so findOrCreateMovieClip /
+ // attachMovie reuse them instead of appending, then trim trailing NULLs to
+-// shrink the scan bound. MC structs are deliberately NOT freed (AS variables
+-// may still hold dead MOVIECLIP refs, which read as INT_MIN-dead — freeing
+-// would dangle them; their dynamic_props were already released via
++// shrink the scan bound. MC structs are NOT freed here (AS variables
++// may still hold dead MOVIECLIP refs, which read as INT_MIN-dead);
++// actionSweepClipMemory frees those that nothing holds; their dynamic_props were already released via
+ // actionDeferDpropsRelease at invalidation time). Call only AFTER
+ // actionFinalizePendingRemovals' dead-parent cascade in the per-tick flow —
+ // the cascade guarantees no LIVE clip has a dead parent, so NULLing dead
+@@ -30402,7 +30429,7 @@ DisplayObject* actionChildMovieShell(SWFAppContext* app_context, MovieClip* mc,
+ 	if (mc->loaded_dl_shell == NULL && create) {
+ 		DisplayObject* s = (DisplayObject*)HCALLOC(1, sizeof(DisplayObject));
+ 		s->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-		dlSetList(s, (DisplayObject*)HCALLOC(s->sprite_dl_capacity, sizeof(DisplayObject)));
++		dlSetList(s, dlNewList(app_context, s->sprite_dl_capacity));
+ 		s->sprite_max_depth = 0;
+ 		mc->loaded_dl_shell = s;
+ 	}
+@@ -31155,7 +31182,7 @@ static void avm1UnderAvm2Substrate(SWFAppContext* app_context)
+ 	if (dictionary == NULL)
+ 		dictionary = HCALLOC(INITIAL_DICTIONARY_CAPACITY, sizeof(Character));
+ 	if (display_list == NULL)
+-		display_list = HCALLOC(INITIAL_DISPLAYLIST_CAPACITY, sizeof(DisplayObject));
++		display_list = dlNewList(app_context, INITIAL_DISPLAYLIST_CAPACITY);
+ 
+ 	extern void ng_sync_root_display_obj(void);
+ 	extern void* ng_get_root_display_obj(void);
+@@ -31479,7 +31506,7 @@ MovieClip* actionBootAvm1ChildUnderAvm2(SWFAppContext* app_context,
+ 	}
+ 	if (dobj->sprite_display_list == NULL) {
+ 		dobj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-		dlSetList(dobj, (DisplayObject*) HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject)));
++		dlSetList(dobj, dlNewList(app_context, dobj->sprite_dl_capacity));
+ 		dobj->sprite_max_depth = 0;
+ 	}
+ 
+@@ -32285,12 +32312,12 @@ static void actionFirePendingDirectLoadsImpl(SWFAppContext* app_context, int fir
+ 			if (dobj == NULL) {
+ 				dobj = (DisplayObject*)HCALLOC(1, sizeof(DisplayObject));
+ 				dobj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-				dlSetList(dobj, (DisplayObject*)HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject)));
++				dlSetList(dobj, dlNewList(app_context, dobj->sprite_dl_capacity));
+ 				dobj->sprite_max_depth = 0;
+ 				mcSetDisplayObj(mc, dobj);
+ 			} else if (dobj->sprite_display_list == NULL) {
+ 				dobj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-				dlSetList(dobj, (DisplayObject*)HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject)));
++				dlSetList(dobj, dlNewList(app_context, dobj->sprite_dl_capacity));
+ 				dobj->sprite_max_depth = 0;
+ 			}
+ 			if (dobj->sprite_display_list != NULL) {
+@@ -40352,8 +40379,8 @@ static int htSkippedAsMask(const MovieClip* mc)
+ // ---------------------------------------------------------------------------
+ // AVM1 MovieClip.scrollRect registry
+ // ---------------------------------------------------------------------------
+-// Same ownership model as the setMask registry directly above: only immortal
+-// MovieClip*s are stored, liveness is a read-time predicate (depth == INT_MIN
++// Same ownership model as the setMask registry directly above: only
++// MovieClip*s are stored (roots of the clip sweep), liveness is a read-time predicate (depth == INT_MIN
+ // is the tombstone), and no DisplayObject* is ever kept across a frame.
+ // tag.c's compose/render walks resolve entry -> MovieClip by re-reading
+ // mc->display_obj (with the instance-name fallback for the wrapper clips that
+@@ -96796,6 +96823,202 @@ void actionGcMarkRoots(void)
+ 		swfGcMarkObject((ASObject*)g_super_this_stack[i]);
+ }
+ 
++// ===========================================================================
++// Clip sweep: frees the MovieClip structs and display lists of removed clips.
++//
++// Removing a clip frees none of its memory (see the display-list half in tag.c):
++// script can hold the clip, and queues, tables and the C stack point at it. Between
++// two frames, when enough has been allocated since the last sweep, everything still
++// reachable is marked: from the clips in the registry, from script (the collector's
++// mark phase, swfGcVisitClips) and from the C variables below. The rest is freed.
++// A removed clip that script still holds stays, with its lists.
++//
++// Every new C variable that keeps a MovieClip* between frames belongs in
++// clipSweepRoots. SWF_CLIP_SWEEP=1 sweeps before every frame, =0 never (browser:
++// -DSWF_CLIP_SWEEP_OFF).
++// ===========================================================================
++extern int dlSweepBegin(void);
++extern void dlSweepRoots(void);
++extern int dlSweepMark(const void* p);
++extern void dlSweepEntry(const DisplayObject* e, int level);
++extern int dlSweepDrain(void);
++extern void dlSweepEnd(SWFAppContext* app_context, int ok, size_t clip_bytes);
++
++#ifdef SWF_CLIP_SWEEP_AUDIT
++// Test builds: a preloaded library (tools: see the report of w3-place-memory) searches
++// all memory for pointers to what is about to be freed. kind: 0 clip, 1 list, 2 entry,
++// 3 = now search.
++#include <dlfcn.h>
++void clipSweepAudit(int kind, void* p, size_t size)
++{
++	static void (*hook)(int, void*, size_t) = NULL;
++	if (hook == NULL) *(void**) &hook = dlsym(RTLD_DEFAULT, "clipSweepAuditHook");
++	if (hook != NULL) hook(kind, p, size);
++}
++#endif
++
++typedef struct { MovieClip* mc; u8 mark; } SweepClip;
++static SweepClip* g_sweep = NULL;        // the clips that may go, by address
++static int g_sweep_n = 0;
++static int* g_sweep_work = NULL;
++static int g_sweep_work_n = 0;
++static int g_sweep_filters = 0;          // some of them have as_filters
++
++static int sweepClipCmp(const void* a, const void* b)
++{
++	const uintptr_t x = (uintptr_t) ((const SweepClip*) a)->mc, y = (uintptr_t) ((const SweepClip*) b)->mc;
++	return x < y ? -1 : x > y;
++}
++static void sweepMarkAt(int i)
++{
++	if (g_sweep[i].mark) return;
++	g_sweep[i].mark = 1;
++	g_sweep_work[g_sweep_work_n++] = i;
++}
++void actionSweepMarkClip(const void* clip)
++{
++	int lo = 0, hi = g_sweep_n;
++	while (lo < hi) {
++		const int mid = (lo + hi) / 2;
++		if ((uintptr_t) g_sweep[mid].mc < (uintptr_t) clip) lo = mid + 1; else hi = mid;
++	}
++	if (lo < g_sweep_n && (const void*) g_sweep[lo].mc == clip) sweepMarkAt(lo);
++}
++// A placed clip's entry draws with the clip's own filter list.
++void actionSweepMarkFilters(const void* filters)
++{
++	if (!g_sweep_filters) return;
++	for (int i = 0; i < g_sweep_n; i++)
++		if (g_sweep[i].mc->as_filters == filters) sweepMarkAt(i);
++}
++// What a clip holds. The entry of a clip that left the registry may be freed already,
++// so it is only looked up.
++static void sweepWalkClip(const MovieClip* mc, int in_registry)
++{
++	actionSweepMarkClip(mc->parent);
++	actionSweepMarkClip(mc->mask_mc);
++	actionSweepMarkClip(mc->maskee_mc);
++	for (u16 i = 0; i < mc->avm1_text_field_binding_count; i++)
++		actionSweepMarkClip(mc->avm1_text_field_bindings[i].text_field);
++	if (mc->display_obj != NULL && !dlSweepMark(mc->display_obj) && in_registry)
++		dlSweepEntry((const DisplayObject*) mc->display_obj, 0);
++	if (mc->loaded_dl_shell != NULL) dlSweepEntry((const DisplayObject*) mc->loaded_dl_shell, 0);
++}
++
++static int clipSweepPending(void)
++{
++	return actionActionQueuePending() != 0 || g_unload_pending_count > 0
++		|| g_pending_direct_load_count > 0 || g_pending_mcl_load_count > 0 || g_pending_load_init_count > 0
++		|| g_deferred_unload_mc_count > 0 || g_deferred_failed_load_count > 0
++		|| g_pending_form_data_count > 0 || g_deferred_shell_clear_count > 0
++		|| g_child_deferred_script_count > 0;
++}
++
++static void clipSweepRoots(void)
++{
++	sweepWalkClip(&root_movieclip, 1);
++	for (int i = 0; i < child_mc_count; i++)
++		if (child_mc_cache[i] != NULL) sweepWalkClip(child_mc_cache[i], 1);
++	for (int i = 1; i < MAX_LEVELS + MAX_MOVED_LEVELS; i++)
++		if (g_levels[i] != NULL) { actionSweepMarkClip(g_levels[i]); sweepWalkClip(g_levels[i], 1); }
++	for (int i = 0; i < g_clips_all_n; i++)
++		if (g_clips_all[i]->cache_slot == 0 && g_clips_all[i]->depth != INT_MIN) sweepWalkClip(g_clips_all[i], 0);
++
++	MovieClip* const one[] = { g_current_context, g_event_this_mc, g_base_clip, g_settarget_saved_context,
++		g_mc_native_recv, g_construct_capture_mc, g_focused_mc, g_tab_hovered_mc, g_mouse_hovered_mc,
++		g_pending_onchanged_mc, g_drag_move.mc, g_unloading_clip, g_child_movie_advance_mc };
++	for (size_t i = 0; i < sizeof(one) / sizeof(one[0]); i++) actionSweepMarkClip(one[i]);
++	for (u32 i = 0; i < g_construct_param_count; i++) {
++		actionSweepMarkClip(g_construct_params[i].mc);
++		if (g_construct_params[i].value.type == ACTION_STACK_VALUE_MOVIECLIP)
++			actionSweepMarkClip((const void*)(uintptr_t) g_construct_params[i].value.data.numeric_value);
++	}
++	for (int i = 0; i < g_level_advance_count; i++) actionSweepMarkClip(g_level_advance[i].mc);
++	for (size_t i = 0; i < g_delivered_count; i++) actionSweepMarkClip(g_delivered_mc[i]);
++	for (int i = 0; i < g_unbound_textfield_count; i++) actionSweepMarkClip(g_unbound_textfields[i]);
++	for (int i = 0; i < g_avm1_mask_pair_count; i++) {
++		actionSweepMarkClip(g_avm1_mask_pairs[i].maskee);
++		actionSweepMarkClip(g_avm1_mask_pairs[i].masker);
++	}
++	for (int i = 0; i < g_avm1_scroll_rect_count; i++) actionSweepMarkClip(g_avm1_scroll_rect_mcs[i]);
++	for (int i = 0; i < s_hit_area_tbl_count; i++) {
++		actionSweepMarkClip(s_hit_area_tbl[i].owner);
++		actionSweepMarkClip(s_hit_area_tbl[i].area);
++	}
++	// Tables of a fixed size, keyed by the clip: a removed field keeps its slot until
++	// another one takes it, as before.
++	for (int i = 0; i < TF_MAX_TABLES; i++) actionSweepMarkClip(g_tf_run_tables[i].mc);
++	for (int i = 0; i < TF_PS_MAX_TABLES; i++) actionSweepMarkClip(g_tf_ps_tables[i].mc);
++	for (int i = 0; i < TF_SNF_MAX; i++) actionSweepMarkClip(g_tf_snf[i].mc);
++	for (int i = 0; i < MAX_VIDEO_INST_STATES; i++) actionSweepMarkClip(g_video_inst_states[i].mc);
++}
++
++static void clipFree(MovieClip* mc)
++{
++	if (s_dp_last_mc == mc) s_dp_last_mc = NULL;
++	drawingClear(mc);
++	free(mc->drawing_state);
++	free(mc->as_filters);
++	for (u16 i = 0; i < mc->avm1_text_field_binding_count; i++)
++		free(mc->avm1_text_field_bindings[i].variable_name);
++	free(mc->avm1_text_field_bindings);
++	MovieClip* last = g_clips_all[--g_clips_all_n];
++	g_clips_all[mc->all_idx - 1] = last;
++	last->all_idx = mc->all_idx;
++#ifdef __SANITIZE_ADDRESS__
++	free(mc);   // let the sanitizer see a use
++#else
++	// The rest still reads as a removed clip until it is used again.
++	mc->drawing_state = mc->as_filters = NULL;
++	mc->avm1_text_field_bindings = NULL;
++	mc->avm1_text_field_binding_count = mc->avm1_text_field_binding_capacity = 0;
++	mcSetDisplayObj(mc, NULL);
++	mc->loaded_dl_shell = NULL;
++	mc->parent_rw = g_clip_pool;
++	g_clip_pool = mc;
++#endif
++}
++
++// Called between two frames, after the removals of the last one are final.
++void actionSweepClipMemory(SWFAppContext* app_context)
++{
++	if (clipSweepPending() || !dlSweepBegin()) return;
++	g_sweep = (SweepClip*) malloc(((size_t) g_clips_all_n + 1) * sizeof(SweepClip));
++	g_sweep_work = (int*) malloc(((size_t) g_clips_all_n + 1) * sizeof(int));
++	g_sweep_n = g_sweep_work_n = g_sweep_filters = 0;
++	int ok = g_sweep != NULL && g_sweep_work != NULL;
++	if (ok) {
++		for (int i = 0; i < g_clips_all_n; i++) {
++			MovieClip* mc = g_clips_all[i];
++			if (mc->cache_slot != 0 || mc->depth != INT_MIN) continue;
++			g_sweep[g_sweep_n++] = (SweepClip){ mc, 0 };
++			if (mc->as_filters != NULL) g_sweep_filters = 1;
++		}
++		qsort(g_sweep, (size_t) g_sweep_n, sizeof(SweepClip), sweepClipCmp);
++		ok = swfGcVisitClips(app_context, actionSweepMarkClip);
++	}
++	if (ok) {
++		clipSweepRoots();
++		dlSweepRoots();
++		do {
++			while (g_sweep_work_n > 0) sweepWalkClip(g_sweep[g_sweep_work[--g_sweep_work_n]].mc, 0);
++		} while (dlSweepDrain() || g_sweep_work_n > 0);
++#ifdef SWF_CLIP_SWEEP_AUDIT
++		for (int i = 0; i < g_sweep_n; i++)
++			if (!g_sweep[i].mark) clipSweepAudit(0, g_sweep[i].mc, sizeof(MovieClip));
++#endif
++	}
++	int gone = 0;
++	for (int i = 0; ok && i < g_sweep_n; i++) gone += !g_sweep[i].mark;
++	dlSweepEnd(app_context, ok, (size_t)(g_clips_all_n - gone) * sizeof(MovieClip));
++	for (int i = 0; ok && i < g_sweep_n; i++) if (!g_sweep[i].mark) clipFree(g_sweep[i].mc);
++	free(g_sweep);
++	free(g_sweep_work);
++	g_sweep = NULL;
++	g_sweep_work = NULL;
++	g_sweep_n = 0;
++}
++
+ // Compare-and-clear one borrowed ActionVar stash slot against a freed pointer.
+ static void gcScrubVar(ActionVar* v, const void* p)
+ {
+diff --git a/SWFModernRuntime/src/actionmodern/object.c b/SWFModernRuntime/src/actionmodern/object.c
+index 57eee5b0..8d69c2c7 100644
+--- a/SWFModernRuntime/src/actionmodern/object.c
++++ b/SWFModernRuntime/src/actionmodern/object.c
+@@ -1903,7 +1903,8 @@ static void setArrayElementImpl(SWFAppContext* app_context, ASArray* arr, u32 in
+  * Tracing rules (plan §Stage 3): follow OBJECT/ARRAY ActionVars in
+  * properties/elements/arr->props/interfaces; FUNCTION values are traced via
+  * their prototype_obj/own_props/captured_scope (functions are immortal);
+- * MOVIECLIP values are non-owning and never dereferenced.
++ * MOVIECLIP values are non-owning and never dereferenced (the clip sweep in
++ * action.c uses the same mark phase to find the removed clips they name).
+  */
+ 
+ // --- configuration + stats ---
+@@ -1933,6 +1934,10 @@ static int g_gc_mark_failed = 0;   // worklist OOM → abort collection, sweep n
+ // (BSS) read as unmarked without any clear pass.
+ static u32 g_gc_fn_epoch = 0;
+ 
++// Set while the clip sweep marks (action.c actionSweepClipMemory): called with every
++// MovieClip* that a reachable value or function holds. The pointer may be stale.
++static void (*g_gc_visit_clip)(const void* clip) = NULL;
++
+ static void gcPush(void* p, u8 is_array)
+ {
+ 	if (g_gc_mark_failed) return;
+@@ -1980,6 +1985,11 @@ void swfGcMarkFunctionPtr(void* fp)
+ 	if (n > 8) n = 8;
+ 	for (u32 i = 0; i < n; i++)
+ 		swfGcMarkObject(f->captured_scope[i]);
++	if (g_gc_visit_clip != NULL) {
++		g_gc_visit_clip(f->base_clip);
++		for (u32 i = 0; i < n; i++)
++			g_gc_visit_clip(f->captured_scope_mc[i]);
++	}
+ }
+ 
+ void swfGcMarkVar(ActionVar* v)
+@@ -1995,8 +2005,13 @@ void swfGcMarkVar(ActionVar* v)
+ 		case ACTION_STACK_VALUE_FUNCTION:
+ 			swfGcMarkFunctionPtr((void*)(uintptr_t)v->data.numeric_value);
+ 			break;
++		case ACTION_STACK_VALUE_MOVIECLIP:
++			// Does not own the clip and is not traced; the clip sweep wants to know it.
++			if (g_gc_visit_clip != NULL)
++				g_gc_visit_clip((const void*)(uintptr_t)v->data.numeric_value);
++			break;
+ 		default:
+-			break;  // MOVIECLIP is non-owning (may dangle) — never traced
++			break;
+ 	}
+ }
+ 
+@@ -2217,11 +2232,9 @@ static void gcParseConfig(void)
+ // builds link object.c without the avm2 sources.
+ void (*g_avm2_gc_mark_roots)(void) = NULL;
+ 
+-static void gcCollect(SWFAppContext* app_context)
++// The mark phase. Returns 0 if it ran out of memory: then nothing may be swept.
++static int gcMarkAll(void)
+ {
+-	g_gc_collections++;
+-	gcQuarantineFlush(0);
+-
+ 	// Clear marks + stamp the enrollment bit (bit 1) on the live sets; bump
+ 	// the function epoch (skipping 0, which means "never marked" for
+ 	// zero-initialized statics). Marking requires the enrollment bit, so
+@@ -2242,7 +2255,28 @@ static void gcCollect(SWFAppContext* app_context)
+ 	dateGcMarkRoots();
+ 	if (g_avm2_gc_mark_roots != NULL) g_avm2_gc_mark_roots();
+ 	gcDrainWorklist();
+-	if (g_gc_mark_failed) {
++	return !g_gc_mark_failed;
++}
++
++// Calls `visit` with every MovieClip* that script can still reach. Returns 0 when that
++// cannot be told now: the collector is off, script is running, or memory ran out.
++int swfGcVisitClips(SWFAppContext* app_context, void (*visit)(const void* clip))
++{
++	if (!g_gc_config_parsed) gcParseConfig();
++	if (g_gc_mode == SWF_GC_MODE_OFF || g_avm2_gc_mark_roots != NULL) return 0;
++	if (!actionGcRootsEnumerable() || !actionGcVmQuiescent(app_context)) return 0;
++	g_gc_visit_clip = visit;
++	const int ok = gcMarkAll();
++	g_gc_visit_clip = NULL;
++	return ok;
++}
++
++static void gcCollect(SWFAppContext* app_context)
++{
++	g_gc_collections++;
++	gcQuarantineFlush(0);
++
++	if (!gcMarkAll()) {
+ 		fprintf(stderr, "[swf-gc] mark worklist OOM — collection #%u aborted (nothing swept)\n",
+ 			g_gc_collections);
+ 		return;
+diff --git a/SWFModernRuntime/src/libswf/swf.c b/SWFModernRuntime/src/libswf/swf.c
+index 466bd4da..e82e2a6f 100644
+--- a/SWFModernRuntime/src/libswf/swf.c
++++ b/SWFModernRuntime/src/libswf/swf.c
+@@ -849,7 +849,9 @@ void tagMain(SWFAppContext* app_context)
+ 		// actionReclaimDeadChildMCSlots).
+ 		{
+ 			extern void actionReclaimDeadChildMCSlots(void);
++			extern void actionSweepClipMemory(SWFAppContext* app_context);
+ 			actionReclaimDeadChildMCSlots();
++			actionSweepClipMemory(app_context);
+ 		}
+ 
+ 		// Promote pending MCL loads queued during the previous tick into
+@@ -1993,7 +1995,7 @@ void swfStart(SWFAppContext* app_context)
+ 	// pointer" entry that heap_shutdown traversal hits at exit — surfaces as
+ 	// "SIGSEGV (output matches)" on any test that grows the display list.
+ 	dictionary = HCALLOC(INITIAL_DICTIONARY_CAPACITY, sizeof(Character));
+-	display_list = HCALLOC(INITIAL_DISPLAYLIST_CAPACITY, sizeof(DisplayObject));
++	display_list = dlNewList(app_context, INITIAL_DISPLAYLIST_CAPACITY);
+ 	if (!dictionary || !display_list) {
+ 		fprintf(stderr, "Failed to allocate display state\n");
+ 		return;
+diff --git a/SWFModernRuntime/src/libswf/swf_core.c b/SWFModernRuntime/src/libswf/swf_core.c
+index 3474c45e..e5f8fa53 100644
+--- a/SWFModernRuntime/src/libswf/swf_core.c
++++ b/SWFModernRuntime/src/libswf/swf_core.c
+@@ -1097,7 +1097,7 @@ void swfStart(SWFAppContext* app_context)
+ 	// Allocate display state (in GRAPHICS mode these come from swf.c)
+ 	// Must use HCALLOC (heap allocator) so grow_ptr can FREE them without SIGABRT
+ 	dictionary = HCALLOC(INITIAL_DICTIONARY_CAPACITY, sizeof(Character));
+-	display_list = HCALLOC(INITIAL_DISPLAYLIST_CAPACITY, sizeof(DisplayObject));
++	display_list = dlNewList(app_context, INITIAL_DISPLAYLIST_CAPACITY);
+ 	if (!dictionary || !display_list) {
+ 		fprintf(stderr, "Failed to allocate display state\n");
+ 		return;
+@@ -1287,7 +1287,9 @@ void swfStart(SWFAppContext* app_context)
+ 		// lacked it.)
+ 		{
+ 			extern void actionReclaimDeadChildMCSlots(void);
++			extern void actionSweepClipMemory(SWFAppContext* app_context);
+ 			actionReclaimDeadChildMCSlots();
++			actionSweepClipMemory(app_context);
+ 		}
+ 
+ 		// Promote pending MCL loads queued during the previous tick into the
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index 4c2a4767..aa54bd00 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -1664,7 +1664,7 @@ static void advance_sprite_frames_impl(SWFAppContext* app_context)
+ 		if (obj->sprite_display_list == NULL)
+ 		{
+ 			obj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-			dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
++			dlSetList(obj, dlNewList(app_context, obj->sprite_dl_capacity));
+ 			obj->sprite_max_depth = 0;
+ 			obj->sprite_current_frame = 0;
+ 			just_allocated = 1;
+@@ -2186,7 +2186,7 @@ void ng_construct_pending_registerclass_sprites(SWFAppContext* app_context)
+ 
+ 		// Allocate the sprite's persistent display list (just_allocated path).
+ 		obj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-		dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
++		dlSetList(obj, dlNewList(app_context, obj->sprite_dl_capacity));
+ 		obj->sprite_max_depth = 0;
+ 		obj->sprite_current_frame = 0;
+ 
+@@ -5310,7 +5310,7 @@ static void compose_children(SWFAppContext* app_context, DisplayObject* dl,
+ 				if (obj->sprite_display_list == NULL && ch->button_state_funcs != NULL)
+ 				{
+ 					obj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-					dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
++					dlSetList(obj, dlNewList(app_context, obj->sprite_dl_capacity));
+ 					obj->sprite_max_depth = 0;
+ 
+ 					u8 state = obj->button_state;
+@@ -5414,7 +5414,7 @@ static void drawing_render_cb(const DrawingRenderInfo* info, void* user_data);
+ // list loops the two halves Ruffle has: a masker is never painted as ordinary
+ // content, and a maskee is painted with the masker's geometry in the stencil.
+ //
+-// The pairing lives entirely on MovieClip (immortal; tombstoned, never freed).
++// The pairing lives entirely on MovieClip (kept by the clip sweep while paired).
+ // The only DisplayObject* touched is `mc->display_obj`, RE-READ at every use —
+ // storing one would dangle across ng_spriteDLRealloc / ng_freeSpriteDL and
+ // silently re-target on depth reuse. Design + the UAF that killed the previous
+@@ -7491,7 +7491,7 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
+ 			if (obj->sprite_display_list == NULL)
+ 			{
+ 				obj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-				dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
++				dlSetList(obj, dlNewList(app_context, obj->sprite_dl_capacity));
+ 				obj->sprite_max_depth = 0;
+ 			}
+ 
+@@ -7627,7 +7627,7 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
+ 				// free to here so the preserved branch could restore it).
+ 				for (size_t j = 1; j < BTN_STATE_SNAP_MAX; j++) {
+ 					if (g_btn_state_old_sprite_dl[j] != NULL) {
+-						FREE(g_btn_state_old_sprite_dl[j]);
++						dlFreeList(app_context, g_btn_state_old_sprite_dl[j]);
+ 						g_btn_state_old_sprite_dl[j] = NULL;
+ 					}
+ 				}
+@@ -12774,7 +12774,7 @@ void tagShowFrame(SWFAppContext* app_context)
+ 			if (obj->sprite_display_list == NULL && ch->button_state_funcs != NULL)
+ 			{
+ 				obj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-				dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
++				dlSetList(obj, dlNewList(app_context, obj->sprite_dl_capacity));
+ 				obj->sprite_max_depth = 0;
+ 
+ 				u8 state = obj->button_state;
+@@ -16737,7 +16737,7 @@ void ng_spriteDLRealloc(SWFAppContext* app_context, DisplayObject** base_io,
+ 	size_t old_cap = *cap_io;
+ 	if (old_base != NULL && new_cap <= old_cap) return;
+ 
+-	DisplayObject* new_base = HCALLOC(new_cap, sizeof(DisplayObject));
++	DisplayObject* new_base = dlNewList(app_context, new_cap);
+ 	if (new_base == NULL) return;  // OOM: keep the old buffer (HALLOC exits on
+ 	                               // o1heap OOM, so this only fires in
+ 	                               // passthrough/sanitizer builds)
+@@ -16820,7 +16820,7 @@ void ng_spriteDLRealloc(SWFAppContext* app_context, DisplayObject** base_io,
+ 	}
+ 
+ 	if (!g_dlr_keep_old)
+-		FREE(old_base);
++		dlFreeList(app_context, old_base);
+ }
+ 
+ // The same for the child list of an entry.
+@@ -16959,9 +16959,233 @@ void ng_freeSpriteDL(SWFAppContext* app_context, DisplayObject* base, size_t cap
+ 		if (ng_pending_finalize_entries[i].queued_dl_array == (void*)base)
+ 			ng_pending_finalize_entries[i].queued_dl_array = NULL;
+ 	}
++	dlFreeList(app_context, base);
++}
++
++// ---------------------------------------------------------------------------
++// Clip sweep, the display-list half (the other half is in action.c).
++//
++// Freeing a list frees none of the lists that its entries own, and a removed
++// attachMovie or duplicateMovieClip clip keeps its own entry and list: at the
++// moment of the removal, a script of that very clip can be running on them, and
++// copies of the pointers are on the C stack. So nothing is freed there. Every list
++// and every entry outside a list is recorded here instead, and between two frames
++// actionSweepClipMemory frees those that no clip, entry or global reaches.
++// ---------------------------------------------------------------------------
++typedef struct {
++	DisplayObject* base;
++	size_t cap;    // entries
++	u8 single;     // an entry of its own, from malloc; else a list, from the arena
++	u8 mark;
++} DlBlock;
++static DlBlock* g_dlb = NULL;
++static u32 g_dlb_n = 0, g_dlb_cap = 0;
++static u32* g_dlb_index = NULL;       // address -> 1 + its place in g_dlb; 0 = free
++static u32 g_dlb_index_size = 0;      // a power of two
++static size_t g_sweep_new_bytes = 0;  // allocated since the last sweep
++static size_t g_sweep_due_bytes = 0;  // sweep when that much is
++#define SWEEP_MIN_BYTES ((size_t) 8 << 20)
++#define SWEEP_MAX_BYTES ((size_t) 32 << 20)   // the browser's arena holds 256 MB
++
++static u32 dlbSlot(const DisplayObject* base)
++{
++	const uintptr_t v = (uintptr_t) base >> 4;
++	u32 h = (u32)(v ^ (v >> 16)) * 2654435761u;
++	h ^= h >> 15;
++	u32 s = h & (g_dlb_index_size - 1);
++	while (g_dlb_index[s] != 0 && g_dlb[g_dlb_index[s] - 1].base != base) s = (s + 1) & (g_dlb_index_size - 1);
++	return s;
++}
++// Without memory for the record the block is only never swept.
++static void dlbAdd(DisplayObject* base, size_t cap, int single)
++{
++	g_sweep_new_bytes += cap * sizeof(DisplayObject);
++	if (g_dlb_n == g_dlb_cap) {
++		const u32 ncap = g_dlb_cap ? g_dlb_cap * 2 : 256;
++		DlBlock* n = (DlBlock*) realloc(g_dlb, ncap * sizeof(DlBlock));
++		if (n == NULL) return;
++		g_dlb = n;
++		u32* index = (u32*) calloc((size_t) ncap * 2, sizeof(u32));
++		if (index == NULL) return;
++		free(g_dlb_index);
++		g_dlb_index = index;
++		g_dlb_index_size = ncap * 2;
++		g_dlb_cap = ncap;
++		for (u32 i = 0; i < g_dlb_n; i++) g_dlb_index[dlbSlot(g_dlb[i].base)] = i + 1;
++	}
++	g_dlb[g_dlb_n] = (DlBlock){ base, cap, (u8) single, 0 };
++	g_dlb_index[dlbSlot(base)] = ++g_dlb_n;
++}
++static void dlbRemove(const DisplayObject* base)
++{
++	if (g_dlb_n == 0) return;
++	const u32 mask = g_dlb_index_size - 1;
++	u32 hole = dlbSlot(base);
++	if (g_dlb_index[hole] == 0) return;
++	const u32 i = g_dlb_index[hole] - 1;
++	g_dlb_index[hole] = 0;
++	for (u32 s = (hole + 1) & mask; g_dlb_index[s] != 0; s = (s + 1) & mask) {   // close the gap
++		const u32 k = g_dlb_index[s];
++		g_dlb_index[s] = 0;
++		g_dlb_index[dlbSlot(g_dlb[k - 1].base)] = k;
++	}
++	if (i != --g_dlb_n) {
++		g_dlb_index[dlbSlot(g_dlb[g_dlb_n].base)] = i + 1;
++		g_dlb[i] = g_dlb[g_dlb_n];
++	}
++}
++
++DisplayObject* dlNewList(SWFAppContext* app_context, size_t cap)
++{
++	DisplayObject* base = (DisplayObject*) HCALLOC(cap, sizeof(DisplayObject));
++	if (base != NULL) dlbAdd(base, cap, 0);
++	return base;
++}
++DisplayObject* dlNewEntry(void)
++{
++	DisplayObject* e = (DisplayObject*) calloc(1, sizeof(DisplayObject));
++	if (e != NULL) dlbAdd(e, 1, 1);
++	return e;
++}
++void dlFreeList(SWFAppContext* app_context, DisplayObject* base)
++{
++	dlbRemove(base);
+ 	FREE(base);
+ }
+ 
++// Per sweep: g_dlb is sorted by address, so that a pointer into a block finds it.
++static u32* g_dlb_work = NULL;
++static u32 g_dlb_work_n = 0;
++
++static int dlbCmp(const void* a, const void* b)
++{
++	const uintptr_t x = (uintptr_t) ((const DlBlock*) a)->base, y = (uintptr_t) ((const DlBlock*) b)->base;
++	return x < y ? -1 : x > y;
++}
++static DlBlock* dlbHolding(const void* p)
++{
++	u32 lo = 0, hi = g_dlb_n;
++	while (lo < hi) {
++		const u32 mid = (lo + hi) / 2;
++		if ((uintptr_t) g_dlb[mid].base <= (uintptr_t) p) lo = mid + 1; else hi = mid;
++	}
++	if (lo == 0) return NULL;
++	DlBlock* b = &g_dlb[lo - 1];
++	return (uintptr_t) p < (uintptr_t)(b->base + b->cap) ? b : NULL;
++}
++// Marks the block that holds *p. Returns 0 if p is not in a block.
++int dlSweepMark(const void* p)
++{
++	DlBlock* b = p != NULL ? dlbHolding(p) : NULL;
++	if (b == NULL) return 0;
++	if (!b->mark) { b->mark = 1; g_dlb_work[g_dlb_work_n++] = (u32)(b - g_dlb); }
++	return 1;
++}
++// What an entry holds. An entry or a list in no block is walked at once.
++void dlSweepEntry(const DisplayObject* e, int level)
++{
++	extern void actionSweepMarkClip(const void* clip);
++	extern void actionSweepMarkFilters(const void* filters);
++	for (; e != NULL && level < 64; e = e->ng_under, level++) {
++		if (e->resolved_mc != NULL) actionSweepMarkClip(e->resolved_mc);
++		if (e->placed_by_holder != NULL) actionSweepMarkClip(e->placed_by_holder);
++		if (e->filter_chain != NULL) actionSweepMarkFilters(e->filter_chain);
++		const DisplayObject* dl = e->sprite_display_list;
++		if (dl == NULL || dlSweepMark(dl)) continue;
++		for (size_t d = 0; d <= e->sprite_max_depth && d < e->sprite_dl_capacity; d++)
++			dlSweepEntry(&dl[d], level + 1);
++	}
++}
++// Returns 0 if the marking found nothing more to walk.
++int dlSweepDrain(void)
++{
++	if (g_dlb_work_n == 0) return 0;
++	while (g_dlb_work_n > 0) {
++		const DlBlock b = g_dlb[g_dlb_work[--g_dlb_work_n]];
++		for (size_t d = 0; d < b.cap; d++) dlSweepEntry(&b.base[d], 0);
++	}
++	return 1;
++}
++static void dlSweepForget(DisplayObject** p)
++{
++	const DlBlock* b = *p != NULL ? dlbHolding(*p) : NULL;
++	if (b != NULL && !b->mark) *p = NULL;
++}
++
++// 0: not due, or something queued still points at clips or entries.
++int dlSweepBegin(void)
++{
++	static int every = -1;   // SWF_CLIP_SWEEP: 0 = off, 1 = before every frame
++	if (every < 0) {
++		const char* e = getenv("SWF_CLIP_SWEEP");
++		every = e == NULL ? 0 : e[0] == '0' ? 2 : 1;
++#ifdef SWF_CLIP_SWEEP_OFF
++		every = 2;
++#endif
++	}
++	if (every == 2 || (!every && g_sweep_new_bytes < (g_sweep_due_bytes ? g_sweep_due_bytes : SWEEP_MIN_BYTES))) return 0;
++	if (ng_pending_finalize_count > 0 || g_rewind_shadow_n > 0 || g_sprite_init_depth > 0
++	    || g_clip_ef_rebase_head != NULL || g_dlb_n == 0) return 0;
++	g_dlb_work = (u32*) malloc(g_dlb_n * sizeof(u32));
++	if (g_dlb_work == NULL) return 0;
++	g_dlb_work_n = 0;
++	qsort(g_dlb, g_dlb_n, sizeof(DlBlock), dlbCmp);
++	memset(g_dlb_index, 0, g_dlb_index_size * sizeof(u32));
++	for (u32 i = 0; i < g_dlb_n; i++) {
++		g_dlb[i].mark = 0;
++		g_dlb_index[dlbSlot(g_dlb[i].base)] = i + 1;
++	}
++	return 1;
++}
++void dlSweepRoots(void)
++{
++	extern void actionSweepMarkClip(const void* clip);
++	extern void* ng_get_root_display_obj(void);
++	const DisplayObject root = { .sprite_display_list = display_list, .sprite_max_depth = max_depth,
++	                             .sprite_dl_capacity = display_list_capacity };
++	dlSweepEntry(&root, 0);
++	dlSweepMark(g_root_dl_backup);
++	dlSweepMark(g_rootdl_stash);
++	for (int j = 0; j < BTN_STATE_SNAP_MAX; j++) dlSweepMark(g_btn_state_old_sprite_dl[j]);
++	actionSweepMarkClip(g_attached_advance_mc);
++	actionSweepMarkClip(g_btn_pick_sprite);
++	actionSweepMarkClip(g_btn_last_pick_sprite);
++}
++// Frees what was not marked. `clip_bytes`: what the clips that stay take up.
++void dlSweepEnd(SWFAppContext* app_context, int ok, size_t clip_bytes)
++{
++	free(g_dlb_work);
++	g_dlb_work = NULL;
++	if (!ok) return;
++	dlSweepForget(&g_current_sprite_obj);
++	dlSweepForget(&g_btn_transient_dobj);
++	dlSweepForget(&g_btn_pick_obj);
++	dlSweepForget(&g_btn_last_pick_obj);
++	dlSweepForget(&g_attached_advance_obj);
++	dlSweepForget(&g_exec_eager_built_obj);
++	for (size_t i = 0; i < g_self_goto_count; i++) dlSweepForget(&g_self_goto_objs[i]);
++#ifdef SWF_CLIP_SWEEP_AUDIT
++	extern void clipSweepAudit(int kind, void* p, size_t size);
++	for (u32 i = 0; i < g_dlb_n; i++)
++		if (!g_dlb[i].mark) clipSweepAudit(1 + g_dlb[i].single, g_dlb[i].base, g_dlb[i].cap * sizeof(DisplayObject));
++	clipSweepAudit(3, NULL, 0);
++#endif
++	size_t live = clip_bytes;
++	u32 n = 0;
++	for (u32 i = 0; i < g_dlb_n; i++) {
++		const DlBlock b = g_dlb[i];
++		if (b.mark) { live += b.cap * sizeof(DisplayObject); g_dlb[n++] = b; continue; }
++		if (b.single) free(b.base); else FREE(b.base);
++	}
++	g_dlb_n = n;
++	memset(g_dlb_index, 0, g_dlb_index_size * sizeof(u32));
++	for (u32 i = 0; i < n; i++) g_dlb_index[dlbSlot(g_dlb[i].base)] = i + 1;
++	g_sweep_new_bytes = 0;
++	g_sweep_due_bytes = live / 2 > SWEEP_MAX_BYTES ? SWEEP_MAX_BYTES
++	                  : live / 2 > SWEEP_MIN_BYTES ? live / 2 : SWEEP_MIN_BYTES;
++}
++void dlSweepCount(size_t bytes) { g_sweep_new_bytes += bytes; }
++
+ // ENSURE_SIZE-style doubling wrapper for the global display_list (root, or a
+ // sprite's list while swapped in). Replaces the raw ENSURE_SIZE/grow_ptr at
+ // the placement sites, which freed the old buffer WITHOUT repointing aliases.
+diff --git a/SWFModernRuntime/src/libswf/tag_stubs.c b/SWFModernRuntime/src/libswf/tag_stubs.c
+index 17e79ead..77cc8ddd 100644
+--- a/SWFModernRuntime/src/libswf/tag_stubs.c
++++ b/SWFModernRuntime/src/libswf/tag_stubs.c
+@@ -617,12 +617,12 @@ MovieClip* ng_attachMovie(SWFAppContext* app_context, size_t char_id, const char
+ 
+ 		// Create a display object for the attached clip to hold its children
+ 		if (new_mc->display_obj == NULL) {
+-			DisplayObject* dobj = calloc(1, sizeof(DisplayObject));
++			DisplayObject* dobj = dlNewEntry();
+ 			dobj->char_id = char_id;
+ 			dobj->attach_standalone = 1;   // see swf.h: walked for clip enterFrame
+ 			dobj->sprite_dl_capacity = 64;
+ 			// Use HCALLOC so grow_ptr/ENSURE_SIZE/FREE can operate on it consistently
+-			dlSetList(dobj, HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject)));
++			dlSetList(dobj, dlNewList(app_context, dobj->sprite_dl_capacity));
+ 			dobj->sprite_max_depth = 0;
+ 			mcSetDisplayObj(new_mc, dobj);
+ 		} else {
+@@ -1181,7 +1181,7 @@ void ng_on_place_object2(SWFAppContext* app_context, size_t depth, size_t char_i
+ 			if (obj->sprite_display_list == NULL)
+ 			{
+ 				obj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-				dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
++				dlSetList(obj, dlNewList(app_context, obj->sprite_dl_capacity));
+ 				obj->sprite_max_depth = 0;
+ 			}
+ 			obj->sprite_needs_init = 1;
+@@ -1203,7 +1203,7 @@ void ng_on_place_object2(SWFAppContext* app_context, size_t depth, size_t char_i
+ 		if (obj->sprite_display_list == NULL)
+ 		{
+ 			obj->sprite_dl_capacity = INITIAL_SPRITE_DL_CAPACITY;
+-			dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
++			dlSetList(obj, dlNewList(app_context, obj->sprite_dl_capacity));
+ 			obj->sprite_max_depth = 0;
+ 		}
+ 		obj->sprite_needs_init = 1;
+@@ -1496,7 +1496,7 @@ int ng_gotoFrameByMC(SWFAppContext* app_context, MovieClip* mc, u16 frame, int p
+ 		{
+ 			// Allocate sprite display list if needed
+ 			obj->sprite_dl_capacity = 32;
+-			dlSetList(obj, HCALLOC(obj->sprite_dl_capacity, sizeof(DisplayObject)));
++			dlSetList(obj, dlNewList(app_context, obj->sprite_dl_capacity));
+ 			display_list = obj->sprite_display_list;
+ 			display_list_capacity = obj->sprite_dl_capacity;
+ 		}
+@@ -3020,12 +3020,12 @@ MovieClip* ng_cloneSprite(SWFAppContext* app_context, const char* source_name,
+ 				// their funcs[0] was skipped.)
+ 				DisplayObject* dobj = (DisplayObject*)clone_mc->display_obj;
+ 				if (dobj == NULL) {
+-					dobj = calloc(1, sizeof(DisplayObject));
++					dobj = dlNewEntry();
+ 					dobj->sprite_dl_capacity = 64;
+ 					// HCALLOC (not calloc): growth paths realloc/FREE this buffer on
+ 					// the custom heap (ng_spriteDLRealloc); a calloc'd buffer would
+ 					// SIGABRT heap_free's ownership check.
+-					dlSetList(dobj, HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject)));
++					dlSetList(dobj, dlNewList(app_context, dobj->sprite_dl_capacity));
+ 					mcSetDisplayObj(clone_mc, dobj);
+ 				} else if (dobj->sprite_display_list != NULL) {
+ 					// Free nested child sprite lists, then zero the entries (mirrors
+@@ -3272,11 +3272,11 @@ MovieClip* ng_cloneSpriteFromMC(SWFAppContext* app_context, MovieClip* src_mc,
+ 				DisplayObject* saved_sprite_obj = g_current_sprite_obj;
+ 				int            saved_catch_up = catch_up_mode;
+ 
+-				DisplayObject* dobj = calloc(1, sizeof(DisplayObject));
++				DisplayObject* dobj = dlNewEntry();
+ 				dobj->char_id = src_cid;
+ 				dobj->sprite_dl_capacity = 64;
+ 				// HCALLOC (not calloc): see ng_cloneSprite re-clone note above.
+-				dlSetList(dobj, HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject)));
++				dlSetList(dobj, dlNewList(app_context, dobj->sprite_dl_capacity));
+ 				dobj->sprite_max_depth = 0;
+ 				mcSetDisplayObj(clone_mc, dobj);
+ 
+@@ -3413,13 +3413,13 @@ MovieClip* ng_duplicateMovieClip(SWFAppContext* app_context, const char* source_
+ 				int            saved_catch_up = catch_up_mode;
+ 
+ 				if (clone_mc->display_obj == NULL) {
+-					DisplayObject* dobj = calloc(1, sizeof(DisplayObject));
++					DisplayObject* dobj = dlNewEntry();
+ 					dobj->char_id = cid;
+ 					dobj->sprite_dl_capacity = 64;
+ 					// HCALLOC (not calloc): growth paths realloc/FREE this buffer on
+ 					// the custom heap (ng_spriteDLRealloc); a calloc'd buffer would
+ 					// SIGABRT heap_free's ownership check.
+-					dlSetList(dobj, HCALLOC(dobj->sprite_dl_capacity, sizeof(DisplayObject)));
++					dlSetList(dobj, dlNewList(app_context, dobj->sprite_dl_capacity));
+ 					dobj->sprite_max_depth = 0;
+ 					mcSetDisplayObj(clone_mc, dobj);
+ 				}
