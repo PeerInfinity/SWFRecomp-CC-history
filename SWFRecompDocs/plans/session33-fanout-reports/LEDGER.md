@@ -66,6 +66,9 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 59 | w5-text-runtime | `39b361707` | seven new rows pass | the seven, new, pass; no other flips | "Before and after" and "Prices" in its report: `avm2_text_high` 3,687 to 1,974, `acid-text-x` and `acid-text-6` nearer; farther from Flash: `acid-text-4`, `duplicate_font`, `acid-text`, `acid-textfield`, `acid-textfield-scroll`, `acid`; `away3d` 2,547 to 3,458 (golden is Ruffle's) |
 | 60 | w2-enterframe-goto, third delivery | `874af0674` | **`regression/avm1_loaded_clips_order` fail to pass**; new `avm1_load_ticks`, `avm1_loaded_goto_unloads`, `avm1_loaded_goto_from_loaded` pass, both modes | none | 244 load and goto rows in graphics, 120 in no-graphics, on the tree with 58 to 60: only the known reds `avm1_loads_avm2` and `avm1_root_place_after_loaded_movie`. `graphics/three_boxes` links in a browser build |
 | 61 | w6-edge-switch, default set to accurate (⚖ the maintainer 2026-12-25; three games timed) | `d457425b5` | none | none | browser builds hold both ways of drawing edges. On the tree with 58 to 60 "fast" equals a build without the scan in 39 of 39 text and mask pictures; graded builds draw as before. Accurate costs 28 MB more GPU memory and 61 MB more heap |
+| 62 | w7-field-variables (first delivery) | `b21b3133c` | none | five new rows, exact | a text field shows its variable whoever writes it, and only its own, in all builds. Flash answered later that a clip made by a script in a later frame can be bound too, and that a waiting path is looked up from the root: second delivery asked for |
+| 63 | w7-align-zones | `2e1562aea` | none | six new rows; seven limits far lower | `acid-text-4` 34,959 to 1,605 wrong channels, `avm2_advanced_hints` 72,486 to 480. Slightly farther by goldens that are not Flash's: `acid-text`, `acid-chars`, `acid-color-0`, `duplicate_font` |
+| 64 | w7-event-order | `234836988` | `avm1_root_place_after_loaded_movie` to pass; ten new rows | none | order of loads, of mouse events, and `hitTest` in the frame of a move |
 
 **Merged by hand:** 42 and 36 both changed `morph_matrix`: neither rule fitted all pictures, "only the place of a bitmap is rounded" does (`0dfb5f230`). 41 and 45 both added a queue field `held`; the second is `wait_load` now.
 
@@ -126,7 +129,10 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 - #11: graphics (full, images) 51851584261 and no-graphics (full) 51851593952, both on `0d31a7b94`: landings 53 to 57 (results `762396f14`, `f06c8488e`; baselines `f706dd8b9`, `c1fa19022`). **Ledger-exact, 0 regressions in either mode.** The job "WASM link-smoke" is green in both.
   Trace: graphics 5,377 pass / 81 ruffle_matched / 77 output_mismatch of 5,535 (5,356 of 5,516 before), no-graphics 5,375 / 81 / 79. `avm2/mouse_pick_loader_avm1` and `from_shumway/avm1movie`, lost in #10, pass again; all 19 new rows pass.
   Pictures: 844 pass / 41 fail / 9 ignored of 894 (832 / 41 / 9 of 882). The twelve new ones pass, none lost.
-- #12: running since 14:36 PT on `e9ecbed1f`: 51858307825 and 51858310602, landings 58 to 61.
+- #12: graphics (full, images) 51858307825 and no-graphics (full) 51858310602, both on `e9ecbed1f`: landings 58 to 61 (results `d8f376f37`, `ee7be363e`; baselines `762396f14`, `f06c8488e`). **0 regressions in either mode.** "WASM link-smoke" is green in both.
+  Trace: graphics 5,391 pass / 81 ruffle_matched / 76 output_mismatch of 5,548, no-graphics 5,389 / 81 / 78. `avm1_loaded_clips_order`, red since landing 50, passes; all 13 new rows pass.
+  Pictures: 854 pass / 41 fail / 9 ignored of 904 (844 / 41 / 9 of 894). The ten new ones pass, none lost.
+- #13: running since 15:58 PT on `a9af2899b`: 51867332619 (graphics, full, images) and 51867335084 (no-graphics, full), landings 62 to 64. Baselines `d8f376f37`, `ee7be363e`.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 

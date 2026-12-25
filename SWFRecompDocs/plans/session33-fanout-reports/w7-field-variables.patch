@@ -1,0 +1,2356 @@
+diff --git a/SWFModernRuntime/include/libswf/tag.h b/SWFModernRuntime/include/libswf/tag.h
+index 60d08eae..d2447f64 100644
+--- a/SWFModernRuntime/include/libswf/tag.h
++++ b/SWFModernRuntime/include/libswf/tag.h
+@@ -488,25 +488,12 @@ int ng_localBoundsOfDL(DisplayObject* dl, size_t dl_max,
+ // TextField variable binding — called from tag_stubs.c at placement time
+ void actionInitTextFieldVariable(SWFAppContext* app_context, const char* var_name, const char* init_text);
+ 
+-// Phase B (textfield-variable-binding-plan.md): try to bind a placed
+-// TextField's variable to its parent's scope.
+-//   set_initial_value=1: at placement / wrapper creation. Initial-value
+-//     direction matches Flash: variable wins if defined, else TF.text seeds
+-//     the variable.
+-//   set_initial_value=0: retry from the unbound queue (variable was already
+-//     handled when the TF was first queued; just confirm the path resolves).
+-// Returns 1 if binding resolved (or no variable to bind); 0 if the path
+-// can't be resolved yet (caller queues the TF for retry).
+-int actionTryBindTextFieldVariable(SWFAppContext* app_context, MovieClip* tf_mc, int set_initial_value);
+-
+-// Retry every TF in the unbound queue. Drains those whose path now resolves.
+-// Called per-tick from the frame loop, mirroring Ruffle's bind_variables
+-// invocation from MovieClip::run_frame_avm1.
+-int actionRetryUnboundTextFields(SWFAppContext* app_context);
+-
+-// Push a TF MC onto the unbound queue (called from placement when the bind
+-// path can't be resolved yet). Idempotent.
++// Bind a placed text field to the variable its tag names. 1: bound, or it names none.
++// 0: there is no such clip yet; hand the field to actionUnboundTextFieldsPush, and the clip
++// that comes to stand there takes it when the variable is written.
++int actionTryBindTextFieldVariable(SWFAppContext* app_context, MovieClip* tf_mc);
+ void actionUnboundTextFieldsPush(MovieClip* mc);
++void actionBindWaitingTextFields(void);
+ 
+ // Drop a freed/unloaded MC from the unbound queue (called from MC destruction
+ // sites to avoid retrying dangling pointers).
+@@ -516,7 +503,7 @@ void actionUnboundTextFieldsDrop(MovieClip* mc);
+ // actionRegisterTextFieldBinding records (tf, var_name) on the container;
+ // actionNotifyPropertyChange propagates a property write to bound TFs;
+ // actionUnregisterTextFieldBindings drains all bindings on container unload
+-// (and pushes the TFs back to the unbound retry queue).
++// (and pushes the TFs back to the waiting fields).
+ void actionRegisterTextFieldBinding(MovieClip* container, MovieClip* tf_mc, const char* variable_name);
+ int  actionNotifyPropertyChange(SWFAppContext* app_context, MovieClip* container,
+ 	const char* prop_name, u32 prop_name_len, ActionVar* value);
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index 0e50151c..c38cf124 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -27203,6 +27203,8 @@ void mcSetDepth(MovieClip* mc, int depth)
+ {
+ 	const int was_dead = mc->depth == INT_MIN;
+ 	mc->depth_rw = depth;
++	// A clip that is gone lets go of the text fields its variables were shown in.
++	if (depth == INT_MIN && mc->avm1_text_field_bindings != NULL) actionUnregisterTextFieldBindings(mc);
+ 	g_clip_links_gen++;
+ 	if (mc->cache_slot == 0) return;
+ 	crLinkDepth(mc->cache_slot - 1);
+@@ -27887,6 +27889,8 @@ static size_t extractTextFieldParams(SWFAppContext* app_context, MovieClip* mc,
+ 	int* out_word_wrap, int* out_field_width_twips,
+ 	int* out_left_margin_twips, int* out_right_margin_twips, int* out_indent_twips);
+ static void applyAutoSize(SWFAppContext* app_context, MovieClip* mc, int skip_if_empty);
++static void tf_snf_apply_pending(SWFAppContext* app_context, MovieClip* mc, int full);
++static int tf_ps_text_assign(MovieClip* mc, const ActionVar* value);
+ static int tf_embedded_font_missing(MovieClip* mc, u16 font_id);
+ static size_t tf_drop_missing_runs(MovieClip* mc, char* utf8, size_t len);
+ static void tf_note_font_style(SWFAppContext* app_context, MovieClip* mc, int missing);
+@@ -28053,32 +28057,44 @@ static int mc_is_nonscriptable_shape(MovieClip* mc) {
+ 	return !ng_isScriptableChar(cid);
+ }
+ 
+-// Unbound-TextField retry queue. Mirrors Ruffle's
+-// `context.unbound_text_fields: Vec<EditText>` (core/src/context.rs). When a
+-// TF placement attempts to bind a path variable whose container path can't yet
+-// be resolved (e.g. `_root.mc.var` placed before `mc`), the TF MC is pushed
+-// here; actionRetryUnboundTextFields() retries each entry per tick and removes
+-// the ones that bind successfully. Fixed-size array — empirically 64 entries
+-// covers every test we've seen with cross-clip path bindings.
++// Fields that wait for the clip their variable names. The clip takes the field when the variable is
++// written (tfBindWaiting). Flash Player 32 binds
++//  - a field placed before its clip in the same frame (from_gnash/misc-ming.all/DefineEditTextVariableNameTest);
++//  - a field whose clip went away and was put back later (avm1/textfield_variable);
++// and not a field whose clip a script makes in a later frame (regression/avm1_edittext_path_variable_scope, t5).
++// Not measured: the timeline placing the clip in a later frame, which binds here as in Ruffle.
++// A full queue drops the field.
+ #define UNBOUND_TF_MAX 64
+ static MovieClip* g_unbound_textfields[UNBOUND_TF_MAX];
+ static int g_unbound_textfield_count;
++static char* g_unbound_textfield_vars[UNBOUND_TF_MAX];
++enum { TF_WAIT_FRAME, TF_WAIT_PLACED, TF_WAIT_ANY };
++static int g_unbound_textfield_wait[UNBOUND_TF_MAX];   // any clip: in the field's first frame, or once it was bound
+ 
+-static void unbound_tf_push(MovieClip* mc)
++// Takes over `var_name`.
++static void unbound_tf_push(MovieClip* mc, char* var_name, int wait)
+ {
+-	if (mc == NULL) return;
+-	for (int i = 0; i < g_unbound_textfield_count; i++) {
+-		if (g_unbound_textfields[i] == mc) return;  // already queued
++	int i = 0;
++	while (i < g_unbound_textfield_count && g_unbound_textfields[i] != mc) i++;
++	if (mc == NULL || var_name == NULL || i >= UNBOUND_TF_MAX) { free(var_name); return; }
++	if (i == g_unbound_textfield_count) {
++		g_unbound_textfields[i] = mc;
++		g_unbound_textfield_count++;
++	} else {
++		free(g_unbound_textfield_vars[i]);
+ 	}
+-	if (g_unbound_textfield_count < UNBOUND_TF_MAX)
+-		g_unbound_textfields[g_unbound_textfield_count++] = mc;
++	g_unbound_textfield_vars[i] = var_name;
++	g_unbound_textfield_wait[i] = wait;
+ }
+ 
+ static void unbound_tf_remove_at(int idx)
+ {
+ 	if (idx < 0 || idx >= g_unbound_textfield_count) return;
+-	// Swap-remove (order doesn't matter for retry semantics).
++	// Swap-remove (the order does not matter).
++	free(g_unbound_textfield_vars[idx]);
+ 	g_unbound_textfields[idx] = g_unbound_textfields[g_unbound_textfield_count - 1];
++	g_unbound_textfield_vars[idx] = g_unbound_textfield_vars[g_unbound_textfield_count - 1];
++	g_unbound_textfield_wait[idx] = g_unbound_textfield_wait[g_unbound_textfield_count - 1];
+ 	g_unbound_textfield_count--;
+ }
+ 
+@@ -28092,10 +28108,11 @@ void actionUnboundTextFieldsDrop(MovieClip* mc)
+ 	}
+ }
+ 
+-// Push a TF MC onto the unbound queue. Idempotent (won't add a duplicate).
++// A field whose DefineEditText names a variable of a clip that is not there yet.
+ void actionUnboundTextFieldsPush(MovieClip* mc)
+ {
+-	unbound_tf_push(mc);
++	const char* var_name = mc != NULL && mc->ng_textfield_idx >= 0 ? ng_getTextFieldVariableName(mc->ng_textfield_idx) : NULL;
++	if (var_name != NULL) unbound_tf_push(mc, strdup(var_name), TF_WAIT_FRAME);
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -28154,9 +28171,11 @@ void actionUnregisterTextFieldBindings(MovieClip* container)
+ 	if (container == NULL || container->avm1_text_field_bindings == NULL) return;
+ 	for (u16 i = 0; i < container->avm1_text_field_binding_count; i++) {
+ 		MovieClip* tf_mc = container->avm1_text_field_bindings[i].text_field;
+-		free(container->avm1_text_field_bindings[i].variable_name);
++		char* var_name = container->avm1_text_field_bindings[i].variable_name;
+ 		container->avm1_text_field_bindings[i].variable_name = NULL;
+-		if (tf_mc != NULL) unbound_tf_push(tf_mc);
++		// A plain name is a variable of the clip the field stands in, and goes with it.
++		if (var_name != NULL && strpbrk(var_name, ".:") != NULL) unbound_tf_push(tf_mc, var_name, TF_WAIT_ANY);
++		else free(var_name);
+ 	}
+ 	free(container->avm1_text_field_bindings);
+ 	container->avm1_text_field_bindings = NULL;
+@@ -28348,15 +28367,17 @@ static MovieClip* tfVarWalkClipPath(MovieClip* scope, const char* path, u32 len)
+ 	u32 i = 0;
+ 	int first = 1;
+ 	int ci = (g_swf_version <= 6);
++	int slash = memchr(path, '/', len) != NULL;   // "/a/b", "../a": a dot is no separator there
++	if (slash && path[0] == '/') { cur = &root_movieclip; first = 0; i = 1; }
+ 	while (i < len) {
+ 		u32 j = i;
+-		while (j < len && path[j] != '.' && path[j] != ':') j++;
++		while (j < len && path[j] != ':' && (slash ? path[j] != '/' : path[j] != '.')) j++;
+ 		u32 sl = j - i;
+ 		const char* sg = path + i;
+ 		if (sl == 0) return NULL;
+ 		if (first && sl == 5 && strncmp(sg, "_root", 5) == 0) cur = &root_movieclip;
+ 		else if (first && sl == 4 && strncmp(sg, "this", 4) == 0) { /* cur = scope */ }
+-		else if (sl == 7 && strncmp(sg, "_parent", 7) == 0) {
++		else if ((sl == 7 && strncmp(sg, "_parent", 7) == 0) || (slash && sl == 2 && strncmp(sg, "..", 2) == 0)) {
+ 			if (cur->parent == NULL) return NULL;
+ 			cur = cur->parent;
+ 		} else if (sg[0] == '_') {
+@@ -28400,15 +28421,82 @@ static void tfVarResolveTarget(SWFAppContext* app_context, MovieClip* tf_mc,
+ 	if (scope != saved) actionSetCurrentContext(saved);
+ }
+ 
++// The value of a field's variable becomes its text: HTML in a field with `html` on.
++static void tfShowText(SWFAppContext* app_context, MovieClip* tf_mc, const uint16_t* text_u16, u32 text_len)
++{
++	ASObject* props = (ASObject*) tf_mc->dynamic_props;
++	u16 tf_flags = ng_getTextFieldFlags(tf_mc->ng_textfield_idx);
++	int is_html = (tf_flags & 0x0040) != 0;
++	{
++		ActionVar* html_prop = getProperty(props, "html", 4);
++		if (html_prop != NULL && html_prop->type == ACTION_STACK_VALUE_BOOLEAN)
++			is_html = html_prop->data.numeric_value ? 1 : 0;
++	}
++
++	static const uint16_t no_text[1] = { 0 };
++	if (text_u16 == NULL) { text_u16 = no_text; text_len = 0; }
++	if (is_html) {
++		// Set the htmlText property first so a subsequent re-read sees the
++		// new value; the helper below rebuilds the TFRunTable and projects
++		// plain text into props["text"] + props["length"]. Without the
++		// helper, the render path keeps reading the static-initial
++		// TFRunTable and renders the wrong content.
++		ActionVar html_val = {0};
++		html_val.type = ACTION_STACK_VALUE_STRING;
++		html_val.str_size = text_len;
++		VAL(u64, &html_val.data.numeric_value) = (u64)text_u16;
++		setProperty(app_context, props, "htmlText", 8, &html_val);
++		tfRebuildFromHtml(app_context, tf_mc, text_u16, text_len);
++	} else {
++		ActionVar text_val = {0};
++		text_val.type = ACTION_STACK_VALUE_STRING;
++		text_val.str_size = text_len;
++		VAL(u64, &text_val.data.numeric_value) = (u64)text_u16;
++		// As `field.text = ...` does: one span of the field's format, no runs of an older text.
++		if (!tf_ps_text_assign(tf_mc, &text_val)) tf_snf_apply_pending(app_context, tf_mc, 1);
++		ActionVar raw_val = {0};
++		raw_val.type = ACTION_STACK_VALUE_F64;
++		setProperty(app_context, props, "_tf_raw_content", 15, &raw_val);
++		setProperty(app_context, props, "htmlText", 8, &text_val);
++		TFRunTable* table = tf_find_table(tf_mc);
++		if (table != NULL) {
++			table->mc = NULL;
++			table->run_count = 0;
++			table->text_len = 0;
++			table->from_html_text = 0;
++		}
++		setProperty(app_context, props, "text", 4, &text_val);
++		ActionVar len_val = {0};
++		len_val.type = ACTION_STACK_VALUE_F64;
++		VAL(double, &len_val.data.numeric_value) = (double)text_len;
++		setProperty(app_context, props, "length", 6, &len_val);
++	}
++	applyAutoSize(app_context, tf_mc, 0);
++}
++
++static void tfShowValue(SWFAppContext* app_context, MovieClip* tf_mc, ActionVar* value)
++{
++	if (tf_mc->dynamic_props == NULL) return;
++	if (value->type == ACTION_STACK_VALUE_STRING) {
++		tfShowText(app_context, tf_mc, varGetU16Ptr(value), value->str_size);
++		return;
++	}
++	char buf[512];
++	const int n = varToStringBuf(app_context, value, buf, sizeof(buf));
++	u32 len = 0;
++	const uint16_t* u = utf8_to_u16(app_context, buf, n > 0 ? (u32) n : 0, &len);
++	tfShowText(app_context, tf_mc, u, len);
++}
++
++static MovieClip* g_tf_notify_source = NULL;   // the field whose own text set the variable
++
+ int actionNotifyPropertyChange(SWFAppContext* app_context, MovieClip* container,
+ 	const char* prop_name, u32 prop_name_len, ActionVar* value)
+ {
+ 	if (container == NULL || container->avm1_text_field_bindings == NULL) return 0;
+ 	if (value->type == ACTION_STACK_VALUE_HOLE) return 0;
+-	// SWF7+: a bound property set to undefined shows "undefined" (Ruffle
+-	// notify_property_change coerce_to_string; gnash TextField.as:777-783).
+-	// SWF6 and below keep the old skip (ToString gives "" there anyway).
+-	if (value->type == ACTION_STACK_VALUE_UNDEFINED && g_swf_version < 7) return 0;
++	// A bound property set to undefined shows "undefined" in SWF 7+ (gnash TextField.as:777-783)
++	// and nothing in SWF 6 and below (FP32, regression/avm1_field_variable_values_v6).
+ 
+ 	int notified = 0;
+ 	int case_sensitive = (g_swf_version >= 7);
+@@ -28443,12 +28531,13 @@ int actionNotifyPropertyChange(SWFAppContext* app_context, MovieClip* container,
+ 		if (!match) continue;
+ 
+ 		MovieClip* tf_mc = b->text_field;
+-		if (tf_mc->depth == INT_MIN || tf_mc->dynamic_props == NULL) continue;
++		if (tf_mc == g_tf_notify_source || tf_mc->depth == INT_MIN || tf_mc->dynamic_props == NULL) continue;
+ 		ASObject* props = (ASObject*) tf_mc->dynamic_props;
+ 
+ 		if (!coerced) {
+ 			char _sv_buf[512];
+-			int n = varToStringBuf(app_context, value, _sv_buf, sizeof(_sv_buf));
++			int n = value->type == ACTION_STACK_VALUE_UNDEFINED && g_swf_version < 7 ? 0
++				: varToStringBuf(app_context, value, _sv_buf, sizeof(_sv_buf));
+ 			if (n > 0) {
+ 				u32 _u16_len;
+ 				text_u16 = utf8_to_u16(app_context, _sv_buf, (u32)n, &_u16_len);
+@@ -28456,70 +28545,84 @@ int actionNotifyPropertyChange(SWFAppContext* app_context, MovieClip* container,
+ 			}
+ 			coerced = 1;
+ 		}
+-		if (text_u16 == NULL) continue;
+-
+-		u16 tf_flags = ng_getTextFieldFlags(tf_mc->ng_textfield_idx);
+-		int is_html = (tf_flags & 0x0040) != 0;
+-		if (is_html) {
+-			ActionVar* html_prop = getProperty(props, "html", 4);
+-			if (html_prop != NULL && html_prop->type == ACTION_STACK_VALUE_BOOLEAN)
+-				is_html = html_prop->data.numeric_value ? 1 : 0;
+-		}
+-
+-		if (is_html && text_len > 0) {
+-			// Set the htmlText property first so a subsequent re-read sees the
+-			// new value; the helper below rebuilds the TFRunTable and projects
+-			// plain text into props["text"] + props["length"]. Without the
+-			// helper, the render path keeps reading the static-initial
+-			// TFRunTable and renders the wrong content.
+-			ActionVar html_val = {0};
+-			html_val.type = ACTION_STACK_VALUE_STRING;
+-			html_val.str_size = text_len;
+-			VAL(u64, &html_val.data.numeric_value) = (u64)text_u16;
+-			setProperty(app_context, props, "htmlText", 8, &html_val);
+-			tfRebuildFromHtml(app_context, tf_mc, text_u16, text_len);
+-		} else {
+-			ActionVar text_val = {0};
+-			text_val.type = ACTION_STACK_VALUE_STRING;
+-			text_val.str_size = text_len;
+-			VAL(u64, &text_val.data.numeric_value) = (u64)text_u16;
+-			setProperty(app_context, props, "text", 4, &text_val);
+-			ActionVar len_val = {0};
+-			len_val.type = ACTION_STACK_VALUE_F64;
+-			VAL(double, &len_val.data.numeric_value) = (double)text_len;
+-			setProperty(app_context, props, "length", 6, &len_val);
+-		}
++		tfShowText(app_context, tf_mc, text_u16, text_len);
+ 		notified++;
+ 	}
+ 	return notified;
+ }
+ 
++// The waiting fields whose variable is `name` of `mc`. The write that follows reaches them; a value
++// the variable had before does not (FP32, avm1/textfield_variable "Movie clip recreated").
++static void tfBindWaiting(MovieClip* mc, const char* name, u32 name_len)
++{
++	for (int i = g_unbound_textfield_count - 1; i >= 0; i--) {
++		const char* var_name = g_unbound_textfield_vars[i];
++		const char* sep = var_name != NULL ? tfVarPathSep(var_name) : NULL;
++		if (sep == NULL || strlen(sep + 1) != name_len) continue;
++		if (g_swf_version >= 7 ? memcmp(sep + 1, name, name_len) : strncasecmp(sep + 1, name, name_len)) continue;
++		MovieClip* tf_mc = g_unbound_textfields[i];
++		if (tf_mc->depth == INT_MIN || (g_unbound_textfield_wait[i] == TF_WAIT_PLACED && mc->depth >= 0)) continue;
++		if (tfVarWalkClipPath(tfVarScopeClip(tf_mc), var_name, (u32)(sep - var_name)) != mc) continue;
++		actionRegisterTextFieldBinding(mc, tf_mc, var_name);
++		unbound_tf_remove_at(i);
++	}
++}
++
++// End of a frame: a field whose clip came in the same frame is bound to it from now on. Fields
++// that are gone wait no longer.
++void actionBindWaitingTextFields(void)
++{
++	for (int i = g_unbound_textfield_count - 1; i >= 0; i--) {
++		MovieClip* tf_mc = g_unbound_textfields[i];
++		if (tf_mc->depth == INT_MIN || tf_mc->avm1_removed) { unbound_tf_remove_at(i); continue; }
++		if (g_unbound_textfield_wait[i] != TF_WAIT_FRAME) continue;
++		const char* var_name = g_unbound_textfield_vars[i];
++		const char* sep = tfVarPathSep(var_name);
++		MovieClip* clip = sep != NULL ? tfVarWalkClipPath(tfVarScopeClip(tf_mc), var_name, (u32)(sep - var_name)) : NULL;
++		g_unbound_textfield_wait[i] = TF_WAIT_PLACED;
++		if (clip == NULL && sep != NULL) continue;
++		if (clip != NULL) actionRegisterTextFieldBinding(clip, tf_mc, var_name);
++		unbound_tf_remove_at(i);
++	}
++}
++
++// A variable of a clip (or of the root) got a value: every field bound to it shows it,
++// whoever wrote it (a plain `x = 1` or `var x` of a frame script, `with`, a path, a member)
++// and in every build. A field is bound to one variable of one clip, so a variable of the
++// same name elsewhere is not its own (regression/avm1_field_variable_v6). `mc` NULL: the
++// value went to an object that is no clip.
++static void tfVariableWritten(SWFAppContext* app_context, MovieClip* mc,
++	const char* name, u32 name_len, ActionVar* value)
++{
++	if (mc == NULL) return;
++	if (g_unbound_textfield_count != 0) tfBindWaiting(mc, name, name_len);
++	if (mc->avm1_text_field_binding_count != 0)
++		actionNotifyPropertyChange(app_context, mc, name, name_len, value);
++}
++
++// The same for a value that is the new text of the field `source`.
++static void tfTextWritten(SWFAppContext* app_context, MovieClip* mc, MovieClip* source,
++	const char* name, u32 name_len, ActionVar* value)
++{
++	MovieClip* saved = g_tf_notify_source;
++	g_tf_notify_source = source;
++	tfVariableWritten(app_context, mc, name, name_len, value);
++	g_tf_notify_source = saved;
++}
++
+ // Try to bind a TextField MovieClip's variable to its parent's scope. Mirrors
+ // Ruffle's EditText::try_bind_text_field_variable (core/src/display_object/edit_text.rs).
+ //
+-// set_initial_value:
+-//   1 = initial bind at placement / wrapper creation. If the variable already
+-//       has a defined value, copy it into TF.text (variable wins). Otherwise,
+-//       if TF.text is non-empty, seed the variable with TF.text (TF wins).
+-//   0 = retry from the unbound queue. Just confirm the path resolves; don't
+-//       redo the initial-value copy.
++// If the variable has a defined value, that becomes the field's text (the variable wins);
++// otherwise a text that is not empty becomes the variable's value.
+ //
+-// Returns 1 if the binding resolved (or there was no variable to bind);
+-// 0 if the path couldn't be resolved (caller should keep TF in the unbound
+-// queue for retry).
++// Returns 1 if the binding resolved (or there was no variable to bind), 0 if the path leads to no
++// clip yet (the caller hands the field to actionUnboundTextFieldsPush).
+ //
+-// Idempotent: calling repeatedly is safe — the "variable" / "text" properties
+-// on the TF are just overwritten with current values.
+-// Bumped whenever a textfield's "variable" binding is (re)established. Invalidates
+-// ng_syncVarToTextFields' bound-name fast-reject cache (see there). Bumping on
+-// ADDITION is what matters for correctness; stale names left after a binding is
+-// removed only cause a rare wasted full scan, never a missed sync.
+-size_t g_tf_bound_gen = 0;
+-
+-int actionTryBindTextFieldVariable(SWFAppContext* app_context, MovieClip* tf_mc, int set_initial_value)
++// Calling it again is safe.
++int actionTryBindTextFieldVariable(SWFAppContext* app_context, MovieClip* tf_mc)
+ {
+ 	if (tf_mc == NULL || tf_mc->ng_textfield_idx < 0) return 1;
+-	g_tf_bound_gen++;   // a binding may be (re)established below — invalidate the fast-reject cache
+ 	ASObject* props = (ASObject*) tf_mc->dynamic_props;
+ 	if (props == NULL) return 1;
+ 
+@@ -28554,8 +28657,7 @@ int actionTryBindTextFieldVariable(SWFAppContext* app_context, MovieClip* tf_mc,
+ 		// Ruffle resolve_variable_path(parent, path): a path resolves from
+ 		// the field's parent (climbed past AVM1 buttons), not from whatever
+ 		// context is current. regression avm1_button_textfield_path_binding;
+-		// s27 item 2: every field, not only button children (also the
+-		// actionRetryUnboundTextFields retry, which runs from any clip).
++		// s27 item 2: every field, not only button children.
+ 		ActionVar cvar;
+ 		tfVarResolveTarget(app_context, tf_mc, var_name, container_path_len, &cvar);
+ 
+@@ -28590,12 +28692,6 @@ int actionTryBindTextFieldVariable(SWFAppContext* app_context, MovieClip* tf_mc,
+ 
+ 	if (container == NULL) return 0;
+ 
+-	// Retry path — binding resolved, done. s27 w2: Flash refutes Ruffle's
+-	// late registration here (Flash 32: a field whose target clip appears
+-	// later never sees later writes; regression
+-	// avm1_edittext_path_variable_scope, `s.t5.text=L`).
+-	if (!set_initial_value) return 1;
+-
+ 	// Set-initial-value direction: variable wins if defined; otherwise TF.text
+ 	// seeds the variable.
+ 	ActionVar existing_val = {0};
+@@ -28622,44 +28718,9 @@ int actionTryBindTextFieldVariable(SWFAppContext* app_context, MovieClip* tf_mc,
+ 	}
+ 
+ 	if (has_existing) {
+-		// Variable wins — copy to TF. For HTML fields, route through
+-		// tfRebuildFromHtml so the TFRunTable (the render path's text source)
+-		// gets rebuilt — not just the property bag. Without this, the
+-		// TFRunTable retains the static initial text and the render path
+-		// emits the wrong content. Mirrors Bug A's fix in
+-		// actionNotifyPropertyChange; same shape, placement-time call site.
+-		// Key test: from_shumway/avm1/text-bind's last_frame capture, which
+-		// renders the morph-re-placement (char_id=3) — bound to
+-		// _root.testField="SUCCESS" but with static initial text "FAILED".
+-		if (is_html && existing_val.type == ACTION_STACK_VALUE_STRING) {
+-			setProperty(app_context, props, "htmlText", 8, &existing_val);
+-			const uint16_t* u16 = varGetU16Ptr(&existing_val);
+-			if (u16 != NULL) {
+-				tfRebuildFromHtml(app_context, tf_mc, u16, existing_val.str_size);
+-			}
+-		} else {
+-			// Coerce the bound value to a string for display. The render path
+-			// reads `text` as a UTF-16 string, and AVM1 TextField.text is always
+-			// a string — so a numeric bound variable (e.g. Tetris's
+-			// `startLevel` = 1, an F64) must be stringified or the field renders
+-			// blank. Mirrors ng_syncVarToTextFields' coercion (the later-write
+-			// path already does this); this is the initial-bind counterpart.
+-			ActionVar text_val = existing_val;
+-			if (existing_val.type != ACTION_STACK_VALUE_STRING) {
+-				char _sv_buf[512];
+-				int _n = varToStringBuf(app_context, &existing_val, _sv_buf, sizeof(_sv_buf));
+-				u32 _u16_len = 0;
+-				uint16_t* _u16 = utf8_to_u16(app_context, _sv_buf, _n > 0 ? (u32)_n : 0, &_u16_len);
+-				text_val.type = ACTION_STACK_VALUE_STRING;
+-				text_val.str_size = _u16_len;
+-				VAL(u64, &text_val.data.numeric_value) = (u64)_u16;
+-			}
+-			setProperty(app_context, props, "text", 4, &text_val);
+-			ActionVar len_val = {0};
+-			len_val.type = ACTION_STACK_VALUE_F64;
+-			VAL(double, &len_val.data.numeric_value) = (double)text_val.str_size;
+-			setProperty(app_context, props, "length", 6, &len_val);
+-		}
++		// Variable wins: its value is the text (HTML in an HTML field:
++		// from_shumway/avm1/text-bind's last frame).
++		tfShowValue(app_context, tf_mc, &existing_val);
+ 	} else {
+ 		// TF wins — seed the variable with TF.text if non-empty. Skip when
+ 		// initial text is empty; Flash leaves the variable undefined in that
+@@ -28679,8 +28740,7 @@ int actionTryBindTextFieldVariable(SWFAppContext* app_context, MovieClip* tf_mc,
+ 
+ 	// Phase C: register the (TF, var_name) binding on the container MC so
+ 	// subsequent property writes (via setMember etc.) propagate via the
+-	// avm1_text_field_bindings registry instead of the O(child_mc_count)
+-	// ng_syncVarToTextFields scan. Only registered when the container is a
++	// avm1_text_field_bindings registry. Only registered when the container is a
+ 	// MovieClip — plain Object containers don't carry the binding list.
+ 	if (binding_container_mc != NULL)
+ 		actionRegisterTextFieldBinding(binding_container_mc, tf_mc, var_name);
+@@ -28688,6 +28748,83 @@ int actionTryBindTextFieldVariable(SWFAppContext* app_context, MovieClip* tf_mc,
+ 	return 1;
+ }
+ 
++// Where a field's variable lives: the clip (or NULL) and its properties, and the name
++// there. 0 = the path leads nowhere yet.
++static int tfVarResolve(SWFAppContext* app_context, MovieClip* tf_mc, const char* var_name,
++	MovieClip** clip, ASObject** props, const char** name)
++{
++	const char* sep = tfVarPathSep(var_name);
++	*clip = NULL;
++	*props = NULL;
++	*name = sep != NULL ? sep + 1 : var_name;
++	if (sep == NULL) {
++		*clip = tfVarScopeClip(tf_mc);
++	} else {
++		ActionVar cvar;
++		tfVarResolveTarget(app_context, tf_mc, var_name, (u32)(sep - var_name), &cvar);
++		if (cvar.type == ACTION_STACK_VALUE_MOVIECLIP)
++			*clip = (MovieClip*) VAL(u64, &cvar.data.numeric_value);
++		else if (cvar.type == ACTION_STACK_VALUE_OBJECT)
++			*props = (ASObject*) VAL(u64, &cvar.data.numeric_value);
++	}
++	if (*clip != NULL) {
++		if ((*clip)->dynamic_props == NULL)
++			(*clip)->dynamic_props = (void*) allocDynamicProps(app_context, 4);
++		*props = (ASObject*) (*clip)->dynamic_props;
++	}
++	return *props != NULL && (*name)[0] != '\0';
++}
++
++static void tfDropBinding(MovieClip* tf_mc)
++{
++	extern MovieClip root_movieclip;
++	actionUnboundTextFieldsDrop(tf_mc);
++	actionDropTextFieldBindingForTF(&root_movieclip, tf_mc);
++	for (int i = 0; i < child_mc_count; i++)
++		if (child_mc_cache[i] != NULL) actionDropTextFieldBindingForTF(child_mc_cache[i], tf_mc);
++}
++
++// Runtime `tf.variable = X` on a DefineEditText field. It leaves its old variable. The
++// new one's value becomes the text; without one the field goes back to the text of its
++// tag, and the variable is made with that. `var_name` NULL or empty: bound to nothing.
++static void tfStaticRebindVariable(SWFAppContext* app_context, MovieClip* tf_mc, const char* var_name)
++{
++	extern MovieClip root_movieclip;
++	extern ActionVar* getVariable(char* var_name, size_t key_size);
++	tfDropBinding(tf_mc);
++	if (var_name == NULL || var_name[0] == '\0') return;
++	MovieClip* clip;
++	ASObject* container;
++	const char* name;
++	const int found = tfVarResolve(app_context, tf_mc, var_name, &clip, &container, &name);
++	const u32 name_len = (u32) strlen(name);
++	ActionVar* ev = found ? getProperty(container, name, name_len) : NULL;
++	// Variables of the root may live in the global var_map only.
++	if (ev == NULL && found && clip == &root_movieclip && hasVariable((char*) name, name_len))
++		ev = getVariable((char*) name, name_len);
++	if (ev != NULL && ev->type != ACTION_STACK_VALUE_UNDEFINED) {
++		ActionVar value = *ev;
++		if (clip != NULL) actionRegisterTextFieldBinding(clip, tf_mc, var_name);
++		tfShowValue(app_context, tf_mc, &value);
++		return;
++	}
++	const char* tag_text = ng_getTextFieldInitialTextByIdx(tf_mc->ng_textfield_idx);
++	u32 n = 0;
++	const uint16_t* u = utf8_to_u16(app_context, tag_text, (u32) strlen(tag_text), &n);
++	ActionVar text = {0};
++	text.type = ACTION_STACK_VALUE_STRING;
++	text.str_size = n;
++	VAL(u64, &text.data.numeric_value) = (u64) u;
++	if (found) {
++		setProperty(app_context, container, name, name_len, &text);
++		if (clip == &root_movieclip) setVariableByName(name, &text);
++		if (clip != NULL) actionRegisterTextFieldBinding(clip, tf_mc, var_name);
++	} else {
++		unbound_tf_push(tf_mc, strdup(var_name), TF_WAIT_FRAME);
++	}
++	tfShowValue(app_context, tf_mc, &text);
++}
++
+ // Runtime `tf.variable = X` on a createTextField field (ng_textfield_idx == -2,
+ // no DefineEditText metadata). Flash semantics (gnash TextField.as:748-772):
+ //   - the field's text is NOT reset and the variable is NOT created when it
+@@ -28704,11 +28841,7 @@ static void tfDynamicRebindVariable(SWFAppContext* app_context, MovieClip* tf_mc
+ 	extern MovieClip root_movieclip;
+ 	extern ActionVar* getVariable(char* var_name, size_t key_size);
+ 	if (tf_mc == NULL || tf_mc->ng_textfield_idx != -2 || tf_mc->dynamic_props == NULL) return;
+-	g_tf_bound_gen++;
+-	// Clear any previous registration of this field.
+-	actionDropTextFieldBindingForTF(&root_movieclip, tf_mc);
+-	for (int i = 0; i < child_mc_count; i++)
+-		if (child_mc_cache[i] != NULL) actionDropTextFieldBindingForTF(child_mc_cache[i], tf_mc);
++	tfDropBinding(tf_mc);
+ 
+ 	ASObject* props = (ASObject*) tf_mc->dynamic_props;
+ 	ActionVar* vp = getProperty(props, "variable", 8);
+@@ -28767,31 +28900,8 @@ static void tfDynamicRebindVariable(SWFAppContext* app_context, MovieClip* tf_mc
+ 	}
+ 	if (container_mc != NULL)
+ 		actionRegisterTextFieldBinding(container_mc, tf_mc, var_name);
+-}
+-
+-// Retry every TF in the unbound queue. Mirrors Ruffle's
+-// `Avm1TextFieldBinding::bind_variables` called from
+-// MovieClip::run_frame_avm1 (core/src/display_object/movie_clip.rs:1999).
+-// `set_initial_value=0`: bind silently; don't redo the initial-value copy
+-// (that already ran at placement time when we first queued).
+-int actionRetryUnboundTextFields(SWFAppContext* app_context)
+-{
+-	int resolved = 0;
+-	int i = 0;
+-	while (i < g_unbound_textfield_count) {
+-		MovieClip* tf_mc = g_unbound_textfields[i];
+-		if (tf_mc == NULL || tf_mc->depth == INT_MIN || tf_mc->ng_textfield_idx < 0) {
+-			unbound_tf_remove_at(i);
+-			continue;
+-		}
+-		if (actionTryBindTextFieldVariable(app_context, tf_mc, /*set_initial_value=*/0)) {
+-			unbound_tf_remove_at(i);
+-			resolved++;
+-			continue;
+-		}
+-		i++;
+-	}
+-	return resolved;
++	else if (container == NULL)
++		unbound_tf_push(tf_mc, strdup(var_name), TF_WAIT_FRAME);
+ }
+ 
+ // Cheap first-byte pre-reject for the child_mc_cache scan below. swf_name_match
+@@ -29099,7 +29209,7 @@ static MovieClip* findOrCreateMovieClipScan(SWFAppContext* app_context, const ch
+ 				// ng_on_place_object2's eager-bind path — this lazy site
+ 				// just drops the binding and waits for actionSetMember to
+ 				// later set up via syncVarToTextFields).
+-				actionTryBindTextFieldVariable(app_context, mc, /*set_initial_value=*/1);
++				actionTryBindTextFieldVariable(app_context, mc);
+ 				// autoSize
+ 				ActionVar autosize_val = {0}; autosize_val.type = ACTION_STACK_VALUE_STRING;
+ 				if (tf_flags & 0x0100) { autosize_val.str_size = 4; VAL(u64, &autosize_val.data.numeric_value) = (u64)u16_left; }
+@@ -29338,8 +29448,8 @@ static MovieClip* findOrCreateMovieClipScan(SWFAppContext* app_context, const ch
+ 				// Phase B: bind variable via consolidated helper. Covers both
+ 				// path-variable and simple-name forms, with the same
+ 				// "variable wins; else TF seeds variable" semantics as
+-				// Ruffle's try_bind_text_field_variable(set_initial_value=1).
+-				actionTryBindTextFieldVariable(app_context, mc, /*set_initial_value=*/1);
++				// Ruffle's try_bind_text_field_variable.
++				actionTryBindTextFieldVariable(app_context, mc);
+ 				// autoSize (from DefineEditText AutoSize flag)
+ 				ActionVar autosize_val = {0};
+ 				autosize_val.type = ACTION_STACK_VALUE_STRING;
+@@ -29450,88 +29560,6 @@ static MovieClip* findOrCreateMovieClipScan(SWFAppContext* app_context, const ch
+ 				mc->width = (float)(bxmax - bxmin) / 20.0f;
+ 				mc->height = (float)(bymax - bymin) / 20.0f;
+ 
+-				// Variable binding: sync text from current variable value.
+-				// The variable was already created at placement time (tagPlaceObject2).
+-				// Here we read the variable's current value and use it as the text.
+-				if (var_name[0] != '\0') {
+-					ActionVar* existing = NULL;
+-					const uint16_t* text_from_var = NULL;
+-					u32 tfv_len = 0;
+-
+-					if (strchr(var_name, '.') == NULL) {
+-						// Simple variable
+-						extern bool hasVariable(char* var_name, size_t key_size);
+-						size_t vlen = strlen(var_name);
+-						if (hasVariable((char*)var_name, vlen)) {
+-							extern ActionVar* getVariable(char* var_name, size_t key_size);
+-							existing = getVariable((char*)var_name, vlen);
+-						}
+-					} else {
+-						// Path variable (e.g., "_root.mc.theVar") — resolve via GetVariable
+-						const char* last_dot = var_name;
+-						for (const char* p = var_name; *p; p++) {
+-							if (*p == '.') last_dot = p;
+-						}
+-						u32 container_len = (u32)(last_dot - var_name);
+-						const char* final_prop = last_dot + 1;
+-						u32 final_prop_len = strlen(final_prop);
+-						PUSH_STR(var_name, container_len);
+-						actionGetVariable(app_context);
+-						ActionVar container_var;
+-						peekVar(app_context, &container_var);
+-						POP();
+-						if (container_var.type == ACTION_STACK_VALUE_MOVIECLIP) {
+-							MovieClip* target_mc = (MovieClip*) VAL(u64, &container_var.data.numeric_value);
+-							if (target_mc != NULL && target_mc->dynamic_props != NULL) {
+-								existing = getProperty((ASObject*)target_mc->dynamic_props, final_prop, final_prop_len);
+-							}
+-						} else if (container_var.type == ACTION_STACK_VALUE_OBJECT) {
+-							ASObject* target_obj = (ASObject*) VAL(u64, &container_var.data.numeric_value);
+-							if (target_obj != NULL) {
+-								existing = getProperty(target_obj, final_prop, final_prop_len);
+-							}
+-						}
+-					}
+-
+-					if (existing != NULL && existing->type != ACTION_STACK_VALUE_UNDEFINED) {
+-						if (existing->type == ACTION_STACK_VALUE_STRING) {
+-							if (existing->str_size > 0) {
+-								text_from_var = varGetU16Ptr(existing);
+-								tfv_len = existing->str_size;
+-							}
+-						} else {
+-							char _tfv_conv[512];
+-							int n = varToStringBuf(app_context, existing, _tfv_conv, sizeof(_tfv_conv));
+-							if (n > 0) {
+-								u32 _tfv_u16_len;
+-								text_from_var = utf8_to_u16(app_context, _tfv_conv, (u32)n, &_tfv_u16_len);
+-								tfv_len = _tfv_u16_len;
+-							}
+-						}
+-					}
+-
+-					if (text_from_var != NULL) {
+-						// For HTML text fields, strip HTML tags from variable value
+-						int _tfv_is_html = (tf_flags & 0x0040) != 0;
+-						const uint16_t* _tfv_store = text_from_var;
+-						u32 _tfv_store_len = tfv_len;
+-						if (_tfv_is_html) {
+-							u32 _tfv_stripped_len;
+-							uint16_t* _tfv_stripped = strip_html_tags_u16(app_context, text_from_var, tfv_len, &_tfv_stripped_len);
+-							_tfv_store = _tfv_stripped;
+-							_tfv_store_len = _tfv_stripped_len;
+-						}
+-						ActionVar tfv_val = {0};
+-						tfv_val.type = ACTION_STACK_VALUE_STRING;
+-						tfv_val.str_size = _tfv_store_len;
+-						VAL(u64, &tfv_val.data.numeric_value) = (u64)_tfv_store;
+-						setProperty(app_context, props, "text", 4, &tfv_val);
+-						ActionVar tfv_len_val = {0};
+-						tfv_len_val.type = ACTION_STACK_VALUE_F64;
+-						VAL(double, &tfv_len_val.data.numeric_value) = (double)_tfv_store_len;
+-						setProperty(app_context, props, "length", 6, &tfv_len_val);
+-					}
+-				}
+ 			}
+ 		}
+ 	}
+@@ -36384,169 +36412,6 @@ static void tf_ps_overlay_new_text_format(SWFAppContext* app_context, MovieClip*
+ }
+ // ---- end s25 w2-edittext-span-model ----
+ 
+-// Sync variable → all text fields bound to var_name
+-// Called when a variable is set via SetVariable/DefineLocal/etc.
+-// Fast-reject cache for ng_syncVarToTextFields. The sync below scans ALL
+-// child_mc_cache clips (O(child_mc_count)) with a per-textfield "variable"
+-// getProperty + u16_to_utf8 — on EVERY variable write. A heavy game's per-tick
+-// scripts (Metanet "N"'s RunApp) do hundreds of writes, almost none to a
+-// var-bound textfield, so this was ~11% of frame CPU (plus the string-conversion
+-// cost it drove). Cache the set of "variable" binding strings of all bound
+-// textfields; a write whose name isn't in the set skips the scan entirely.
+-// Rebuilt only when g_tf_bound_gen changes (bumped at the two binding-add points
+-// — actionTryBindTextFieldVariable + the runtime setMember "variable" path), so
+-// the set never misses a live binding (additions bump; removals are harmless).
+-#define TFBN_MAX 64
+-#define TFBN_NAMELEN 64
+-static char g_tfbn_names[TFBN_MAX][TFBN_NAMELEN];
+-static int  g_tfbn_count = 0;
+-static size_t g_tfbn_seen_gen = (size_t)-1;
+-static int  g_tfbn_disabled = 0;   // too many / too-long names -> always scan (safe)
+-static void tf_bound_names_rebuild(void)
+-{
+-	extern size_t g_tf_bound_gen;
+-	g_tfbn_count = 0;
+-	g_tfbn_disabled = 0;
+-	for (int i = 0; i < child_mc_count; i++) {
+-		MovieClip* mc = child_mc_cache[i];
+-		if (mc == NULL || mc->depth == INT_MIN || mc->ng_textfield_idx < 0) continue;
+-		ASObject* props = (ASObject*) mc->dynamic_props;
+-		if (props == NULL) continue;
+-		ActionVar* var_prop = getProperty(props, "variable", 8);
+-		if (var_prop == NULL || var_prop->type != ACTION_STACK_VALUE_STRING) continue;
+-		const uint16_t* u = varGetU16Ptr(var_prop);
+-		if (!u || var_prop->str_size == 0) continue;
+-		char buf[256];
+-		u16_to_utf8(u, var_prop->str_size, buf, sizeof(buf));
+-		if (buf[0] == '\0') continue;
+-		if (strlen(buf) >= TFBN_NAMELEN || g_tfbn_count >= TFBN_MAX) { g_tfbn_disabled = 1; break; }
+-		// Dedup (case-insensitively for swf<7, the same rule the scan matches with).
+-		int dup = 0;
+-		for (int k = 0; k < g_tfbn_count; k++) {
+-			int m = (g_swf_version < 7) ? (strcasecmp(g_tfbn_names[k], buf) == 0)
+-			                            : (strcmp(g_tfbn_names[k], buf) == 0);
+-			if (m) { dup = 1; break; }
+-		}
+-		if (!dup) { strncpy(g_tfbn_names[g_tfbn_count], buf, TFBN_NAMELEN - 1); g_tfbn_names[g_tfbn_count][TFBN_NAMELEN-1] = '\0'; g_tfbn_count++; }
+-	}
+-	g_tfbn_seen_gen = g_tf_bound_gen;
+-}
+-
+-static void ng_syncVarToTextFields(SWFAppContext* app_context, const char* var_name, u32 var_name_len, ActionVar* value)
+-{
+-	(void)app_context;
+-	// Early-skip undefined: Flash doesn't overwrite bound textfields when
+-	// the variable is cleared to undefined.
+-	if (value->type == ACTION_STACK_VALUE_UNDEFINED ||
+-	    value->type == ACTION_STACK_VALUE_HOLE)
+-		return;
+-
+-	// Fast reject: if no bound textfield's "variable" matches var_name, skip the
+-	// O(child_mc_count) scan below. Rebuilt lazily when a binding was added.
+-	{
+-		extern size_t g_tf_bound_gen;
+-		if (g_tfbn_seen_gen != g_tf_bound_gen) tf_bound_names_rebuild();
+-		if (!g_tfbn_disabled) {
+-			int hit = 0;
+-			for (int k = 0; k < g_tfbn_count; k++) {
+-				int m = (g_swf_version < 7) ? (strcasecmp(g_tfbn_names[k], var_name) == 0)
+-				                            : (strcmp(g_tfbn_names[k], var_name) == 0);
+-				if (m) { hit = 1; break; }
+-			}
+-			if (!hit) return;
+-		}
+-	}
+-
+-	// Convert value to UTF-16 string for setting text. For non-STRING types
+-	// that require a coercion with potential side effects (OBJECT invokes
+-	// toString, ARRAY invokes elementwise toString, etc.), defer the
+-	// coercion until we've found at least one MC bound to this variable —
+-	// otherwise a bare `someVar = obj` on a variable with no bound
+-	// textfield would trigger user toString traces (regresses avm1/add2,
+-	// mcl_loadclip, swf4_actions_coercion_order, etc.).
+-	const uint16_t* text_u16 = NULL;
+-	u32 text_len = 0;
+-	int coerced = 0;
+-	if (value->type == ACTION_STACK_VALUE_STRING) {
+-		text_u16 = varGetU16Ptr(value);
+-		text_len = value->str_size;
+-		coerced = 1;
+-	}
+-
+-	for (int i = 0; i < child_mc_count; i++) {
+-		MovieClip* mc = child_mc_cache[i];
+-		if (mc == NULL || mc->ng_textfield_idx < 0) continue;
+-		ASObject* props = (ASObject*) mc->dynamic_props;
+-		if (props == NULL) continue;
+-		ActionVar* var_prop = getProperty(props, "variable", 8);
+-		if (var_prop == NULL || var_prop->type != ACTION_STACK_VALUE_STRING) continue;
+-		const uint16_t* _bound_u16 = varGetU16Ptr(var_prop);
+-		char _bound_buf[512];
+-		if (_bound_u16 && var_prop->str_size > 0)
+-			u16_to_utf8(_bound_u16, var_prop->str_size, _bound_buf, sizeof(_bound_buf));
+-		else
+-			_bound_buf[0] = '\0';
+-		const char* bound = _bound_buf;
+-		if (bound[0] == '\0') continue;
+-		// Compare (case-insensitive for SWF<=6)
+-		int match = (g_swf_version < 7) ? (strcasecmp(bound, var_name) == 0) : (strcmp(bound, var_name) == 0);
+-		if (match) {
+-			// Lazily coerce non-STRING values — only when a bound MC
+-			// is found, so user toString/valueOf side effects fire
+-			// at most once (matches Ruffle's
+-			// notify_property_change → value.coerce_to_string path,
+-			// which runs inside the bindings-loop branch too).
+-			if (!coerced) {
+-				char _sv_buf[512];
+-				int n = varToStringBuf(app_context, value, _sv_buf, sizeof(_sv_buf));
+-				if (n > 0) {
+-					u32 _sv_u16_len;
+-					text_u16 = utf8_to_u16(app_context, _sv_buf, (u32)n, &_sv_u16_len);
+-					text_len = _sv_u16_len;
+-				}
+-				coerced = 1;
+-			}
+-			// Check if this is an HTML text field
+-			u16 tf_flags = ng_getTextFieldFlags(mc->ng_textfield_idx);
+-			int is_html = (tf_flags & 0x0040) != 0;
+-			if (is_html && mc->dynamic_props != NULL) {
+-				ActionVar* html_prop = getProperty((ASObject*) mc->dynamic_props, "html", 4);
+-				if (html_prop != NULL && html_prop->type == ACTION_STACK_VALUE_BOOLEAN)
+-					is_html = html_prop->data.numeric_value ? 1 : 0;
+-			}
+-			if (is_html && text_u16 != NULL && text_len > 0) {
+-				// HTML field: store raw as htmlText, stripped as text
+-				ActionVar html_val = {0};
+-				html_val.type = ACTION_STACK_VALUE_STRING;
+-				html_val.str_size = text_len;
+-				VAL(u64, &html_val.data.numeric_value) = (u64)text_u16;
+-				setProperty(app_context, props, "htmlText", 8, &html_val);
+-				u32 stripped_len;
+-				uint16_t* stripped = strip_html_tags_u16(app_context, text_u16, text_len, &stripped_len);
+-				ActionVar text_val = {0};
+-				text_val.type = ACTION_STACK_VALUE_STRING;
+-				text_val.str_size = stripped_len;
+-				VAL(u64, &text_val.data.numeric_value) = (u64)stripped;
+-				setProperty(app_context, props, "text", 4, &text_val);
+-				ActionVar len_val = {0};
+-				len_val.type = ACTION_STACK_VALUE_F64;
+-				VAL(double, &len_val.data.numeric_value) = (double)stripped_len;
+-				setProperty(app_context, props, "length", 6, &len_val);
+-			} else {
+-				ActionVar text_val = {0};
+-				text_val.type = ACTION_STACK_VALUE_STRING;
+-				text_val.str_size = text_len;
+-				VAL(u64, &text_val.data.numeric_value) = (u64)text_u16;
+-				setProperty(app_context, props, "text", 4, &text_val);
+-				ActionVar len_val = {0};
+-				len_val.type = ACTION_STACK_VALUE_F64;
+-				VAL(double, &len_val.data.numeric_value) = (double)text_len;
+-				setProperty(app_context, props, "length", 6, &len_val);
+-			}
+-		}
+-	}
+-}
+-
+ // Sync text → variable, then variable → other bound text fields
+ // Called when "text" property is set on a textfield MovieClip.
+ static void ng_syncTextToVar(SWFAppContext* app_context, MovieClip* mc, ActionVar* text_value)
+@@ -36579,7 +36444,6 @@ static void ng_syncTextToVar(SWFAppContext* app_context, MovieClip* mc, ActionVa
+ 		u32 final_prop_len = strlen(final_prop);
+ 		ActionVar container_var;
+ 		tfVarResolveTarget(app_context, mc, var_name, container_len, &container_var);
+-		int container_resolved = 0;
+ 		if (container_var.type == ACTION_STACK_VALUE_MOVIECLIP) {
+ 			MovieClip* target_mc = (MovieClip*) VAL(u64, &container_var.data.numeric_value);
+ 			if (target_mc != NULL) {
+@@ -36589,45 +36453,12 @@ static void ng_syncTextToVar(SWFAppContext* app_context, MovieClip* mc, ActionVa
+ 					target_props = (ASObject*) target_mc->dynamic_props;
+ 				}
+ 				setProperty(app_context, target_props, final_prop, final_prop_len, text_value);
+-				container_resolved = 1;
++				tfTextWritten(app_context, target_mc, mc, final_prop, final_prop_len, text_value);
+ 			}
+ 		} else if (container_var.type == ACTION_STACK_VALUE_OBJECT) {
+ 			ASObject* target_obj = (ASObject*) VAL(u64, &container_var.data.numeric_value);
+ 			if (target_obj != NULL) {
+ 				setProperty(app_context, target_obj, final_prop, final_prop_len, text_value);
+-				container_resolved = 1;
+-			}
+-		}
+-		// Also sync to other text fields with the same path variable binding
+-		// (only if the container was successfully resolved)
+-		if (!container_resolved) return;
+-		u32 full_var_len = strlen(var_name);
+-		for (int i = 0; i < child_mc_count; i++) {
+-			MovieClip* other = child_mc_cache[i];
+-			if (other == mc || other == NULL || other->ng_textfield_idx < 0) continue;
+-			ASObject* other_props = (ASObject*) other->dynamic_props;
+-			if (other_props == NULL) continue;
+-			ActionVar* other_var = getProperty(other_props, "variable", 8);
+-			if (other_var == NULL || other_var->type != ACTION_STACK_VALUE_STRING) continue;
+-			const uint16_t* _ob_u16 = varGetU16Ptr(other_var);
+-			char _ob_buf[512];
+-			if (_ob_u16 && other_var->str_size > 0)
+-				u16_to_utf8(_ob_u16, other_var->str_size, _ob_buf, sizeof(_ob_buf));
+-			else
+-				_ob_buf[0] = '\0';
+-			const char* other_bound = _ob_buf;
+-			if (other_bound[0] == '\0') continue;
+-			int match = (g_swf_version < 7)
+-			? (strcasecmp(other_bound, var_name) == 0)
+-			: (strncmp(other_bound, var_name, full_var_len) == 0 && other_bound[full_var_len] == '\0');
+-			if (match) {
+-				setProperty(app_context, other_props, "text", 4, text_value);
+-				ActionVar len_val = {0};
+-				len_val.type = ACTION_STACK_VALUE_F64;
+-				u32 _ts_len = (text_value->type == ACTION_STACK_VALUE_STRING) ?
+-					text_value->str_size : 0;
+-				VAL(double, &len_val.data.numeric_value) = (double)_ts_len;
+-				setProperty(app_context, other_props, "length", 6, &len_val);
+ 			}
+ 		}
+ 		return;
+@@ -36641,7 +36472,7 @@ static void ng_syncTextToVar(SWFAppContext* app_context, MovieClip* mc, ActionVa
+ 	// root.dynamic_props sync still applies; for textfields inside a child
+ 	// sprite the binding lives on the parent MC's dynamic_props only.
+ 	extern MovieClip root_movieclip;
+-	MovieClip* binding_mc = (mc->parent != NULL) ? mc->parent : &root_movieclip;
++	MovieClip* binding_mc = tfVarScopeClip(mc);
+ 	u32 var_name_simple_len = (u32)strlen(var_name);
+ 	if (binding_mc->dynamic_props == NULL) {
+ 		binding_mc->dynamic_props = (void*) allocDynamicProps(app_context, 4);
+@@ -36676,38 +36507,8 @@ static void ng_syncTextToVar(SWFAppContext* app_context, MovieClip* mc, ActionVa
+ 		}
+ 	}
+ 
+-	// Also sync to all other text fields with the same binding in the same
+-	// scope (i.e., sharing the same parent MC). Bindings in different parent
+-	// scopes are independent — only same-scope siblings should propagate.
+-	u32 var_name_len = strlen(var_name);
+-	(void)var_name_len;
+-	for (int i = 0; i < child_mc_count; i++) {
+-		MovieClip* other = child_mc_cache[i];
+-		if (other == mc || other == NULL || other->ng_textfield_idx < 0) continue;
+-		if (other->parent != binding_mc) continue;
+-		ASObject* other_props = (ASObject*) other->dynamic_props;
+-		if (other_props == NULL) continue;
+-		ActionVar* other_var = getProperty(other_props, "variable", 8);
+-		if (other_var == NULL || other_var->type != ACTION_STACK_VALUE_STRING) continue;
+-		const uint16_t* _ob2_u16 = varGetU16Ptr(other_var);
+-		char _ob2_buf[512];
+-		if (_ob2_u16 && other_var->str_size > 0)
+-			u16_to_utf8(_ob2_u16, other_var->str_size, _ob2_buf, sizeof(_ob2_buf));
+-		else
+-			_ob2_buf[0] = '\0';
+-		const char* other_bound = _ob2_buf;
+-		if (other_bound[0] == '\0') continue;
+-		int match = (g_swf_version < 7) ? (strcasecmp(other_bound, var_name) == 0) : (strcmp(other_bound, var_name) == 0);
+-		if (match) {
+-			setProperty(app_context, other_props, "text", 4, text_value);
+-			ActionVar len_val = {0};
+-			len_val.type = ACTION_STACK_VALUE_F64;
+-			u32 _ts2_len = (text_value->type == ACTION_STACK_VALUE_STRING) ?
+-				text_value->str_size : 0;
+-			VAL(double, &len_val.data.numeric_value) = (double)_ts2_len;
+-			setProperty(app_context, other_props, "length", 6, &len_val);
+-		}
+-	}
++	// The other fields bound to the same variable of the same clip follow.
++	tfTextWritten(app_context, binding_mc, mc, var_name, var_name_simple_len, text_value);
+ }
+ 
+ // Re-sync x/y/xscale/yscale/rotation from transform_data if the display entry's transform_id
+@@ -47275,6 +47076,7 @@ static void parseURLEncodedVars(SWFAppContext* app_context, char* content, Movie
+ 					sv.data.numeric_value = (u64)(uintptr_t)u16_val;
+ 				}
+ 				setProperty(app_context, (ASObject*)target_mc->dynamic_props, key, key_len, &sv);
++				tfVariableWritten(app_context, target_mc, key, (u32)key_len, &sv);
+ 			}
+ 		}
+ 		pair = next;
+@@ -61900,9 +61702,8 @@ void actionSetVariable(SWFAppContext* app_context)
+ 				setProperty(app_context, scope_chain[i], var_name, var_name_len, &value_var);
+ 				if (scope_is_with[i])
+ 					xml_name_value_exclusive_after_set(app_context, scope_chain[i], var_name, var_name_len);
+-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+-				ng_syncVarToTextFields(app_context, var_name, var_name_len, &value_var);
+-#endif
++				if (scope_is_with[i])
++					tfVariableWritten(app_context, scope_mc[i], var_name, var_name_len, &value_var);
+ 
+ 				// Pop both value and name
+ 				POP_2();
+@@ -61997,6 +61798,7 @@ void actionSetVariable(SWFAppContext* app_context)
+ 			return;
+ 		}
+ 		setProperty(app_context, clip_props, var_name, var_name_len, &value_var);
++		tfVariableWritten(app_context, _uq_target, var_name, var_name_len, &value_var);
+ 		POP_2();
+ 		return;
+ 	}
+@@ -62400,14 +62202,11 @@ void actionSetVariable(SWFAppContext* app_context)
+ 		}
+ 	}
+ 
+-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+-	// Sync variable → text fields
+ 	{
+ 		ActionVar sync_val;
+ 		peekVar(app_context, &sync_val);
+-		ng_syncVarToTextFields(app_context, var_name, var_name_len, &sync_val);
++		tfVariableWritten(app_context, &root_movieclip, var_name, var_name_len, &sync_val);
+ 	}
+-#endif
+ 
+ 	// Pop both value and name
+ 	POP_2();
+@@ -62612,6 +62411,7 @@ void actionDefineLocal(SWFAppContext* app_context)
+ 				ActionVar value_var;
+ 				peekVar(app_context, &value_var);
+ 				setProperty(app_context, scope_chain[i], var_name, var_name_len, &value_var);
++				tfVariableWritten(app_context, scope_mc[i], var_name, var_name_len, &value_var);
+ 				POP_2();
+ 				return;
+ 			}
+@@ -62652,6 +62452,7 @@ void actionDefineLocal(SWFAppContext* app_context)
+ 		ActionVar value_var;
+ 		peekVar(app_context, &value_var);
+ 		setProperty(app_context, (ASObject*)mc->dynamic_props, var_name, var_name_len, &value_var);
++		tfVariableWritten(app_context, mc, var_name, var_name_len, &value_var);
+ 		POP_2();
+ 		return;
+ 	}
+@@ -62770,14 +62571,11 @@ void actionDefineLocal(SWFAppContext* app_context)
+ 		}
+ 	}
+ 
+-#if defined(NO_GRAPHICS) || defined(OFFSCREEN_RENDER)
+-	// Sync variable → text fields
+ 	{
+ 		ActionVar sync_val;
+ 		peekVar(app_context, &sync_val);
+-		ng_syncVarToTextFields(app_context, var_name, var_name_len, &sync_val);
++		tfVariableWritten(app_context, &root_movieclip, var_name, var_name_len, &sync_val);
+ 	}
+-#endif
+ 
+ 	// Pop both value and name
+ 	POP_2();
+@@ -69569,70 +69367,10 @@ void actionSetMember(SWFAppContext* app_context)
+ 			// TextField variable: changing binding breaks old, creates new
+ 			if (strcmp(prop_name, "variable") == 0 && mc->ng_textfield_idx >= 0 && mc->dynamic_props != NULL)
+ 			{
+-				extern size_t g_tf_bound_gen;
+-				g_tf_bound_gen++;   // runtime rebind — invalidate ng_syncVarToTextFields' fast-reject cache
+-				// When variable binding changes: read new variable (or use initial text)
+-				// and reset the text field, then create the variable if needed.
+-				if (value_var.type == ACTION_STACK_VALUE_STRING && value_var.str_size > 0) {
+-					const uint16_t* _nv_u16 = varGetU16Ptr(&value_var);
+-					char _nv_buf[512];
+-					if (_nv_u16 && value_var.str_size > 0)
+-						u16_to_utf8(_nv_u16, value_var.str_size, _nv_buf, sizeof(_nv_buf));
+-					else
+-						_nv_buf[0] = '\0';
+-					const char* new_var = _nv_buf;
+-					if (new_var[0] != '\0') {
+-						ASObject* tf_props = (ASObject*) mc->dynamic_props;
+-						// Get initial text from DefineEditText definition (UTF-8)
+-						const char* def_init_text = ng_getTextFieldInitialTextByIdx(mc->ng_textfield_idx);
+-						// Convert to UTF-16 for ActionVar storage
+-						u32 _dit_u16_len;
+-						const uint16_t* use_text = utf8_to_u16(app_context, def_init_text, (u32)strlen(def_init_text), &_dit_u16_len);
+-						u32 use_len = _dit_u16_len;
+-						// Check if new variable exists
+-						extern bool hasVariable(char* var_name, size_t key_size);
+-						size_t nvlen = strlen(new_var);
+-						if (hasVariable((char*)new_var, nvlen)) {
+-							extern ActionVar* getVariable(char* var_name, size_t key_size);
+-							ActionVar* existing = getVariable((char*)new_var, nvlen);
+-							if (existing != NULL && existing->type == ACTION_STACK_VALUE_STRING && existing->str_size > 0) {
+-								use_text = varGetU16Ptr(existing);
+-								use_len = existing->str_size;
+-							}
+-						} else {
+-							// Create new variable with initial text
+-							ActionVar init_val = {0};
+-							init_val.type = ACTION_STACK_VALUE_STRING;
+-							init_val.str_size = use_len;
+-							VAL(u64, &init_val.data.numeric_value) = (u64)use_text;
+-							setVariableByName(new_var, &init_val);
+-							// Also expose as an own property on _root so
+-							// _root.hasOwnProperty(new_var) returns true
+-							// (matches Flash: textfield-auto-created variables
+-							// are timeline properties, not just globals).
+-							// Only for simple names; path names resolve via
+-							// their own container.
+-							if (strchr(new_var, '.') == NULL) {
+-								extern MovieClip root_movieclip;
+-								if (root_movieclip.dynamic_props == NULL) {
+-									root_movieclip.dynamic_props = (void*) allocDynamicProps(app_context, 4);
+-								}
+-								setProperty(app_context, (ASObject*) root_movieclip.dynamic_props,
+-									new_var, (u32)nvlen, &init_val);
+-							}
+-						}
+-						// Update text field to variable value (or initial text)
+-						ActionVar text_val = {0};
+-						text_val.type = ACTION_STACK_VALUE_STRING;
+-						text_val.str_size = use_len;
+-						VAL(u64, &text_val.data.numeric_value) = (u64)use_text;
+-						setProperty(app_context, tf_props, "text", 4, &text_val);
+-						ActionVar len_val = {0};
+-						len_val.type = ACTION_STACK_VALUE_F64;
+-						VAL(double, &len_val.data.numeric_value) = (double)use_len;
+-						setProperty(app_context, tf_props, "length", 6, &len_val);
+-					}
+-				}
++				char _nv_buf[512] = "";
++				if (value_var.type == ACTION_STACK_VALUE_STRING && value_var.str_size > 0 && varGetU16Ptr(&value_var) != NULL)
++					u16_to_utf8(varGetU16Ptr(&value_var), value_var.str_size, _nv_buf, sizeof(_nv_buf));
++				tfStaticRebindVariable(app_context, mc, _nv_buf);
+ 			}
+ 			// TextField styleSheet setter: on removal, sync text/htmlText to stripped plain text
+ 			if (prop_name_len == 10 && strncmp(prop_name, "styleSheet", 10) == 0
+@@ -70266,83 +70004,9 @@ void actionSetMember(SWFAppContext* app_context)
+ 			// (timeline variables on root are also accessible as globals)
+ 			// Child MC properties must NOT leak into global scope.
+ 			extern MovieClip root_movieclip;
+-			// Phase C: fast path — notify TF bindings registered against
+-			// this MC's property scope. Covers every TF placed via the
+-			// tag stream (Phase B eager wrapper registers them). When this
+-			// notifies at least one binding, the fallback child_mc_cache
+-			// scans below are skipped to avoid double-handling +
+-			// double-allocating the HTML-strip buffer.
+-			int _notified = actionNotifyPropertyChange(app_context, mc, prop_name, prop_name_len, &value_var);
+-			if (mc == &root_movieclip) {
++			tfVariableWritten(app_context, mc, prop_name, prop_name_len, &value_var);
++			if (mc == &root_movieclip)
+ 				setGlobalVariableByName(prop_name, &value_var);
+-				// Fallback for dynamic TFs (createTextField + later
+-				// `tf.variable = "name"`) whose binding isn't in the
+-				// per-container registry.
+-				if (_notified == 0)
+-					ng_syncVarToTextFields(app_context, prop_name, prop_name_len, &value_var);
+-			}
+-			// Path-binding fallback scan (skipped when the Phase C registry
+-			// already covered the write).
+-			if (_notified == 0)
+-			for (int tfi = 0; tfi < child_mc_count; tfi++) {
+-				MovieClip* tf_mc = child_mc_cache[tfi];
+-				if (tf_mc == NULL || tf_mc->ng_textfield_idx < 0) continue;
+-				ASObject* tf_props = (ASObject*) tf_mc->dynamic_props;
+-				if (tf_props == NULL) continue;
+-				ActionVar* var_prop = getProperty(tf_props, "variable", 8);
+-				if (var_prop == NULL || var_prop->type != ACTION_STACK_VALUE_STRING) continue;
+-				const uint16_t* _bd_u16 = varGetU16Ptr(var_prop);
+-				char _bd_buf[512];
+-				if (_bd_u16 && var_prop->str_size > 0)
+-					u16_to_utf8(_bd_u16, var_prop->str_size, _bd_buf, sizeof(_bd_buf));
+-				else
+-					_bd_buf[0] = '\0';
+-				const char* bound = _bd_buf;
+-				if (bound[0] == '\0') continue;
+-				if (strchr(bound, '.') == NULL) {
+-					// Simple-name binding: matches a write on the textfield's
+-					// parent MovieClip when the property name equals the binding.
+-					// (Ruffle EditText bindings: an unqualified `variable` resolves
+-					// against the textfield's parent stage object.)
+-					if (mc != &root_movieclip && tf_mc->parent == mc &&
+-						strlen(bound) == prop_name_len &&
+-						strncmp(bound, prop_name, prop_name_len) == 0) {
+-						setProperty(app_context, tf_props, "text", 4, &value_var);
+-						ActionVar len_val = {0};
+-						len_val.type = ACTION_STACK_VALUE_F64;
+-						if (value_var.type == ACTION_STACK_VALUE_STRING) {
+-							VAL(double, &len_val.data.numeric_value) = (double)value_var.str_size;
+-						}
+-						setProperty(app_context, tf_props, "length", 6, &len_val);
+-					}
+-					continue;
+-				}
+-				// Check if binding ends with ".prop_name"
+-				const char* last_dot = strrchr(bound, '.');
+-				if (last_dot == NULL) continue;
+-				const char* final_name = last_dot + 1;
+-				if (strlen(final_name) != prop_name_len || strncmp(final_name, prop_name, prop_name_len) != 0) continue;
+-				// Resolve container of the binding
+-				u32 container_len = (u32)(last_dot - bound);
+-				PUSH_STR(bound, container_len);
+-				actionGetVariable(app_context);
+-				ActionVar cvar;
+-				peekVar(app_context, &cvar);
+-				POP();
+-				if (cvar.type == ACTION_STACK_VALUE_MOVIECLIP) {
+-					MovieClip* cmc = (MovieClip*) VAL(u64, &cvar.data.numeric_value);
+-					if (cmc == mc) {
+-						// Match: update this textfield's text
+-						setProperty(app_context, tf_props, "text", 4, &value_var);
+-						ActionVar len_val = {0};
+-						len_val.type = ACTION_STACK_VALUE_F64;
+-						if (value_var.type == ACTION_STACK_VALUE_STRING) {
+-							VAL(double, &len_val.data.numeric_value) = (double)value_var.str_size;
+-						}
+-						setProperty(app_context, tf_props, "length", 6, &len_val);
+-					}
+-				}
+-			}
+ 		}
+ 	}
+ 	// If it's not an object, array, function, or movieclip type, we silently ignore the operation
+@@ -77651,6 +77315,8 @@ static void applyInitObjectPropToMC(SWFAppContext* app_context, MovieClip* mc,
+ 
+ 	// No setter found — store as plain property
+ 	setProperty(app_context, dprops, name, name_len, value);
++	ActionVar shown = *value;
++	tfVariableWritten(app_context, mc, name, name_len, &shown);
+ }
+ 
+ // s28 w2b-gnash-holds: the recompiler passes the kind of code the ActionWith
+@@ -92637,6 +92303,11 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 					_ap_prop->getter = (void*)_ap_getter;
+ 					_ap_prop->setter = (void*)_ap_setter;
+ 					result = 1; // boolean true
++					// The field bound to it does not call the getter: it shows undefined
++					// (FP32, regression/avm1_field_variable_values_v8).
++					ActionVar none = {0};
++					none.type = ACTION_STACK_VALUE_UNDEFINED;
++					tfVariableWritten(app_context, mc, _ap_name, _ap_name_len, &none);
+ 				}
+ 				} // _valid_accessors
+ 			}
+diff --git a/SWFModernRuntime/src/actionmodern/action_queue.c b/SWFModernRuntime/src/actionmodern/action_queue.c
+index e15dba4f..d3892ee0 100644
+--- a/SWFModernRuntime/src/actionmodern/action_queue.c
++++ b/SWFModernRuntime/src/actionmodern/action_queue.c
+@@ -1017,9 +1017,16 @@ static void aq_dispatch_script(SWFAppContext* app_context, void* user)
+ 	PendingScript* p = (PendingScript*)user;
+ 	MovieClip* saved_script_clip = g_aq_script_clip;
+ 	g_aq_script_clip = actionChildMovieAdvancing();
++	// A script of a loaded movie's own timeline: tellTarget("") comes back to that movie,
++	// not to the root (FP32, regression/avm1_field_variable_loaded).
++	extern void actionSetBaseClip(MovieClip* mc);
++	extern MovieClip* actionGetBaseClip(void);
++	MovieClip* saved_base = actionGetBaseClip();
++	if (saved_base == NULL && g_aq_script_clip != NULL) actionSetBaseClip(g_aq_script_clip);
+ 	g_aq_script_depth++;
+ 	if (p && p->fn) p->fn(app_context);
+ 	g_aq_script_depth--;
++	actionSetBaseClip(saved_base);
+ 	g_aq_script_clip = saved_script_clip;
+ 	free(p);
+ }
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index 337f40f3..f6206600 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -14156,11 +14156,7 @@ void tagShowFrame(SWFAppContext* app_context)
+ 	// Dispatch _root.onLoad once after first frame
+ 	actionDispatchRootOnLoad(app_context);
+ 
+-	// Phase B: retry every TF whose variable-binding path wasn't resolvable
+-	// at placement time. Mirrors Ruffle's Avm1TextFieldBinding::bind_variables
+-	// invocation from MovieClip::run_frame_avm1 (per-tick). Most-common case
+-	// is a no-op because eager bind in ng_on_place_object2 already succeeded.
+-	actionRetryUnboundTextFields(app_context);
++	actionBindWaitingTextFields();
+ 
+ 	// Advance placement generation so next frame's placements are distinguishable
+ 	g_place_gen++;
+diff --git a/SWFModernRuntime/src/libswf/tag_stubs.c b/SWFModernRuntime/src/libswf/tag_stubs.c
+index 2ec9f64d..8a31d41d 100644
+--- a/SWFModernRuntime/src/libswf/tag_stubs.c
++++ b/SWFModernRuntime/src/libswf/tag_stubs.c
+@@ -1294,9 +1294,9 @@ void ng_on_place_object2(SWFAppContext* app_context, size_t depth, size_t char_i
+ 	// matches Flash, where DefineEditText DisplayObjects exist immediately
+ 	// at PlaceObject2 time rather than lazily on first AS access.
+ 	// findOrCreateMovieClip's init path calls actionTryBindTextFieldVariable
+-	// (set_initial_value=1) as part of TF property pre-population. If the
++	// as part of TF property pre-population. If the
+ 	// path can't yet be resolved (parent path not in scope), push to the
+-	// unbound retry queue.
++	// waiting fields.
+ 	if (is_tf && tf_idx >= 0 && obj->instance_name != NULL)
+ 	{
+ 		extern MovieClip root_movieclip;
+@@ -1304,8 +1304,8 @@ void ng_on_place_object2(SWFAppContext* app_context, size_t depth, size_t char_i
+ 		MovieClip* tf_mc = actionFindOrCreateMovieClip(app_context, obj->instance_name, parent_mc);
+ 		const char* var_name = ng_getTextFieldVariableName(tf_idx);
+ 		if (tf_mc != NULL && var_name[0] != '\0') {
+-			if (!actionTryBindTextFieldVariable(app_context, tf_mc, /*set_initial_value=*/1)) {
+-				// Path-variable container not yet reachable — queue for retry.
++			if (!actionTryBindTextFieldVariable(app_context, tf_mc)) {
++				// Path-variable container not yet reachable — the field waits.
+ 				actionUnboundTextFieldsPush(tf_mc);
+ 			}
+ 		}
+diff --git a/ruffle-tests/render_canary_tests.txt b/ruffle-tests/render_canary_tests.txt
+index 5ceb8239..b856b4e3 100644
+--- a/ruffle-tests/render_canary_tests.txt
++++ b/ruffle-tests/render_canary_tests.txt
+@@ -1184,3 +1184,7 @@ regression/avm1_cached_drawn_snap_high              # the same, HIGH
+ # tier=1
+ regression/avm1_glyph_from_origin_high                 # Flash golden, HIGH            1 cmp
+ regression/avm1_glyph_from_origin_low                  # the same, LOW                 1 cmp
++# s33 w7-field-variables: AVM1 fields that get their text through a variable (action.c tfVariableWritten).
++# tier=1
++regression/avm1_field_variable_v8                   # 36 ways to set it            1 cmp
++regression/avm1_field_variable_loaded               # the same in a loaded movie   1 cmp
+diff --git a/ruffle-tests/tests/swfs/regression/_lib/field_variable.py b/ruffle-tests/tests/swfs/regression/_lib/field_variable.py
+new file mode 100644
+index 00000000..a80ae093
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/_lib/field_variable.py
+@@ -0,0 +1,387 @@
++#!/usr/bin/env python3
++"""Text fields that get their text through a variable: when does the text follow?
++
++field_variable.py <out dir> writes one directory for each movie:
++  avm1_field_variable_v6, _v8   every way a variable of a clip or of the root is set, before and after its field is there
++  avm1_field_variable_loaded    the same inside a loaded movie (child.swf), and set from outside
++  avm1_field_variable_late      a variable of a clip that is not there yet, or comes back (no fixture: Flash's answer is not known)
++  avm1_field_variable_values_v6, _v8   numbers, booleans, undefined, null, objects, HTML; delete; addProperty
++  avm1_field_outlines           fields with and without "use outlines", and embedFonts set by a script (SWF 8)
++The expected text and pictures are Flash Player 32's (session 33, wave-7-captures/w7-field-variables). Two clips were
++renamed after the capture (number, object), and two cases that do not concern fields taken out (see `cases`).
++Each case is one clip (or one field on the root) in its own cell of a grid. The last frame traces the text of the
++field and the variable. The font has glyphs for "i" and "l" only, so the pictures do not depend on the machine's fonts
++(avm1_field_outlines does).
++"""
++import pathlib
++import struct
++import sys
++
++sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
++from avm1asm import *  # noqa
++
++END = b'\x00'
++
++
++def rect(x0, x1, y0, y1):
++    nb = max(abs(v).bit_length() for v in (x0, x1, y0, y1)) + 1
++    b = Bits().u(nb, 5)
++    for v in (x0, x1, y0, y1):
++        b.s(v, nb)
++    return b.bytes()
++
++
++def outline(boxes):
++    b = Bits().u(1, 4).u(0, 4)
++    for i, (x, y, w, h) in enumerate(boxes):
++        b.u(0, 1).u(0, 2).u(1 if i == 0 else 0, 1).u(0, 1).u(1, 1).u(16, 5).s(x, 16).s(y, 16)
++        if i == 0:
++            b.u(1, 1)
++        for dx, dy in ((0, h), (w, 0), (0, -h), (-w, 0)):
++            b.u(3, 2).u(14, 4).u(0, 1).u(0 if dy == 0 else 1, 1).s(dx or dy, 16)
++    return b.u(0, 6).bytes()
++
++
++GLYPHS = [('i', outline([(0, -400, 200, 400), (0, -700, 200, 150)])), ('l', outline([(100, -700, 200, 700)]))]
++
++
++def font2(fid, name, adv=512):
++    n = len(GLYPHS)
++    at, off = 2 * (n + 1), b''
++    for _, q in GLYPHS:
++        off += struct.pack('<H', at)
++        at += len(q)
++    b = struct.pack('<HBB', fid, 0x84, 0) + bytes([len(name)]) + name.encode()
++    b += struct.pack('<H', n) + off + struct.pack('<H', at) + b''.join(q for _, q in GLYPHS)
++    b += b''.join(struct.pack('<H', ord(c)) for c, _ in GLYPHS)
++    b += struct.pack('<hhh', 900, 200, 0) + struct.pack('<h', adv) * n + rect(0, 400, -700, 0) * n + struct.pack('<H', 0)
++    return tag(48, b)
++
++
++W, H = 80, 20          # one cell, px
++
++
++class Movie:
++    def __init__(self, frames, cols=4):
++        self.defs = font2(1, 'Boxes')
++        self.cid = 100
++        self.cols = cols
++        self.root = [b'' for _ in range(frames)]     # tags of each root frame
++        self.act = [b'' for _ in range(frames)]      # its script
++        self.last = b''
++        self.n = 0
++
++    def new(self):
++        self.cid += 1
++        return self.cid
++
++    def cell(self):
++        k = self.n
++        self.n += 1
++        return 40 + (k % self.cols) * W * 20, 40 + (k // self.cols) * H * 20
++
++    def field(self, var, text='', outlines=True, html=False, border=False):
++        cid = self.new()
++        b = struct.pack('<H', cid) + rect(0, (W - 4) * 20, 0, (H - 2) * 20)
++        lo = (0x80 if text else 0) | 0x08 | 0x04 | 0x01
++        hi = 0x10 | (1 if outlines else 0) | (2 if html else 0) | (8 if border else 0)
++        b += bytes([lo, hi]) + struct.pack('<HH', 1, 12 * 20) + bytes([0, 0, 0, 255])
++        self.defs += tag(37, b + var.encode() + END + (text.encode() + END if text else b''))
++        return cid
++
++    def sprite(self, frames, export=None):
++        cid = self.new()
++        self.defs += define_sprite(cid, frames)
++        if export:
++            self.defs += tag(56, struct.pack('<HH', 1, cid) + export.encode() + END)
++        return cid
++
++    def put(self, frame, cid, name):
++        x, y = self.cell()
++        self.root[frame] += place_object2(self.n, cid, name, x, y)
++
++    def report(self, name, *paths):
++        out = [name]
++        for p in paths:
++            out += [' ' + p + '=', get_path(*p.split('.'))]
++        self.last += trace_expr(*out)
++
++    def write(self, d, version, extra=''):
++        d.mkdir(parents=True, exist_ok=True)
++        self.act[-1] += self.last + STOP
++        frames = [t + (do_action(a) if a else b'') for t, a in zip(self.root, self.act)]
++        rows = (self.n + self.cols - 1) // self.cols
++        swf_file(d / self.name, frames, version, w=self.cols * W + 4, h=rows * H + 4, prefix=self.defs)
++        if self.name != 'test.swf':
++            return
++        (d / 'test.toml').write_text(
++            f'num_frames = {len(frames) + 2}\n{extra}\n[image_comparisons.output]\ntolerance = 0\n\n'
++            '[player_options]\nwith_renderer = { optional = false }\n')
++    name = 'test.swf'
++
++
++def fld(cid):
++    return place_object2(1, cid, 'f', 0, 0)
++
++
++def cases(m, child=False):
++    """The clip cases. `child`: the movie is a loaded one, so paths from _root name something else."""
++    v = lambda val, name='v': set_var(name, val)
++
++    def clip(name, frames, var='v', text='', report=('v',)):
++        f = m.field(var, text)
++        m.put(0, m.sprite([(fld(f) if 'F' in k else b'') + (remove_object2(1) if 'R' in k else b'')
++                           + (do_action(a) if a else b'') for k, a in frames]), name)
++        m.report(name, name + '.f.text', *[name + '.' + r for r in report])
++
++    # the clip's own script
++    clip('same', [('F', v('lil') + STOP)])
++    clip('before', [('', v('lili')), ('F', STOP)])
++    clip('later', [('F', b''), ('', v('ill') + STOP)])
++    clip('seeded', [('F', v('lil') + STOP)], text='iiii')
++    clip('seed', [('F', STOP)], text='iil')
++    clip('again', [('F', v('lil')), ('R', b''), ('', v('liil')), ('F', STOP)])
++    clip('kept', [('F', v('lil')), ('R', b''), ('F', STOP)], text='iiii')
++    clip('twice', [('F', v('lil') + v('lill') + STOP)])
++    clip('local', [('F', push('v', 'lli') + _define_local() + STOP)])
++    clip('case', [('F', v('lil', 'V') + STOP)])
++    clip('member', [('F', set_member(get_var('this'), 'v', 'illi') + STOP)])
++    m.n += 2      # two cells stay empty: SetVariable "this.v" and ":v" set nothing in Flash, which is not a matter of fields
++    # set by the parent
++    clip('outer', [('F', STOP)])
++    m.act[0] += v('lil', 'outer.v')
++    clip('outerlate', [('F', STOP)])
++    m.act[2] += v('lli', 'outerlate:v')
++    clip('tell', [('F', STOP)])
++    m.act[1] += push('tell') + b'\x20' + v('lill') + _rec(0x8B, b'\x00')
++    clip('with', [('F', v('i') + STOP)])
++    m.act[2] += _with(get_var('with'), v('llil'))
++    # a function of the clip's script, called from outside
++    clip('func', [('F', _function('go', v('lllli')) + STOP)])
++    m.act[2] += call_method(get_var('func'), 'go')
++    # through paths
++    clip('up', [('F', STOP)], var='_parent.vup', report=())
++    m.act[1] += v('illl', 'vup')
++    if not child:
++        clip('rootdot', [('F', STOP)], var='_root.vroot', report=())
++        m.act[1] += v('ili', 'vroot')
++        clip('rootslash', [('F', STOP)], var='/:vslash', report=())
++        m.act[1] += v('lii', 'vslash')
++        clip('early', [('', b''), ('F', STOP)], var='_root.vearly', report=())
++        m.act[0] += v('llii', 'vearly')
++        clip('other', [('F', STOP)], var='/same:w', report=())
++        m.act[1] += v('iiil', 'same.w')
++        clip('otherown', [('F', STOP)], var='_root.member.w', report=())
++        m.act[2] += push('member') + b'\x20' + v('ilil', 'w') + _rec(0x8B, b'\x00')
++    # the root and a clip each have a variable of one name
++    clip('mine', [('F', v('lil', 'both') + STOP)], var='both', report=('both',))
++    root_field(m, 'both', 'rboth')
++    m.act[2] += v('iiiil', 'both')
++
++
++def root_field(m, var, name, frame=0, text=''):
++    f = m.field(var, text)
++    x, y = m.cell()
++    m.root[frame] += place_object2(m.n, f, name, x, y)
++    m.report(name, name + '.text', var)
++
++
++def _rec(code, payload=b''):
++    return bytes([code]) + (struct.pack('<H', len(payload)) + payload if code >= 0x80 else b'')
++
++
++def _define_local():
++    return b'\x3c'
++
++
++def _with(obj, body):
++    return obj + _rec(0x94, struct.pack('<H', len(body))) + body
++
++
++def _function(name, body):
++    return _rec(0x9B, name.encode() + END + struct.pack('<HH', 0, len(body))) + body
++
++
++def order(out, version):
++    m = Movie(6)
++    cases(m)
++    # fields on the root
++    root_field(m, 'rsame', 'rsameF')
++    m.act[0] += set_var('rsame', 'lil')
++    root_field(m, 'rbefore', 'rbeforeF', 2)
++    m.act[0] += set_var('rbefore', 'lili')
++    root_field(m, 'rlate', 'rlateF')
++    m.act[2] += set_var('rlate', 'lill')
++    root_field(m, 'rmember', 'rmemberF')
++    m.act[2] += set_member(get_var('_root'), 'rmember', 'illl')
++    # clips made by scripts
++    f = m.field('v', 'ii')
++    e = m.field('v')
++    src = m.sprite([fld(e) + do_action(set_var('v', 'lil') + STOP)])
++    m.put(0, src, 'src')
++    lib = m.sprite([fld(e) + do_action(STOP)], 'lib')
++    libown = m.sprite([fld(e) + do_action(set_var('v', 'ilil') + STOP)], 'libown')
++    libtext = m.sprite([fld(f) + do_action(STOP)], 'libtext')
++    a = b''
++    made = []
++
++    def at(name):
++        x, y = m.cell()
++        made.append(name)
++        return name, set_member(get_var(name), '_x', x // 20) + set_member(get_var(name), '_y', y // 20)
++    root = get_var('_root')
++    n, pos = at('dup')                              # the copy's own frame script sets it
++    a += call_method(get_var('src'), 'duplicateMovieClip', n, 200) + pos
++    n, pos = at('dupset')
++    a += call_method(get_var('src'), 'duplicateMovieClip', n, 201) + pos + set_var('dupset.v', 'liii')
++    n, pos = at('att')
++    a += call_method(root, 'attachMovie', 'lib', n, 202) + pos + set_var('att.v', 'illi')
++    n, pos = at('attown')
++    a += call_method(root, 'attachMovie', 'libown', n, 203) + pos
++    n, pos = at('atttext')
++    a += call_method(root, 'attachMovie', 'libtext', n, 204) + pos + set_var('atttext.v', 'lll')
++    n, pos = at('attseed')
++    a += call_method(root, 'attachMovie', 'libtext', n, 205) + pos
++    n, pos = at('attinit')                          # the init object sets it before the first frame
++    a += set_var('o', push(0) + b'\x43') + set_member(get_var('o'), 'v', 'liil')
++    a += call_method(root, 'attachMovie', 'lib', n, 206, get_var('o')) + pos
++    n, pos = at('attlate')
++    a += call_method(root, 'attachMovie', 'lib', n, 207) + pos
++    m.act[1] += a
++    m.act[3] += set_var('attlate.v', 'llll')
++    for n in made:
++        m.report(n, n + '.f.text', n + '.v')
++    m.write(out / f'avm1_field_variable_v{version}', version)
++
++
++def loaded(out):
++    d = out / 'avm1_field_variable_loaded'
++    c = Movie(6)
++    c.name = 'child.swf'
++    cases(c, child=True)
++    root_field(c, 'rsame', 'rsameF')
++    c.act[0] += set_var('rsame', 'lil')
++    root_field(c, 'rbefore', 'rbeforeF', 2)
++    c.act[0] += set_var('rbefore', 'lili')
++    root_field(c, 'fromout', 'fromoutF')
++    c.write(d, 6)
++    m = Movie(12)
++    m.cols, m.n = c.cols, c.n
++    m.root[0] = do_action(call_method(get_var('_root'), 'createEmptyMovieClip', 'h', 1)
++                          + call_method(get_var('h'), 'loadMovie', 'child.swf'))
++    m.act[9] = set_var('h.fromout', 'illl')
++    m.last = trace_expr('h.fromoutF.text=', get_path('h', 'fromoutF', 'text'))
++    m.write(d, 6)
++
++
++def late(out):
++    """Fields whose variable belongs to a clip that comes after them, or goes away and comes back."""
++    m = Movie(8)
++    empty = m.sprite([b''])
++    make = lambda n, depth: call_method(get_var('_root'), 'createEmptyMovieClip', n, depth)
++
++    def case(name, frame=0, text=''):
++        f = m.field('_root.' + name + '.v', text)
++        x, y = m.cell()
++        m.root[frame] += place_object2(m.n, f, name + 'F', x, y)
++        m.report(name, name + 'F.text', name + '.v')
++
++    def place(name, frame, depth):
++        m.root[frame] += place_object2(depth, empty, name, 0, 0)
++    case('sameframe')                       # placed by the same frame, after the field
++    place('sameframe', 0, 60)
++    m.act[0] += set_var('sameframe.v', 'lil')
++    case('samelater')                       # the same, written two frames later
++    place('samelater', 0, 61)
++    m.act[2] += set_var('samelater.v', 'lill')
++    case('placedlate')                      # placed two frames later
++    place('placedlate', 2, 62)
++    m.act[3] += set_var('placedlate.v', 'llil')
++    case('madesame')                        # made by the script of the field's own frame
++    m.act[0] += make('madesame', 163) + set_var('madesame.v', 'ill')
++    case('madelate')                        # made by a script two frames later
++    m.act[2] += make('madelate', 164) + set_var('madelate.v', 'illl')
++    case('back')                            # placed first, removed, placed again
++    m.root[0] = place_object2(65, empty, 'back', 0, 0) + m.root[0]
++    m.act[0] += set_var('back.v', 'ii')
++    m.root[2] += remove_object2(65)
++    place('back', 4, 65)
++    m.act[5] += set_var('back.v', 'iiil')
++    case('remade', 1)                       # made by a script, removed and made again
++    m.act[0] += make('remade', 166) + set_var('remade.v', 'li')
++    m.act[2] += call_method(get_var('remade'), 'removeMovieClip')
++    m.act[4] += make('remade', 166) + set_var('remade.v', 'liii')
++    case('text', text='iiii')               # placed two frames later; the field has a text of its own
++    place('text', 2, 67)
++    m.act[3] += set_var('text.v', 'lli')
++    m.write(out / 'avm1_field_variable_late', 8)
++
++
++def values(out, version):
++    m = Movie(4)
++
++    def f(name, value, html=False, text='', code=None):
++        x, y = m.cell()
++        m.root[0] += place_object2(m.n, m.sprite([fld(m.field('v', text, html=html))
++                                                  + do_action((set_var('v', value) if code is None else code) + STOP)]), name, x, y)
++        m.last += trace_expr(name + ' text=', get_path(name, 'f', 'text'), ' html=', get_path(name, 'f', 'htmlText'),
++                             ' len=', get_path(name, 'f', 'length'), ' v=', get_path(name, 'v'),
++                             ' ', get_path(name, 'v') + TYPEOF)
++    undef = b'\x96\x01\x00\x03'
++    f('num', 12)
++    f('fraction', 0.5)
++    f('yes', True)
++    f('undef', undef, text='ii')
++    f('undef2', None, code=set_var('v', 'lil') + set_var('v', undef))
++    f('nul', None, text='ii')
++    f('obj', push(0) + b'\x43')
++    f('empty', '', text='ii')
++    f('html', '<b>li</b>l', html=True)
++    f('nothtml', '<b>li</b>l')
++    f('entity', 'l&lt;i', html=True)
++    f('deleted', None, code=set_var('v', 'lil') + push('v') + b'\x3b' + POP)
++    f('getter', None, code=_getter('v', 'lil'))
++    f('counted', None, code=set_var('v', 1) + push('v') + get_var('v') + b'\x50' + SET_VARIABLE)
++    f('textset', None, code=set_var('v', 'lil') + set_member(get_var('f'), 'text', 'iil'))
++    f('varset', None, code=set_var('w', 'lli') + set_var('v', 'lil') + set_member(get_var('f'), 'variable', 'w'))
++    f('varset2', None, code=set_member(get_var('f'), 'variable', 'w') + set_var('w', 'lill') + set_var('v', 'iiii'))
++    f('varnull', None, code=set_var('v', 'lil') + set_member(get_var('f'), 'variable', None) + set_var('v', 'iiii'))
++    m.write(out / f'avm1_field_variable_values_v{version}', version)
++
++
++def _getter(name, value):
++    fn = push(value) + b'\x3e'
++    return call_method(get_var('this'), 'addProperty', name, _function('', fn), None)
++
++
++def outlines(out):
++    m = Movie(3)
++
++    def f(name, outl, embed=None, var=False):
++        cid = m.field('v' + name if var else '', '' if var else 'lilil', outlines=outl)
++        x, y = m.cell()
++        m.root[0] += place_object2(m.n, cid, name, x, y)
++        if var:
++            m.act[0] += set_var('v' + name, 'lilil')
++        if embed is not None:
++            m.act[1] += set_member(get_var(name), 'embedFonts', embed)
++        m.last += trace_expr(name + ' embed=', get_path(name, 'embedFonts'), ' text=', get_path(name, 'text'), ' w=',
++                             get_path(name, 'textWidth'), ' h=', get_path(name, 'textHeight'))
++    f('on', True)
++    f('off', False)
++    f('onoff', True, False)
++    f('offon', False, True)
++    f('onvar', True, var=True)
++    f('offvar', False, var=True)
++    m.write(out / 'avm1_field_outlines', 8)
++
++
++if __name__ == '__main__':
++    out = pathlib.Path(sys.argv[1])
++    order(out, 6)
++    order(out, 8)
++    loaded(out)
++    late(out)
++    values(out, 6)
++    values(out, 8)
++    outlines(out)
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_loaded/child.swf b/ruffle-tests/tests/swfs/regression/avm1_field_variable_loaded/child.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..80377e6f34fdee45a4cb14b71f1c5fe6cd92c5ff
+GIT binary patch
+literal 4067
+zcmai%&u>&!6vw|akG^tY=npMW$yDlQHpCi@35n5kqDff^{zw&Y0YiDyKA7nY^P?@l
+zhu@SRQX+XSSP&BzEd3AM5|b(m4I6hD)Wk)B#DyW$bIyJDy*D!#WdZly^F5z??z#7#
+zGfaH`sr#@Ws3LP0_^^dnU3`#UU0of|_yAHkkDm7{3tl}97uzt7fla{HAGa>O(%;J5
+zxbu7eji;^sNd2?;B=!1A>gLnuzdU|kWl`qN-8)O$eqzzjyGR5dC7gHe5fo{pcjK*%
+z13>r>FsVH3#~UrI&u<t^VTEO@b9khR6vLvMOToh$6fx)o4lswH2PpX^jPxQ;(n&RK
+zbN@@t&|;B~D?UC($VZsd!c02`;@cp9s6zx1y)XKFOr$9MQWV8rb=Ux|CpO{JAKFRD
+z?Bwu&?PQNC+ZiQ1P_qV6?g+eMe3HpqRUcDosw9=*E8;WInLx@#x;I6Cx2K77Ytp1W
+zO`7(qBWAU(T|QGaIC{Aw|FfLLq(z22sp^KD+{fRlVfI}Y=xd#O2=9bG-{?3dRnvxh
+zsOAi=DY!l-Sj%?`rIL?#&0Uzc`94w$#&=$Pb<#fTzK=(3?vK?m<9<}!vra%kH)i}g
+zvhgP9O8MAj0y%CYJy0hM>9~;M9G<l6PZ|Bm4*hAnzGd{MJM?F4`rp)9qdz11ese|+
+zJ(2jCp0hbWQRj{GIdL9wZuerkLbrDiVOo0mcsMWNi{Ga%bfflF3pH=HF*et%(rdYB
+zpcmS9uv=Z~_B>E&%-~OT*|=O1mmxVGv2_%j-D>d#kUi>3x20Auls$Z*u3Ah7yke!s
+z#%tZiVy#lHG#j|i6|jiDZ}I|Ka&u|SV0alHh2Avd;1IU_&>BLi(C})w>E_l@$<2P9
+z??K)34tfXirJL))EQW@*%M5O~IhX3g@Ul}aOc(rFp6Er5DZk>dS8af>YtdlHb~NVw
+zDUT(J-pZzRTk@sKRH4Msbyy&XyEIj(d%W&?93#e=Z&CKj2PhQs>B9+<sPAYqG;zz#
+z_2U$2&XyoE95TxW(Bj2zqv26mCG;T9Vz?)Bf8M9_q3@TdAq_8Q?iZW0Q=FBTagi|R
+z-UgjG`48bT`!A#H&kArO7RkSVr6z|++u4LG1fU5{<OIHQbHljCKC1|mJ%Mp&oUUG=
+zpo1Grw3~qLp+3y$La?qD9s|E-YD>Dsyr~~I?_@N7++?N-bu~o`Q1{@Q%1$(?3oZq;
+z8CQ8v&kU6Vn&E&pgaL83-U)-^wHP1?%HB$2z`Pg^MOq}SLs64I%}Cy|!5Z-M`eZXt
+z>FZ4j?o&F5JXQX2=X;uCfn2$Oek6?YXskHa@D>{HVMk<>(pAJxo?shx?g-Wy`CONB
+zj_f%uxh83Yq}AgDJht2Lnb<`Z=uqn=D1QAG0{W>jD#OGAk=4duA2|rVT^ns6d{+T)
+zK#voA3MsVP7T^tpE@lHswO)dgPfr&*`7}!4jm-v^<g+|VK2t;)Wk$bv$&3sWXxgo|
+z+Sr^K?O-yK&_-cP^^mZ6lwecXVzZ$+Y>}I=V`UV!u0j&F3=?PyTU%{x4qH2zuoK#d
+zu1lJ}E?nK(>Du}tx>$9_`MOAP6m66gsgIHr9wpe66tUURoD`9pq{K=Mrh69FS-FRL
+zoPfu68=miB=pqYrsH4p2!Y!GRVPXN=t+v|uoOkVD@}AIYI!R<snm{mQ9QZS_N}I~I
+z5*Mh5qtBt+CprshFme_=N~}X?AvW6*d=?@%XAvtSuoPke^QaxHi!}EFOSKfa0msS+
+zETvn(JZcArW!(-IxdF#Y4W>@eq!vW2WwcpMK=r&O2|2Fv(q1JN9wpq2&EhC)h@3l4
+z*cAknWu&wrZVYstbhi%rC@2|59VfDhi|I9VXGarEA!T)o3ERAcs>czFyh3XmjJo-#
+z%yWdip0q#4(dmbMegg8;%vXd=D%zm@3PLqw6TcWjaP-?lz~(CnHgi<Q<%;Sy%iz!w
+Mg2OKmSpN^=Uvrhci~s-t
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_loaded/output.expected.png b/ruffle-tests/tests/swfs/regression/avm1_field_variable_loaded/output.expected.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4b1295269594230789e358002d3f55712b38aa5
+GIT binary patch
+literal 1231
+zcmeAS@N?(olHy`uVBq!ia0y~yU~~bpYdF||q~Mm5n-~~arg^$JhE&XXd-q`OZ3hvS
+z3-c9Ncd$%<Ahg0SrpdZMTkq%_2h|-c<qu>&DIZtR)Y<86`CwnUN(l%1YDN*YIr1RD
+z=<w&yJ9~x$|D6<>R9ZPEh$uM(bueUZ6PQ15UXnyxMP=pA80j{}w#1IlKV!c9oVWGF
+z`&-ZZb52_p|J(QJ@7;IT?;QR7Q|7V7F$13I*^e#UT#o$yU48L+^);pa+4Jo;={`U6
+z^Y^Lm<-2b>&3Qau`&#7e`1O_FtL|4%&Yt<msiwBJx1*!Iy?w{--M3%%7sq6Oer@_b
+z?tOKBk#6vxfTtx^M_-n_diQ=y6p}tk|Cx-FoLD@#1QpKOg;dtm?D?~M>Hc~1=PN5c
+z`uA_&i_f;%6Yp<5FMo4d@v}d*Pk-;e%fJ3V(~racX$?yRU^+EjFgTZ%2u$B5o?|p6
+zdUK}Yb<NodrBP3>C$F14-C8GC|3-?&_O#1R>w?W3Uu`+H{&<Xf>y9t$*xxs-P`++e
+zv`Tru(PXEXTX7ps2Dq;)eG=kcm#S9ZzGKVYgvks0VqTwE+4tvE#VH<G=za=F&8$AC
+z=DgE%wph{JO`Ji?L+fmxWd*Y;{5%O$<cS;~2+l0sBc{^a*SASkr3$C)4!bRXPBq#m
+z?w!EKyyS<s!kpLVH04~+`h9q3O7~5tn8UjjPn}rlvwF^xvtn0UGgdF`nR9B(DbIU3
+zfqw&zhB-@GPR*P;dC$#5!SJBj%pZC!M<?cX){CjW6W&JU)>}-^NhHQyK^@i`Rt6m}
+z^O_s>eEsp_l>+4-${#;|`}S>7uFP?X;~!szo!CGB{mme`?Bchft3O|VymQSwfdxI~
+z8E>4|r9KI9Q@q#F+h2QPE6{~MPSz-!*?m*IZd9bT7#?GlD>gCD)+)_eekHT?UzN>t
+zvrvXf^Up9KLI#*@(K$<QI^}H5y!cqn`N*$cE@`FtQF-+i_4?DZ_bpFN<KB36nQQ-S
+z9>Le<S~(pxSv&te{IfT9-OqW`R@U9_EqA_i?c!&<Uw>=GcTQWW=Mv4kz4XhT{<`}6
+zuIo})$*;PRwPWq#=e1vc|JEzgeXMB=$~8dim)vaET5G0Tbtk1GVt-(w^ONAyZ~33+
+z?}+(qtD8(rIL;Dzbm^PZ>eqtD?-y*y3|#J7=YD@)WYXki=bk*}1LZHDZQ@a}{Xgy$
+zSiGuNo4<Siyw4G<UF)vf)u%+CyLs!iyP4*ZrRBC;cHPsiyaLNLYkjy1GpiR~{Tg?2
+z@wr=ns?P4d{yQ)AQ+bE?ZSJ+}zI(})UVC;u``+Gr<=XR%n4!hMESr$XTX7kswvT>D
+z^O@<s+H&Iki`&NDIhU?%T*)-yPYN3-2V%=d`6|hL{ND_|H2@1L22WQ%mvv4FO#qb*
+BJ)8gl
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_loaded/output.txt b/ruffle-tests/tests/swfs/regression/avm1_field_variable_loaded/output.txt
+new file mode 100644
+index 00000000..fe1e712d
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_field_variable_loaded/output.txt
+@@ -0,0 +1,23 @@
++same same.f.text=lil same.v=lil
++before before.f.text=lili before.v=lili
++later later.f.text=ill later.v=ill
++seeded seeded.f.text=lil seeded.v=lil
++seed seed.f.text=iil seed.v=iil
++again again.f.text=liil again.v=liil
++kept kept.f.text=lil kept.v=lil
++twice twice.f.text=lill twice.v=lill
++local local.f.text=lli local.v=lli
++case case.f.text=lil case.v=lil
++member member.f.text=illi member.v=illi
++outer outer.f.text=lil outer.v=lil
++outerlate outerlate.f.text=lli outerlate.v=lli
++tell tell.f.text=lill tell.v=lill
++with with.f.text=llil with.v=llil
++func func.f.text=lllli func.v=lllli
++up up.f.text=illl
++mine mine.f.text=lil mine.both=lil
++rboth rboth.text=iiiil both=iiiil
++rsameF rsameF.text=lil rsame=lil
++rbeforeF rbeforeF.text=lili rbefore=lili
++fromoutF fromoutF.text= fromout=
++h.fromoutF.text=illl
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_loaded/test.swf b/ruffle-tests/tests/swfs/regression/avm1_field_variable_loaded/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbecc0d4c1279866b709968778ca4b2f66337c7a
+GIT binary patch
+literal 359
+zcmZXOF;4<P5JunK1xWM~h>02!l+K1oVP#`563+@uw9rn89CBvKUf@*dC}^y}W?Nc*
+zij_9{8*EiN3(j3aVKh@rChvVS<DH!*uPq31Cs66L=~A}iI4-#XU@;(ZAiI9YCP{%3
+znKj5i=SSIe-yM$M)5B^166^cn%i8|19;dUn&sk_BcRU%73NJ=_J=PKdf`Rj-mttd|
+zv$L9kMT3%aqk&40($AnAXwE0wOewf%OBs<<`ubJduSNc0D~x&-c^CL)5rmwqt7VOv
+zfv6Wd_l-ZBas~=ntIq>kX8&Jh9V0c1jkavb+X$6}KnTIcT-|ll$}j8{BflH%Ek4bu
+SC0GPKswQeM)uXMHPQwq7Xjymw
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_loaded/test.toml b/ruffle-tests/tests/swfs/regression/avm1_field_variable_loaded/test.toml
+new file mode 100644
+index 00000000..c1da00bc
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_field_variable_loaded/test.toml
+@@ -0,0 +1,7 @@
++num_frames = 14
++
++[image_comparisons.output]
++tolerance = 0
++
++[player_options]
++with_renderer = { optional = false }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_v6/output.expected.png b/ruffle-tests/tests/swfs/regression/avm1_field_variable_v6/output.expected.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f8df0d9104ab838d7be3b4a34ef3e6da4b20ec3
+GIT binary patch
+literal 1879
+zcma)-do-JO7{|l3(~wF}*KRJQturfY>ztajR8dl@oy(D^LtNS@HX#=GHWRH;wu4Mj
+zw`h(U8bvK85trt)x`|w5hEO8uDxo-}q-mN+V$q>pXI=k!&-*^V_xU~F_xXN)&-=Zf
+zk0%Id0t5g6Ag|L<e*i!Ss=a6HZ`EE6aAUmyz=!5u(39{q!u-TQ{?KWF-tYGYx47zO
+zx$3u;gLRF61Xe#bgk*uP8n)x_gtj=DCwGox8EU~a!|ls~;*0DKjZz_<=IXjCmRB?&
+zfXe!#{jLX~SNw7T)nJ_`=zTcFQY{}%U78=KQn_d<f;NE`D-^U@WqCeBG9U{~5fL0R
+zP#TT7oZD?gBobNVgW{CV?sUq*v(~l67A`n=s7vb(#fc6Lvw&bX9nTR8Cl_`<Iicx9
+z5_zg94wffLhtPPW!w)4wda3^z#q$}M;@O`)Ui7ND7*0H|D_SjxE<#n!=Ggf9`if^}
+zzV65vG^w?x2T5<rute|XWT(ij`q}zm;Eufu&TxfFAst^qT$ah^M*PoMYwI_5;G!&-
+zuu1BYJr2?R!U{UQS1p!>16D9B!_}lWzt?S_ZkC(g+HR2Sc53(eqUtbKU3LgHHuJf0
+zi7=0b4qIs1EDXd*LX8AE1D?(4q9IRQ@_IHtWSK$2t7c<0AWS^=zLmQL?L{HXLNUBp
+zY`j)`)CvA*JglY9?{4IvTQdT3Qkln$|1Bi00g#1=T65wb$~Gips9*$Sw|SgBn`y<s
+z)KFXqXA4HV_|?Uf{A^DIsFl1efq#46X!^S4!fvF2<l1e^ddHfC>qkA4KEBm-%`u_D
+z&gQdAiBP%wE(9o91doRMEKTYAmh1doEw|GsAo%U=TS&TK^!giXo!Zc&Mdnqi(^c;h
+zX9`T2=a^x4^K5on=14xiw6v7Uy%A~6B0KSc3bnF)UOZ4S*XU72H|9plvjE9m?vrK-
+zO<IM(#j4Sl$8tjE7^DKkR4Q_EJ-%+%Ge5B&BtSXpGh;Wa;-npZzfO6^1+&}x{LU<U
+zWP=LBJ<u8KG)=IyQ+X*SnF{{z#bGtYRB|mXJdnFQE0n}GDf+NYo!~h8uDf@p(`AxW
+z3Qr~K=BfRDJ=e3`aaj<!f{R9Rd<CeRM?P3%Db=DOZ|s*cOi^|5i+rHzetI5XQ?{sT
+zn@W{QhnRIh*Y*v9|JBJ?Fb-GRV8;z0#uSg(pV$>BlsP1w=YeiumkB3Ik9VPMRT}rl
+zEON0wGYWe_A}ya_#Y+-t&23YQ2kN_Baz00K+;OPkow``bm1pQ&=Y&ucCxS<KF$$l7
+zh33B6Sjk9kvd0G{jzz#~eP!+?-Sb;24bw#(yo%mNhxwmLfAqrELA-St7P-oC4=*>r
+zI4CiW(^JPCV|bSsOI!b+45+-0DUh|Av~4?*DCiF-?oe<#W(K=S<WzN|M_eYGK$VU}
+zLvgKWWm0@Y3nXSIRDfD~8iA_yk=FrHHIS2{ZY#Vq<=pIB%LVo9)p4a|Z_^49uq}J}
+z8+L4Z=5t|31ETmHpOg>gDN2yA+EP_PCnEQ*se!GnZ9MT1%l}5?rS`sO%QCz(om}X^
+zDGRrr>=!nQQVHHA_eDwDwTC)<Po>RweKTeW^Okf+NWj*jK?l*8b`rdvPd*dya?Bj^
+zqL1BF;1Av<VN1vR-^2ZSt<zr()iG<rr<uXh#KY8Bxml`Qyj?4fzS1HmAFM52`ljf<
+zQH}+RWG~UW&86{U9HQ~g#6qn$5Ahc$L6Z>6BOJ?l_v1znACf9<>`dB7OHW5=WS)w^
+zIy8Qw_Yqu2pSs@V*F*A6V3Dv~tm&>+^tWaMWc7ue7g0l2j79~9KPBG2X}k_B7swv(
+z0jG<A8TY*REyTe`o1a<+zLdtT&dQnxDW@!G4~X0i^pH}&$oLv0FCT9iOmT_LjLjd@
+iE4Ozkcqe#^wn3k!Txbz-YqdX2fY&J>XtUe-%)bC3n|aIt
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_v6/output.txt b/ruffle-tests/tests/swfs/regression/avm1_field_variable_v6/output.txt
+new file mode 100644
+index 00000000..81d60807
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_field_variable_v6/output.txt
+@@ -0,0 +1,36 @@
++same same.f.text=lil same.v=lil
++before before.f.text=lili before.v=lili
++later later.f.text=ill later.v=ill
++seeded seeded.f.text=lil seeded.v=lil
++seed seed.f.text=iil seed.v=iil
++again again.f.text=liil again.v=liil
++kept kept.f.text=lil kept.v=lil
++twice twice.f.text=lill twice.v=lill
++local local.f.text=lli local.v=lli
++case case.f.text=lil case.v=lil
++member member.f.text=illi member.v=illi
++outer outer.f.text=lil outer.v=lil
++outerlate outerlate.f.text=lli outerlate.v=lli
++tell tell.f.text=lill tell.v=lill
++with with.f.text=llil with.v=llil
++func func.f.text=lllli func.v=lllli
++up up.f.text=illl
++rootdot rootdot.f.text=ili
++rootslash rootslash.f.text=lii
++early early.f.text=llii
++other other.f.text=iiil
++otherown otherown.f.text=ilil
++mine mine.f.text=lil mine.both=lil
++rboth rboth.text=iiiil both=iiiil
++rsameF rsameF.text=lil rsame=lil
++rbeforeF rbeforeF.text=lili rbefore=lili
++rlateF rlateF.text=lill rlate=lill
++rmemberF rmemberF.text=illl rmember=illl
++dup dup.f.text=lil dup.v=lil
++dupset dupset.f.text=lil dupset.v=lil
++att att.f.text=illi att.v=illi
++attown attown.f.text=ilil attown.v=ilil
++atttext atttext.f.text=lll atttext.v=lll
++attseed attseed.f.text=ii attseed.v=ii
++attinit attinit.f.text=liil attinit.v=liil
++attlate attlate.f.text=llll attlate.v=llll
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_v6/test.swf b/ruffle-tests/tests/swfs/regression/avm1_field_variable_v6/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..475ec9001a58cfef8384904367984e7c907df522
+GIT binary patch
+literal 7190
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_v6/test.toml b/ruffle-tests/tests/swfs/regression/avm1_field_variable_v6/test.toml
+new file mode 100644
+index 00000000..551e8149
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_field_variable_v6/test.toml
+@@ -0,0 +1,7 @@
++num_frames = 8
++
++[image_comparisons.output]
++tolerance = 0
++
++[player_options]
++with_renderer = { optional = false }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_v8/output.expected.png b/ruffle-tests/tests/swfs/regression/avm1_field_variable_v8/output.expected.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..661f945ad63151a4acaef847d7295a77902ee72d
+GIT binary patch
+literal 1874
+zcma)7dsLEV7)Ot5&a&uqRr9t^TbjBSLC3-{Wtui`LF)uwx(HSv94$1b;^xtG=a}Y6
+zGX*8{Xkv;EGeSd_IyLYzQxQdB-sjyQWFX*hYPWf6|9t2Dp7(v9=l4Co-|zW;@%45$
+zHZnB=0071wC*h|706n;F-D0>w_uNSCYXSg1H}Qa<K;EFv40PP;IteiNqqg%iXTt<%
+z!^&)+zR7K){69BA5{!S|^fc{JKn2u-R3nOR)`-WOUB2(g2yUs?s+6+vc712%;*!=F
+zptjlmrSpFHPrk{3e4ySC!J4d;7WNZZ(istp)lOic*#m@8rIJ0V%D&Y+*C9U}F+z2W
+z!)dh^igwNx8jZ$h+KookaAKd>ow6y+u!ND30kF!gN~dZqFO>=!C$>r?!?QbwoU}C;
+zX#zF2HCiwi3t<cB4h?e>Zq{i}<?9KAa(=MhgPS{bwUsD%7NQY{+`;8eCfWM<_>4|W
+zT&a%hG%W;k&&l%S(KIgx35wZZm}m$z+G;g>9H~?*WuhhYk8=4`&uLE^UH#H(GIp;t
+z`no35+%cq0lEdXTX-4HifTb}0rsYfTey@wQeu9g^YBosXQx@m^o%}$4QKCN!AOG4U
+zQ<B0a1kP5h7d8r;3)mvo>u_hpj&!+`No%*${1=<)Y3fP5);Nq9{roFeOZGxK!cy7&
+zD#K*8wh)T!6$Mtj@GZx5x-ig?6RH#*vC%)Y1dxEnt}^i+vNw>!SU@ynr$s2(`H`Q<
+zvTdI`K5*98Q`A^jP`2SR`08RkdnCCgQCL@Fz57a6RJeoVgBoBc_~6T8*@%BQT;aL{
+zZJcs=66%<>XV3<;N_&_h-;@7t21AN1VDRo5*cD;?2TsGb$Ap;a(8LyAgeT2!oY;7c
+z4)mF?e)UQ!l`ix$?J(!=CZVmlL9j{=6m>1PyI6K)m_3~byq_9*nd-_QjUe5vYqyzM
+zj^D<aJ9dZh)!z7+wfGt*7A4gCq~S}%1HnH$L8wxW#)0xq{SR#Y_6>fNogl)YjF+{3
+z7hFfO(nXe_Jgz{^Am^b5KDJ5X&NS9oi+j3dwJOCiG>$9{oN|DpjpwE&qk=Sxxn*Ej
+zR5=NT{Iz?&mXW9E=1O`|vO9{Lhb_zI(e<cdAj!4>Vvp?)-d`A7P<ONWo4qU;78+Nk
+z4A4NUm~?$0A$$4UThYCtb|nE^Uc?hG#CzQ=+iGT0Io6kx<VCAWr`UqVA{C>X%S9Wx
+zOTfRGc7++t-az4E3|1i(E&4NXWl>PxmAUpo9!hpwf|4ivCO&5M%<Ms$e-BD_5B$&x
+zaz=&RHS}-d<KY3g)=L8Ff)F`@(D-6jHOi<O`xfUNjW2oqR;R_{6`fXqFYd(%{L!+C
+ziAqQ~0@J9*e_E;?96B>nQ|cBP-$G@{dP3mjN`mS-v1B>`_Q;Q71sb1G%T3ZHrIh0X
+z6x-5UeFo`@9H>f&qIYuWb$!KNz^L*U1!-lOM?cseek0s<D+rN#hO9L@)^GDrmsh3<
+z%fW5z@FjAgt_%CP%L8hvv5wE@i$eI!49qzT!XY(TQ_x<H5B3I)o#j219XX&h4?$oK
+zI_A3S41cz%h<85xXp+wB<*8no&quCr*10^$+-Hs5WW<p(*#7F>*_|oM%!`P^EOlz-
+zr`d0y>zFpJqD%kkVKW74D&Jn@)HD#wuGfK^gH3amM=Z2Ic)otHDg0{dqK@rr4lGn#
+zZ$W!VFalHI=h&JPIi<)0f8BQBqp$Cnf3k>|;ucy0RgoB_VAyy#KcYPhat2UmzcwCL
+zbopT?h1-Y3ZoikBS-L;Q#|aI3O{=~*gd^`^MX~GGjoUPEBAsr04!302(TIrTXtNzp
+z4yc-UXk#dGuKl9oiU8dlogbIIKO&3ok%otp@6K$YSfL9bC$Oz)!ygr%dZT2QM{-|>
+STea?A3Gn#N8_sY!AO8=+D}NvW
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_v8/output.txt b/ruffle-tests/tests/swfs/regression/avm1_field_variable_v8/output.txt
+new file mode 100644
+index 00000000..f5b6681b
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_field_variable_v8/output.txt
+@@ -0,0 +1,36 @@
++same same.f.text=lil same.v=lil
++before before.f.text=lili before.v=lili
++later later.f.text=ill later.v=ill
++seeded seeded.f.text=lil seeded.v=lil
++seed seed.f.text=iil seed.v=iil
++again again.f.text=liil again.v=liil
++kept kept.f.text=lil kept.v=lil
++twice twice.f.text=lill twice.v=lill
++local local.f.text=lli local.v=lli
++case case.f.text= case.v=undefined
++member member.f.text=illi member.v=illi
++outer outer.f.text=lil outer.v=lil
++outerlate outerlate.f.text=lli outerlate.v=lli
++tell tell.f.text=lill tell.v=lill
++with with.f.text=llil with.v=llil
++func func.f.text=lllli func.v=lllli
++up up.f.text=illl
++rootdot rootdot.f.text=ili
++rootslash rootslash.f.text=lii
++early early.f.text=llii
++other other.f.text=iiil
++otherown otherown.f.text=ilil
++mine mine.f.text=lil mine.both=lil
++rboth rboth.text=iiiil both=iiiil
++rsameF rsameF.text=lil rsame=lil
++rbeforeF rbeforeF.text=lili rbefore=lili
++rlateF rlateF.text=lill rlate=lill
++rmemberF rmemberF.text=illl rmember=illl
++dup dup.f.text=lil dup.v=lil
++dupset dupset.f.text=lil dupset.v=lil
++att att.f.text=illi att.v=illi
++attown attown.f.text=ilil attown.v=ilil
++atttext atttext.f.text=lll atttext.v=lll
++attseed attseed.f.text=ii attseed.v=ii
++attinit attinit.f.text=liil attinit.v=liil
++attlate attlate.f.text=llll attlate.v=llll
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_v8/test.swf b/ruffle-tests/tests/swfs/regression/avm1_field_variable_v8/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..df8ccd6fbe9b83c1d1682bb0dd57e85b1ab31a1f
+GIT binary patch
+literal 7190
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_v8/test.toml b/ruffle-tests/tests/swfs/regression/avm1_field_variable_v8/test.toml
+new file mode 100644
+index 00000000..551e8149
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_field_variable_v8/test.toml
+@@ -0,0 +1,7 @@
++num_frames = 8
++
++[image_comparisons.output]
++tolerance = 0
++
++[player_options]
++with_renderer = { optional = false }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v6/output.expected.png b/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v6/output.expected.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..747dd43b3ff3e47195006f5366ef36e31e84510a
+GIT binary patch
+literal 769
+zcmeAS@N?(olHy`uVBq!ia0y~yU~~bpGdS3QWasBjdj<xk6P_-PAr*7p-o5C1J3!?4
+zL+7ImJqI{?9^@S2$T^_ZbLg&uate!Cf&8!KxgpYdNt1Rw`7NhwAK`w{-$?BHou0=Q
+zVhmp&U*c!jAlAeoKpj-U<nQlq%HzCu&z_Q4_G^v;{t3J9hGnlU+Z}toG(na{Pyr3)
+z>HlT8fAR6-WZuI8hYdh_9;V40|9FX?aRXc2OhzXGoG8htqpV)X*mVE*|B3hVw#R;t
+z-|YPSxZVE!kA2xLzUxn2_UwAp>T6MZ_wFsdTYr{suKe#m|N5S9nQdIycFgG6_MV?#
+z1&<h4*4D0FwW__neb?^YyI*Yn(|;yk^7HG*i%-qWF`IoW$Lt?lnabzrV}E{eC^<lo
+zPhH5y-^nvq{<O8X4-dWi_iyd>zt`Vf__^`?`}Y-Ps~B3s(;5U^@Sw2NyzlLE75+YZ
+zmKc8a`J5SNS8chrYSq7+e+|p`zB=zG&@TMP$h?2$Yx%QZr8t#V8<k({F!t~}9P=H-
+z+5Y>m--OEs*K7Z^omh3|?Y|AePfX5~&R1Y+fuMe^HK*>p<F|JFb@uGxb+gXjT*)Lr
+zFc{n4#aX1ZA2$85>L=rKQ^_OW?{e?H`|kVJYf)RT+1<(f`2DYZ?EiQBvg!_0md-DG
+z%+ry2hX2}n>y9#go#eU=b$8`M-^4{6`;+juCY6oDkp+l4PWEe|n3}qr%b@}$3sD0n
+bJLYdcGC!pJM(K25(q`~<^>bP0l+XkKfh#{I
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v6/output.txt b/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v6/output.txt
+new file mode 100644
+index 00000000..d74def13
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v6/output.txt
+@@ -0,0 +1,18 @@
++num text=12 html=12 len=2 v=12 number
++fraction text=0.5 html=0.5 len=3 v=0.5 number
++yes text=true html=true len=4 v=true boolean
++undef text= html= len=0 v= undefined
++undef2 text= html= len=0 v= undefined
++nul text=null html=null len=4 v=null null
++obj text=[object Object] html=[object Object] len=15 v=[object Object] object
++empty text= html= len=0 v= string
++html text=lil html=<P ALIGN="LEFT"><FONT FACE="Boxes" SIZE="12" COLOR="#000000" LETTERSPACING="0" KERNING="0"><B>li</B>l</FONT></P> len=3 v=<b>li</b>l string
++nothtml text=<b>li</b>l html=<b>li</b>l len=10 v=<b>li</b>l string
++entity text=l<i html=<P ALIGN="LEFT"><FONT FACE="Boxes" SIZE="12" COLOR="#000000" LETTERSPACING="0" KERNING="0">l&lt;i</FONT></P> len=3 v=l&lt;i string
++deleted text=lil html=lil len=3 v= undefined
++getter text= html= len=0 v=lil string
++counted text=2 html=2 len=1 v=2 number
++textset text=iil html=iil len=3 v=iil string
++varset text=lli html=lli len=3 v=lil string
++varset2 text=lill html=lill len=4 v=iiii string
++varnull text=lil html=lil len=3 v=iiii string
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v6/test.swf b/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v6/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a368cfa36dfffcc16b1cbbe247cd0899519b40b
+GIT binary patch
+literal 5330
+zcma)AO>Yxd6uq`%hnF~CG*A<T;*}Rg6;d`x4Iyc%njMK~QBhYUWSmTx*v1|^2_MCQ
+zP>NJa=)zsFh$?l#lAlo_rLC&6>!K=BQ7chFQ8!)S-upav=FQBTOcE(k-aGf)bKbr0
+z!};)&k1{_G15_aU5a2z4x4Pg|vfXY^W=#M{z$T>MFRvN3BxK+yOv2znfFnN~**Y}P
+z%--96HgNA%^E@Q}yYo-tofnDwuU<cS`MN@&?DoU$t)o8@=$9D;fe99DroKl~NJ8=)
+zj2##RaDD-t6$YG#V@>Ft>KjVH3xc&9@P{a(hC7);0u1PaA`GQkDS!sF($Jkn%;9dB
+z!e3{_qAvU|vBcqvGW-CC3$z2jO=74=Vd^NJie;uSB}G3|Bq5z}(w`F-Irgri-ZbHN
+zVR86H8Q#a?2}rr(S2$Yr{!)}UbVY`aa%dXBGA%glEQQB(PL!D`q@%)Q<)DtFtK$+!
+zt2&;EDu-T@q5C}@-L!zG+*PP?d?5Q%VKYTdQYee46rj%GeQ$Uz@LV)Fwk~6HoF40c
+zV*aFMo;Zd-y)v%4EJ`V!i#29h-4n~Y%c5xcQ(R`2b;&Z!TJ~W{3YI-?dOEJS42q7w
+z#Z_jwA{h=bgTJWbZ*pT_)6ulWr?~K+G1WCmHJQTw3#|ksA0Qckpj{$6<)pW1QUt-?
+zx0lQsjJEm!<`x!atL2JOwb$W{oA$ac?Z2YQDX+_vc~5<J0-3obF-rqRXWhoy(6O}z
+z?Y|q$xFH$e_87e;FQQV?Y^>SRlZo9w!wYm%&pnIWo6LPva*s>y)y}e5SSoi}{Hc0S
+z{an?Yo3{)g$f}p@mOj}TO!he^yCsuN$Yi8kL)T#?Pq>l2os55*_~rG`ZGE~KO!oz+
+zyDihb8?|n}?ARMKj_E+IFX@aeLjSi@rTPkdohc+?3359yTddAqu+4G_zRDC*unZ%Q
+zo5Qef)L<)9=)yC7^qZ+P)JqFSkw(%`g5lxgoq;j9n<-@QZprPWDy6zb6x~oIieI5T
+zzf1x9z$S|0V60TI0TCgvbq@B7OfA_f7TnJidSDF+GFzpx%|pF#8A&$21EXY{7=?1P
+zaFuvWSTHQZHWrAx4|hl|Egmfzwry02s~?)kB_3TU*GmM#zya*Qk;gYI*<CfmCfFc$
+z4w5~fHgJZ9u)eu;_NUIs7@_uK4RSkj2+dh|5z+T#s)3uT)eC?NnWvVWkPS!6I!bF_
+zgwt*_pPp{v$&n{t6EIEN)d$1c(bUJ(_Xx$)Hg6dv9g@x;qqJx*5e{kcjUcK)GnhUf
+z$b;h_Ocz>s8FQssG-l_aSmj!5w0tdG?;!+Ljp!!H4X!@6C>z1`poZPU>ib~P@`HqW
+z<tj=Q9T+FQ*fDYov0|)rXG_It4g;fAhp~Fyew?a2G(+0^9j#+59$BUMvDg*YAfx4L
+zz<T`wplTpI<#Y>fV3v>Np|dJ(<%6(j;X$NcwTe<D2gV(}czP;&=`7uYULR~%y*^~5
+zUKbV6tByO}El+n=jBV68?c+3ufzhhNSiNpPPE{V7A?^6cq$8N6<E<$#p*ZCsT(s~I
+zRIl3yQ)LGyNc8~raOb*Y;ldq>?Gzm}TD}ggcMwFXCNy*81J9Pu70))1*}3!MDxg6|
+zo6vyu9s)qsLU_ulg!3X{3uu+!C~+Qi&}b7nwBAJ!soK!YIhE)<qu2&AJMXGE7aC-=
+z2@P29Aple@gr}TJIL|(|fL8e-80SF;jW(e}>s<tqstwJY<AYw6_%2m^I3s)6+ac(#
+zK0@e7A3kKjM{v&RsLo@WZ6LGr-j1t=1{rNa1J-*8096a&DW?+7#{ss0CF2hWaUOKg
+uXcIcL-bE0p+R)5-KIk)y--rBEvo{}pXq*o}dN&^)GVH@Qhdw(05cnV1LeuF0
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v6/test.toml b/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v6/test.toml
+new file mode 100644
+index 00000000..7913a947
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v6/test.toml
+@@ -0,0 +1,7 @@
++num_frames = 6
++
++[image_comparisons.output]
++tolerance = 0
++
++[player_options]
++with_renderer = { optional = false }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v8/output.expected.png b/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v8/output.expected.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..ee54b06a8aee6317d2af317ef7ade5fdd9e57c83
+GIT binary patch
+literal 858
+zcmeAS@N?(olHy`uVBq!ia0y~yU~~bpGdS3QWasBjdj<w(MNb#Ukcv5P@80*logi}T
+z;pA1!229EZO`AEDH!!Z=z*!@m($aH)?aQM4)lu7m*`4RupD)h*ddTY6ugN_J(?5Uw
+z_%V>-O8?e;h6gbmN)AXUX5zZnt6uNA^|mbg{wddAJHPQV#4q0(78?5g{rlJVPP7WS
+z>`<y(TOsM#qW$UHH=sB_KYwX?`Sw?PV;1%94{3b8@n+7dRj<B&-MVXC^!GHq3DdP0
+z6gxoZ;Zm-ciO-)uU$tu2{{8Xa-Snmar5;X{RA3RriP#*sOitXneEITMyVk|U#ihlv
+zpF6D3v36_L+M6dg9LU?g`dZZ6@4q9jH-0wwajQ4qmSKCAfQz+cL$ql{%DuepTkq!m
+z<q_OrdC!QsMS%&3jyzb}HJ9hKt)1P!zqRKqf%+1bb2(I`uyHuD;6fc26>k0Ac;?0*
+zzPGCk-|tI)?mqwX_sYeNTYe|c-1t-WR%r6Q+T-W??Vi8?%oe}<VfBx;V@A)m_xwDo
+z+@YQneip)hy!2G(jnK_KKXsGqKEs2%XJ5!hOjF*3Fmm*tfrc6+?9fO<jzxDx*JQr>
+zbCc8P{uP@ytA6f3cw9CrJ2bQ`d_&jD&*d*-{@vt!^q6J8@7d%xyZ*ngZC3bojX8Uk
+zRsFfA-wm$sa};<Rm*5-x{QS;8a?fs=|BzgCmm6fB<@Ec9V}9>Rg@#ARL2uFB+7Xwp
+z{M;;@vTtSOjnL2aWvduk+|wEaTyP=@-bWjEi}&4pSirq6tL{K%FWblS?^^%X{r?`7
+zy*4VFy*%pA@Av$%`^(}@?H_CbhS|(V(gLSv$j{k-({W36qU7i1&*s0EcHQL$iP`7R
+xWONb$p`<TMPobE5b0w32984CX22MT_uQ>Qzrn|8`0GMYOJYD@<);T3K0RYNIf+7F_
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v8/output.txt b/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v8/output.txt
+new file mode 100644
+index 00000000..516cb7e0
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v8/output.txt
+@@ -0,0 +1,18 @@
++num text=12 html=12 len=2 v=12 number
++fraction text=0.5 html=0.5 len=3 v=0.5 number
++yes text=true html=true len=4 v=true boolean
++undef text=undefined html=undefined len=9 v=undefined undefined
++undef2 text=undefined html=undefined len=9 v=undefined undefined
++nul text=null html=null len=4 v=null null
++obj text=[object Object] html=[object Object] len=15 v=[object Object] object
++empty text= html= len=0 v= string
++html text=lil html=<P ALIGN="LEFT"><FONT FACE="Boxes" SIZE="12" COLOR="#000000" LETTERSPACING="0" KERNING="0"><B>li</B>l</FONT></P> len=3 v=<b>li</b>l string
++nothtml text=<b>li</b>l html=<b>li</b>l len=10 v=<b>li</b>l string
++entity text=l<i html=<P ALIGN="LEFT"><FONT FACE="Boxes" SIZE="12" COLOR="#000000" LETTERSPACING="0" KERNING="0">l&lt;i</FONT></P> len=3 v=l&lt;i string
++deleted text=lil html=lil len=3 v=undefined undefined
++getter text=undefined html=undefined len=9 v=lil string
++counted text=2 html=2 len=1 v=2 number
++textset text=iil html=iil len=3 v=iil string
++varset text=lli html=lli len=3 v=lil string
++varset2 text=lill html=lill len=4 v=iiii string
++varnull text=lil html=lil len=3 v=iiii string
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v8/test.swf b/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v8/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..35f8d6e19f14c70765edc637139c72ad10adc335
+GIT binary patch
+literal 5330
+zcma)AO-~zF6uq{w;eq)|NlFlDyz-(^6^Tux5&~_ivI{6}RMb@<jA6)NJNDQ>J{psd
+zrjeS4bm1<tK$W`4GC!k=L|awOu8XRX8nsfYq)|6r#J%@<?#!E+Hw++wc<<bE&w2O0
+z5A)$CA9eja1W<<TLxA@H-s*tU$yTd1nKc0*0b7uMzqD>tlaPU9FbM;P0FM4}bo+3B
+zBYSV>S^vFPjq{NB@6JDocU~m!zk2=T<?AwmvO5oVwvYWtpkHPX1SVLpmHHk@AqmMj
+z7&|xs;QRtOCk!|b#~aWy)jODg7X)k7;SW(j4R<p61Q^f(1sF^<Qvh{nrlB*7m?NDq
+zg}=^;C0+PmVwuC2WcWc27ib55o5WC$!qibb6)Q|(N{T+FNJ2W{q@NQPIrgri-ZbHN
+zVR86H8Q#m`2}rr(S2<es{!$b<bXA6qa%dXBGA%gbEQQB3CrZo|(otrzQcy?I)p3cV
+zRUOYng+njN&;y>1PFldz?kZF{K9K#Xu$iJNDU?N23Q*(l-Z#7!crNN3Ta&TFoF40c
+za^aL^o;;2}y)v%3EJ`V!i*;sM+ZW4*%c5xcQ(R`24aqXZTDq_#dCML*JsnqE21Uo;
+z;wm#-kqn2K!C%zzH@UH|>1bNwQ(XAZnChCOnoQyTg=PYh50DH%&@Pdka?0B@DS}|{
+z+skGZMw`6=^NWkKl~UQL*c))xO?zFJ_FvK9l-Fg-oTt7sfy~^Jn57P*vu<N;>eyO>
+z_TLR=+?0%OdyHO_7f>l_Hr8$F$;9rT;RU*>=blCGE#|%{xyL2<T6<Y6ES0+~{#4zl
+ze!gPPFIWZ;WX(%<OP}m4Ci|R|-IB>BWHM5&p=+~}C)~*1PR74Y{PKF}wm#hqru%}^
+z-InRzjaoNfcI=HA$8;dqmvqJ!pzqtMVr><^&g7G@48yxHTd2%mu+35tzRKiNumU5G
+z8$+;RRAD=l@4z#C^qZ+P)QXEnfkx6$grT7m?SV14o5^SJZW-Q9m5VitC_14+6u&}g
+zVTA&^z$S_lV62w00TCgvbq;lpOfB217TnL|yI~y(GTX(H%|ktK8A&$31EXl07=?1P
+zaFuvWSTrodHWrDy7k9{TT0B}ZY}=?1S06NxOFX(zsuc-@f&JKlBad%bvb(B=O|Sv%
+z93*={ZQu+IVtt3x*`L}YV}v?@H5lHNLuk&zi-^7_Q+3=_%^m<;$Q-roglsrk)=^sf
+z0-SN1`OI_^PmUb<nt*BAu09ynj;21QzDFpYwmHiv>X3B)7{w)fnQ%yxs|Qhan!)tB
+zKpq_bU^?H#%a|+8qA@!U#VXfgqvdPidJiF}YD70lZgBOnMcD|h2Q}<IR^JDUmLDY4
+zD_2pf=)gGX#g36%h!ta{+gmD5a~K${I*irp_TyCLp&8QN=V%>c@yII0kHxOI1{p11
+z1J>&g096CwDW_X-1G9WA51mzUD<6bK3lAdos#TOKIWX?%#nV&KOK0gm^!i|X>h&Qb
+z^}48lUUl5*Zh5-1Vr--KX&<LK42)JC#_DzZajNpr3~9$lCLO^n9dAu}3B@T7;i83y
+zpnBatm?}FsL8|+)huhaB3m5K4Y^Ug;(eia@y@Mc9HKCa!A9%L3uXwhB%+8%3R{;$&
+z+JpwI_YeT87Q$0bC7c%tTR^M)Mv3#FgGQUsq4h3;NY#dB&Z$KE8O1h`*?CvRxzHe^
+zO=!S+4*{TRAw1<&!g=<w1+>Z!!8i{(XtW6(TJIu=RBdSH93S+m#CNIU!x`Dn-VQ<c
+z^btZw`tTtGK7w;jN3|c*Yy+8{_jX)0G{|TZ8nE6&0H|6BPdSxvJ`S)2EE#`5i1VO>
+uMw`%~^)7-))rMxy^Fg0s{66HTn*I6kL*sn-(R=yukYOLbIrP!~hrs^<@6+o5
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v8/test.toml b/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v8/test.toml
+new file mode 100644
+index 00000000..7913a947
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_field_variable_values_v8/test.toml
+@@ -0,0 +1,7 @@
++num_frames = 6
++
++[image_comparisons.output]
++tolerance = 0
++
++[player_options]
++with_renderer = { optional = false }
