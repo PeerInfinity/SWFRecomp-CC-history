@@ -54,6 +54,7 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 47 | w4-scan-gradients | `b0b826f6c` | none | none (speed only: 300 gradient shapes 88.9 to 27.2 M instructions a frame at `HIGH_SCAN=2`) | - |
 | 48 | w4-enlarged-bitmap | `40b8be441` | eleven new rows pass | the eleven, new, pass; `visual/define_bits_lossless2_rgb15` to 0 | bitmap rows at HIGH nearer: `avm2_turned_bitmap_high` 445 to 0, `acid-bitmap-fill` 54 to 0, `avm2/bitmap_pixelsnapping` (ignored) 5,727 to 4,233. 74 graphics rows run, 36 of 37 in no-graphics; `avm2/bitmapdata_accuracy` hit the local 300 s compile limit in both modes, CI is its check |
 | 49 | w2-definefont4, fifth and sixth deliveries | `6cd9c8de8` | new `avm2_textline_cff_layer`, `avm2_textline_cff_steps` pass | the two, new, pass (379 and 1,124 at tolerance 2); no other moves | - |
+| 50 | w2-enterframe-goto, second delivery | `43ac468ba` | new `avm1_loaded_goto_in_queue` passes; new `avm1_loaded_clips_order`: **output_mismatch** in both modes (62 of 64 lines; Flash runs the newest load first; THIRD asked for) | none | 121 rows run in each mode, no loss |
 
 **Merged by hand:** 42 and 36 both changed `morph_matrix`: neither rule fitted all pictures, "only the place of a bitmap is rounded" does (`0dfb5f230`). 41 and 45 both added a queue field `held`; the second is `wait_load` now.
 
@@ -104,7 +105,7 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 
 - #9: graphics (full, images) 51829416395 and no-graphics (full) 51829419096, both on `8db0a63b1`: landings 39 to 46 (results `d5aa36ee3`, `9af2d4754`; baselines `d761fece2`, `e1009d825`). **0 trace regressions in either mode.**
   Trace: graphics 5,341 pass / 81 ruffle_matched / 75 output_mismatch of 5,497 (5,318 of 5,478 before), no-graphics 5,339 / 81 / 77. The four `translucent_bitmap` rows pass, 19 new rows pass.
-  Pictures: 815 pass / 44 fail / 9 ignored of 868 (786 / 44 / 9 of 839). Gained: `acid-mask` 01 and 10, `cache_as_bitmap/edittext_selection` 02. Lost as predicted: the two `edittext_placed_cxform`. **Lost, not predicted: `regression/avm1_morph_shapes_high`, 543 to 548 (limit 543), see below.**
+  Pictures: 815 pass / 44 fail / 9 ignored of 868 (786 / 44 / 9 of 839). Gained: `acid-mask` 01 and 10, `cache_as_bitmap/edittext_selection` 02. Lost as predicted: the two `edittext_placed_cxform`. **Lost, not predicted: `regression/avm1_morph_shapes_high`, 543 to 548 (limit 543).** Priced: landing 43 moved 6,638 of its channels by one level, 7,167 to 570 channels off Flash in all (summed distance 19,266 to 12,668); five of them went from 2 levels to 3. The row is graded at tolerance 0 with limit 570 from landing 51 on.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 

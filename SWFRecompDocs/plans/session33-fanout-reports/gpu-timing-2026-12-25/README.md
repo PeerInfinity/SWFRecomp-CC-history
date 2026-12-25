@@ -33,3 +33,19 @@ Same machine and driver (`page_ab_win.py`), five interleaved rounds of 7 s after
 - Plain shapes cost about 7 us more each when they move, and nothing when they stand still. **Gradients are the obstacle:** eleven times the frame. As it is, the scan cannot be on in every real-time build.
 - **Mip levels: no usable number.** `mip_static_300` and `mip_dirty_10` (`make_mip.py`, 300 bitmaps of 256 px at scale 0.07; in the second all ten `BitmapData` get a pixel each frame) take 0.3 ms with and without levels.
   It was not checked that the movies draw what they should, and 0.3 ms for ten new textures of 256 px a frame looks too little. Check a picture first.
+
+## Third window: the HIGH scan again, with gradients as bands (11:46 to 11:55 PT)
+
+The same machine, driver and movies; five interleaved rounds of 7 s after 4 s. Built from `40b8be441` (landing 48), so with the pixel sum of the whole scene (43) and gradients as bands (47), before landing 51. Script and output: `window_scan2.sh`, `window_scan2.out`.
+
+| movie | scan off: p50 / p95 / frames per second | scan on (`HIGH_SCAN=2`) | round ranges of p50 | on, before 43 and 47 |
+|---|---|---|---|---|
+| 300 moving shapes with gradients | 3.4 / 4.2 / 120 | **5.5 / 6.7 / 95** | 3.4 to 3.5; 5.4 to 5.7 | 36.5 |
+| 300 moving shapes | 3.4 / 4.1 / 121 | 5.3 / 6.4 / 99 | 3.3 to 3.4; 5.3 to 5.4 | 5.4 |
+| 20 text fields | 0.5 / 1.3 / 184 | 1.7 / 3.3 / 136 | 0.4 to 0.5; 1.5 to 2.0 | 1.9 |
+| 20 shapes that stand still | 0.9 / 1.3 / 176 | 0.4 / 0.7 / 192 | 0.9; 0.4 | 0.4 |
+
+- **The obstacle is gone:** a gradient shape costs no more than a plain one now. The scan costs about 7 us for each moving shape and saves time where nothing moves.
+- A picture of the gradient page was taken with the scan off and on (`shot_pages.py`): both draw their 300 shapes.
+- These are CPU times of small test movies. No real game was timed with the scan on, and GPU time was not measured by itself.
+- **The mip numbers of the second window are void:** `mip_static_300` and `mip_dirty_10` show an empty white stage on the real GPU, so they timed nothing.
