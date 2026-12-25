@@ -64,6 +64,17 @@ Launched 2026-12-25 06:11 PT, base master `a41ad895e`.
 
 Launched 2026-12-25 08:28 PT, base master `fb8712707`.
 
+## Wave 5 (cloud)
+
+| # | slug | session id / outcome |
+|---|---|---|
+| 1 | w5-memory-faults | session_018CoDi6KVdioEFup8BmjFCa |
+| 2 | w5-clip-properties | session_018CoDi73eeskTA613vP1Ut6 |
+| 3 | w5-version-edges | session_018CoDi3VeUcZ7qkJxtfC52M |
+| 4 | w5-text-runtime | session_018CoDi4x3zp4BEd1U3CSvjT |
+
+Launched 2026-12-25 10:46 PT, base master `b0b826f6c`.
+
 ## Local one-task sessions
 
 - Browser ladder #1 `browser-loaded-clicks`: brief `browser-loaded-clicks-prompt.md`; launched 00:29 PT.
