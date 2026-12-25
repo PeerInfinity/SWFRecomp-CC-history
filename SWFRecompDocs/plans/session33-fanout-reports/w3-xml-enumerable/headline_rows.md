@@ -1,6 +1,6 @@
 # Every headline row, before and after
 
-Before = clean master `a41ad895`; after = this branch merged with `97eb01fd`, `--recompile`. Same box.
+Before = clean master `a41ad895`; after = the second delivery on `67753e2e`, `--recompile`. Same box.
 
 | row | graphics before | graphics after | no-graphics before | no-graphics after |
 |---|---|---|---|---|

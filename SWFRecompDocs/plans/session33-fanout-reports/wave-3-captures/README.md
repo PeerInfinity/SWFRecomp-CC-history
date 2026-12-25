@@ -7,7 +7,7 @@
 | `high_scan/` | `scan_text_mask.swf` of `w1-high-scan-cost` at HIGH | `direct_shot.py` | golden of `regression/text_curved_mask_high` |
 | `scaled_window/` | requests 1 and 2 of `w3-scaled-window` | `direct_shot.py` (`--window 1280x480` for the last) | `box_edges`: AVM1 = AVM2, 0 channels apart, at LOW and at HIGH |
 | `draw_text/` | both movies of `w3-draw-text` (AVM2 movie md5 `3865699d`) | `run_trace.py` | both end with `done`; not compared here |
-| `xml/` | `xml_property_queries` of `w3-xml-enumerable` | `run_trace.py` | equal to `ours_after.txt` but for 13 of 441 lines: `setPropertyIsEnumerable(x, false)` throws #1056 on XML and XMLList (ours undefined), and under `default xml namespace` `xml.d` finds the child without a namespace and `xml.e` does not find the one in it (ours the other way round) |
+| `xml/` | `xml_property_queries` and `default_ns_names` of `w3-xml-enumerable` | `run_trace.py` | the first: 13 of 441 lines differed from the first delivery, none from the second. The second: child and descendants of a QName, `attribute("@b")` and `xmlns=""` in the output differ |
 
 `avm1_morph_shapes_*`: the movie as delivered crashes Flash Player, because one morph edge has FillStyle1 only (seen before in landing 2). It was captured after that edge was turned around so that it has FillStyle0; the corrected generator goes in with the landing.
 
