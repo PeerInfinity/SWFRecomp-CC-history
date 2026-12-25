@@ -77,5 +77,5 @@ The hand-assembled SWF of `regression/avm2_weak_dictionary_keys` lost its keys i
 `w2-lowq-strokes/lowq_limits.low.lnx.png`: ours differs in 230 px. Rows 0 to 3 (halving limit): 6 px, both in column 5 of row 1 and 3 (bend 10, shifted control). Rows 4 and 5 (halves that turn
 by 95 to 110 degrees): columns 0 to 3 and 10, 11 wrong, so the second-halving limit is not a plain angle. Three-arc joins: 14 of 96 cells wrong by 1 to 10 px. Row 14 (cubics): exact, so 12 px holds.
 
-Mouse replay (`run_trace.py --mouse`) of `loadMovieTest`, `ButtonEventsTest` and `avm2_loads_avm1`: the traces stop where they stopped without a mouse, with three choices of marker and delay. Not usable
-for these three yet; it does work for `regression/avm1_drag_pick_up_again`.
+Mouse replay (`run_trace.py --mouse`) of `loadMovieTest`, `ButtonEventsTest` and `avm2_loads_avm1`: not done yet. The first tries sent no click, because the local `xgrab` binary was older than its
+source and took `--mouse` for an output file name. Rebuild it (`tools/flash-oracle/README.md`) and run them again.
