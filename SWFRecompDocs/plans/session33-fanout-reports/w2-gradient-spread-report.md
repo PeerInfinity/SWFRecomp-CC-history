@@ -1,3 +1,86 @@
+# THIRD DELIVERY. w2-gradient-spread: the step of radial and focal ramps, and the translation of a `draw` at LOW
+
+**FINAL.** Slot `w2-gradient-spread`, session 33, wave 2. This section is the third delivery, `w2-gradient-spread-3.patch`, on master at `c373b97f` (your landing of the second one, `5a43aa96`, is in it). The two earlier reports follow unchanged below.
+
+**NEW files**
+- `ruffle-tests/tests/swfs/regression/avm2_gradient_focal_steps/`: `Test.as`, `test.swf`, `test.toml`, `output.txt` (your Linux capture, unedited)
+- in the report directory: `w2-gradient-spread-3.patch`
+
+**Changed, not in the patch; take them from the branch:** `ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md` (last gradient entry), `ruffle-tests/tests/swfs/regression/README.md` (one row changed, one new), `SWFRecompDocs/plans/graphics-fanout-playbook.md` (one row, §31).
+
+**Grading: `categories=full`**, graphics and no-graphics (AVM2 runtime). The recompiler does not change.
+
+## Verdicts
+
+| asked | verdict |
+|---|---|
+| Focal step with reflect and repeat | **GO, solved.** All 12 focal cells are exact, 11 at HIGH and one at LOW. `avm2_gradient_radial_spread` is **green** in both modes (30 wrong pixels before). |
+| `focal_06` of the LOW probe | **The rule is exact on it; our picture is not.** 2 pixels stay one entry off, because the renderer does not walk the ramp (see "Left open"). |
+| Negative translation at LOW | **GO, and the rule was wrong.** The matrix of the `draw` is cut toward zero to a whole px (0.9 and -0.9 are 0, -3.35 is -3), not rounded. All 14 LOW cells are exact. |
+| Snap at HIGH on the 14 new translations | **Confirmed.** Cut toward zero to 1/4 px on both signs. The 11 linear cells were already exact before this patch. |
+| `avm2_gradient_focal_steps` as a fixture | Added. **It fails on 1 of 81,920 pixels** (line `high 12 1`, x = 398: Flash 99, ours 100). |
+
+**Your call:** the new row is red for that one pixel. I did not edit the golden. If a red row is unwelcome, leave the fixture and its canary line out; nothing else depends on them.
+
+## The rule (`gradient_ramp.h` `gradient_radial_init`, `gradient_radial_seek`)
+
+With r = 1 / (1 - f^2), q = u - f and the rim at 1, the entry is 256 (f q r + sqrt(D)), D = q^2 r^2 + v^2 r. A plain radial is the case f = 0.
+
+1. The inverse matrix and its translation are single precision.
+2. The start values and steps are computed from it in double, and rounded to single once (r^2 before that).
+3. Along the row, D is stepped by its two differences and f q r by one, in single precision.
+4. After 256 px everything starts afresh, as in a linear ramp.
+
+The sums drift, by up to 0.38 of an entry after 256 px. That is the growing gap of the second report. Plain radials drift too; 96 px rows were too short to show it.
+
+**How sure**
+- The structure is not in doubt. The exact formula misses 477 of the 24,576 pixels of the 12 focal cells. Stepping the sums *before* the division by 1 - f^2 misses about 520. Stepping them after it missed 14 at the first try, before any choice of precision.
+- The precision of step 2 was chosen on `focal_steps`, among several hundred forms. It was then checked on what the choice did not use: the 24 radial and focal cells of `radial_spread`, and the 6 radial and focal cells of the LOW probe. All have 0 wrong pixels. The radial of `avm2_timeline_gradients` has 1.
+- Some neighbouring forms tie with it, so the last bit is not proven.
+- The pixel that is left has the value 5219.5 exactly. Some 1,500 variants of the arithmetic, other ways to round a tie among them, either keep it or break other pixels. This is not two open rules, so I did not stop there.
+
+## Other changes
+
+- **`BitmapData.draw` follows `stage.quality` as it is at the call** (AVM2). It used the quality the movie was built with; the capture switches to LOW half way.
+- **AVM1's `draw` at LOW** gets the same cut of its matrix. No capture shows it for AVM1; I assumed the same painter.
+
+## Before and after, same box
+
+*Before* = clean `origin/master` at `c373b97f`. Pictures: channels that differ from the golden / summed distance / largest distance.
+
+| row | before | after | status |
+|---|---|---|---|
+| `regression/avm2_gradient_radial_spread` (trace) | 30 px wrong | 0 | **fail -> pass** |
+| `regression/avm2_gradient_focal_steps` (new, trace) | 25,043 px wrong (24,550 of them at LOW) | 1 px wrong | **fail -> fail** |
+| `visual/filters/displacement_map` | 272 / 3,500 / 101 | 145 / 3,214 / 101 | pass |
+| `regression/avm2_draw_translucent_gradient` | 44 / 76 / 3 | 14 / 22 / 2 | pass |
+| `regression/lowq_gradient_orient_probe` | 4 / 4 / 1 | 4 / 4 / 1 | pass |
+
+- Canary, 80 rows, 66 pictures: these two pictures moved, both closer to Flash; 64 are identical. One status changed, the first row of the table.
+- 14 gradient rows in no-graphics, 17 `draw` rows and 4 rows that depend on the stage's quality in graphics: all pass.
+
+## Expected-flip ledger
+
+| axis | rows |
+|---|---|
+| trace, fail -> pass | `regression/avm2_gradient_radial_spread`, both modes |
+| trace, new row | `regression/avm2_gradient_focal_steps`: **fails**, both modes, on one line |
+| picture, status | none |
+| picture, closer, no flip | `visual/filters/displacement_map`, `regression/avm2_draw_translucent_gradient` |
+
+A row outside this table that moves is not expected.
+
+## Left open, and how to finish it
+
+| open | completion |
+|---|---|
+| The renderer (stage, and pictures of the LOW probe) uses the exact formula, without the drift. 2 pixels of the probe | It needs up to 255 additions per pixel, and start values in double, which WGSL lacks. Single-precision start values leave the same 2 pixels wrong. A CPU-filled texture of start values per row would do it; I do not think 2 pixels are worth it. |
+| Does a `draw` at LOW also cut the place of the shape's EDGES? | Your capture shows the gradient only. Ours rounds edges to the nearest px, as before. Capture: a solid rect drawn at LOW through `Matrix(1, 0, 0, 1, t, 0)`, t = -0.9 to 0.9, reading the left edge. |
+| AVM1's radial `draw` | Its goldens are Windows recordings, which cut the entry. The walk is not applied there; a Windows capture of `focal_steps.swf` would say whether it should be. |
+| The snap on the stage at HIGH | Unchanged from the second report. |
+
+---
+
 # SECOND DELIVERY. w2-gradient-spread: radial and focal ramps, and the order for a `draw` with its own matrix
 
 **FINAL.** Slot `w2-gradient-spread`, session 33, wave 2. This section is the second delivery, `w2-gradient-spread-2.patch`, on top of the first one as landed (`86167da2`). The first report follows unchanged below.
