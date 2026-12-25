@@ -107,3 +107,14 @@ Each folder has the source, the SWF, the picture at LOW and HIGH (`{low,high}.ln
 ## `w3-avm1-children/` and `w3-avm1-small/` (taken by s32-coordinator-4, 2026-12-24, Linux)
 
 Traces of the probes these two workers had pushed by 18:20 PT, built with their own scripts, one run each. The three mouse probes ran with `run_trace.py --mouse --type-after ready`. `child_goto` is cut by the time limit after 583 lines.
+
+## `w3-avm2-media/` (taken by s32-coordinator-4, 2026-12-24, Linux; the oracle requests of `w3-avm2-media-report.md`)
+
+| file | what it shows |
+|---|---|
+| `lex_call` | equals ours |
+| `ns_seek`, `ns_close`, `ns_paused_end`, `ns_end` | the first `Play.Start`, `onMetaData` come after `play()` has returned; the first `Buffer.Full` two or three frames later; `Buffer.Full` after a seek too; `play(null)` stops the stream and `time` stays; `bufferLength` is not 0; past the end while paused, `Play.Stop` comes before `Buffer.Flush`; `close()` and the rest: read the files |
+| `weak_second_{10,30,60}.r1`, `.r2` | columns: `BitmapData`, owner of a bound method, function, object in a two-object cycle, dispatcher that listens to itself. The `BitmapData` key is gone in frame 1 at every frame rate, and the function stays for the whole run. So "a `BitmapData` key goes after one second" is refuted; what kept it for 30 frames in `weak_kinds` is not known |
+| `netstream_seek_flv.lnx`, `.r2.lnx` | the printed time varies (0.183, 0.188), so no golden; the last `Buffer.Full` moves between runs too |
+
+`avm2/sprite_dropTarget` could not be captured: it prints nothing before the first mouse event, and the replay needs a line to start on. The Windows run of `netstream_seek_flv` did not finish.
