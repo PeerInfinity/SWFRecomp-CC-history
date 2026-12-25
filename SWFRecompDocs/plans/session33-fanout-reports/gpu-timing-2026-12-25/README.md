@@ -65,3 +65,16 @@ Script `game_ab_win.py` with `game_steps.json`, pages from `build_games.sh`, out
 - N does not reach its 120 frames per second on this machine **in either mode**. In its rounds accurate had 88.5 to 90.9 and fast 85.9 to 88.1.
 - The screenshots show play in both modes. In the accurate build N's menu lacked the letter "i"; the cause was in the recompiler's glyph outlines and is fixed since (landing 56). It does not touch the timing of the level.
 - **Not measured:** the menu of N, "fast" inside a build that holds both modes against today's build (slot `w6-edge-switch`), and any other machine.
+
+## The build with the edge switch (15:18 to 15:31 PT, `window_sw.sh`, `window_sw.out`)
+
+Three rounds, interleaved; `nosw` = `SWF_EDGE_SWITCH=0`, `sw-fast` and `sw-accurate` = one build with `&edges=`. Master `e9ecbed1f`.
+
+| Game | without the switch | fast | accurate |
+|---|---|---|---|
+| N, frames a second (CPU ms a frame, median) | 87.5 (6.3) | 86.2 (6.5) | 90.4 (6.0) |
+| Snake, of 24 | 24 (1.6) | 24 (1.6) | 24 (1.7) |
+| Doodle Jump, of 20 | 20 (2.0) | 20 (1.9) | 20 (1.9) |
+
+The rounds of N spread by 5 frames a second and more, so its three numbers are equal as far as this can tell.
+`smoke_win.py`: `place_1600` ran 1,013 frames with the heap flat at 369 MB (it stopped after 9 frames before landing of `w3-place-memory`); `churn_1600` ran 1,000 frames, 369 to 442 MB (script strings, as that report expects).
