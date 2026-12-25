@@ -118,3 +118,28 @@ Traces of the probes these two workers had pushed by 18:20 PT, built with their 
 | `netstream_seek_flv.lnx`, `.r2.lnx` | the printed time varies (0.183, 0.188), so no golden; the last `Buffer.Full` moves between runs too |
 
 `avm2/sprite_dropTarget` could not be captured: it prints nothing before the first mouse event, and the replay needs a line to start on. The Windows run of `netstream_seek_flv` did not finish.
+
+## `after-wave-3/` (taken by s32-coordinator-4, 2026-12-24, Flash Player 32; answers to the requests of the wave 3 and wave 4 reports)
+
+Pictures `<name>.{lnx,win}.png`, at the quality of the test; traces `<name>.lnx.txt`, run directly. "Same" means Linux and Windows give the same picture.
+
+| files | what they show |
+|---|---|
+| `auto_{width,height,return}`, `acid-text-6` (last frame), `acid-text-x` | same; the goldens are not Flash's (15,642, 7,797, 8,043, 13,110 and 21,534 channels off) |
+| `acid-text-escape` | the platforms differ in 6 channels by 1; the golden is 13,844 channels off |
+| `colormatrix` (`avm2/bitmapdata_applyfilter_colormatrix`) | the platforms differ in 18,892 channels (text); the golden is 178,775 channels off Linux, 18,419 of them by more than 2 |
+| `lowq_scrollrect_crop` | same; our own render, the golden so far, was 1,488 channels off |
+| `avm1_po3_color_matrix_live_clear`, `layer_group_filtered_child`, `avm2_layer_group_filtered_child` | same, and equal to the goldens |
+| `avm1_placed_drawing_color` | same; the golden is 1 level off in 19,200 channels |
+| `avm2_timeline_stroke_gradient`, `avm2_timeline_gradients` | the first is the same on both, the second differs in 3,910 channels (5 by more than 2) |
+| `shape_test_v6` | `shape_test` with its version byte set to 6; same |
+| `low_turned_bitmap`, `low_wide_joins` | built with `make_probes.py` here (the version without the `stage.quality` line, which fails in the wrapper); 10 and 3 channels between the platforms |
+| `turned_more`, `turned_vary` | direct traces at HIGH: the lines of cells 18 to 20 and 37 to 41 are normal, so the wrapper had spoiled them |
+| `drop_target` | Flash logs `TypeError: Error #1009` and `at MethodInfo-2()` once, which the golden of `avm2/sprite_dropTarget` does not have |
+| `child_goto_alone` | `gotoAndStop(1)` from `_root.onEnterFrame` in a main movie: the next tick is `tick 7 in 1`, as in a child; ours goes on to frame 2 |
+| `file_cancel`, `file_select` | the first line is `fileList = ` with nothing after it; then the player waits in its file dialog |
+| `applyfilter_kernels` | line 4 is `false`: a blur from an opaque source into a transparent target follows the rule of the other pairs |
+| `applyfilter_convolution` | `applyFilter` with a plain object returns -5, not -1 |
+| `filter_list_overflow`, `bevel_sample`, `glow_kernels`, `gradient_opaque`, `draw_filtered` | equal to the goldens of their `regression` rows |
+
+Not captured: `KeyEventOrder` (the replay has no keys), `ButtonPropertiesTest` (no line to start the replay on), `avm2_parent_child_render` (the wrapper did not find its child), 3D traces at LOW.
