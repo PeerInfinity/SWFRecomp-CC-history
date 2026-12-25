@@ -17,5 +17,5 @@ Drivers: `tools/divergence/perf/pb_ours_win.py` (games, 20 s of play) and `page_
 
 - "Before" of the upload rows is `c373b97fa`, "after" `cfe44c85a` (landings 19 and 20; 20 does nothing in a real-time build). Of the frame loop: `7e439eec3` and `b853ce249`. Of the operators: `b853ce249` without and with the patch.
 - The games were driven with keys, not with a recording, so rounds differ in what is on screen; all three rounds agree.
-- **No number:** the movie `place_1600` (every holder placed again each frame) shows no frame in the ring, before and after, even after 25 s. Its cause is not known.
+- **No number:** the movie `place_1600` (every holder placed again each frame) stops after 9 frames, before and after, with `heap_alloc(24064) failed - out of memory`: memory of clips that are placed again is not given back. Slot `w3-place-memory`.
 - Not timed: the HIGH scan (waits for `w1-high-scan-cost`) and the mip levels of shrunk bitmaps.
