@@ -91,3 +91,15 @@ by 95 to 110 degrees): columns 0 to 3 and 10, 11 wrong, so the second-halving li
 | `gi_probe_v*.lnx` | native instances, one file for each SWF version |
 
 A killed Linux player leaves its LocalConnection names in shared memory, and the next run finds them "already connected". Run these captures with `unshare -Ur --ipc`, which also makes parallel runs safe.
+
+## `wave-4-prep/` (taken by s32-coordinator-4, 2026-12-24, Flash Player 32 Linux)
+
+Each folder has the source, the SWF, the picture at LOW and HIGH (`{low,high}.lnx.png`) and the log (`*.lnx.txt`, first line is the capture wrapper's).
+
+| folder | what it shows |
+|---|---|
+| `pen_ties` | static text at LOW with pens exactly on half pixels, in the matrix and in the text record. Ours is exact in every cell, so the 93 px letter of `lowq_static_text` is not a wrong tie rule. Landed: `regression/lowq_pen_ties` |
+| `displace` | displacement modes `color` and `ignore`, 24 cells, LOW equals HIGH. Landed: `regression/avm2_displacement_modes`, ours exact |
+| `draw_grad` | `BitmapData.draw` of linear, radial and focal gradients, opaque and translucent, 12 cells. LOW equals HIGH, trace and picture. After `9f8562f4c` ours equals the six opaque lines; the translucent ones are 1 level off |
+| `turned_more` | requests 1, 2, 4, 5, 6 and 7 of `w2-3d-layers-report.md`, 27 cells; `ours.{low,high}.png` is our picture at `9f8562f4c` |
+| `turned_vary` | 42 variants of the cells of `turned_more` that we get wrong, to fit on and to hold out |

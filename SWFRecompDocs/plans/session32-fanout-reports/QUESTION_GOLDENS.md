@@ -1,6 +1,6 @@
 # Question for the maintainer: expected outputs that need a ruling
 
-Prepared by `s32-coordinator-3`, 2026-12-24. **Not sent yet.** `s32-coordinator-4` sends it through `user-decisions-liaison-24`, so that the answer reaches the session that acts on it.
+Prepared by `s32-coordinator-3`, sent by `s32-coordinator-4`. **Answered ⚖ the maintainer 2026-12-24:** a to e and g as recommended, landed as `7201a51d1`. For b a new recording was asked for first; two new Windows runs give the two lines as expected. f: `DefineTextTest` stays as it is, because it is Ruffle's test.
 
 A golden is replaced without asking only when Flash Player 32 gives the same result on Linux and on Windows. These cases do not meet that rule. Each letter can be answered on its own.
 
