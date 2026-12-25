@@ -20,6 +20,7 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | | coordinator | `0b350c182` | none | none | browser only: the first Stage3D readback gave up after 3 s without a word |
 | 14 | w1-high-text | `a02a2584e` | new `regression/avm2_text_high` | the new row passes (4,136, its limit); `avm2_turned_text` passes on limits cut from 5,700 to 3 and from 150 to 0; no other flips | about 100 HIGH pictures move, nearly all closer; lists in its report. `3_joystick` +1,264 and `blend_shader_luma_lighten` +322 in summed distance |
 | 15 | w2-gradient-spread | `86167da26` | new `regression/avm2_gradient_spread_ties`, `avm2_gradient_wide_ties` (traces) | the 2 new rows pass; no other flips | `gradients/gradients`, `blend_modes/add`, `subtract` to 0; small moves in its table. Follow-up asked for: radial scale in `draw` |
+| 16 | w2-arc-joins | `e89027e44` | new `regression/avm2_arc_joins_high`, `avm2_arc_joins_low`, `avm1_turned_widths_high` | the 3 new rows pass; no other flips | 17 limits lowered, ten to 0; `acid-shapes` 687 to 563, `graphics_direct_commands` 162 to 122 |
 
 **Not landed yet:** `w1-avm2-ops` (delivered; no status moves expected). Its open point: clang does up to 12 % more work for the generated code. Time the browser build and the frame on a real GPU before deciding on the inline `add`.
 
@@ -43,6 +44,7 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
   Trace: graphics 5,264 pass / 85 / 74 of 5,423, no-graphics 5,262 / 85 / 76; no old row moved, 9 new rows pass. Pictures: 741 pass / 55 fail / 9 ignored of 805 old ones, and 5 new ones pass.
   Pictures gained: `stage3d_raytrace`, `text/style_changes_in_html`, the 8 `air` pictures of `edittext_selection_color`. Lost, as predicted: `visual/filters/displacement_map_scales_with_screen` (ours is Flash's; golden swap asked for).
   Failing pictures that moved: `away3d` 1,065,300 to 3,466; `stage3d_fractal` 1,104,060 to 46,338; `acid-mask` 01, 05, 10 to 20, 84, 208; `definefont4` 15,975 to 3,474; `captions` 6,528 to 8,820.
+- #4: graphics (full, images) 51782548875 on `e89027e44`: landings 14 to 16. NOT GRADED YET. Baseline `faeb4005a`. Six new rows.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 
