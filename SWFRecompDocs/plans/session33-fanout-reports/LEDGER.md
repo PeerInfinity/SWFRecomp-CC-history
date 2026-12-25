@@ -52,6 +52,7 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 45 | w2-loaded-spawn, second delivery | `d9f4da8b2` | new `avm1_loaded_movie_spawn_deep` passes | the same row, new, pass | - |
 | 46 | w2-definefont4, fourth delivery | `8db0a63b1` | four new `avm2_textline_*` rows pass | the four, new, pass; `visual/definefont4` stays red (24 to 21) | - |
 | 47 | w4-scan-gradients | `b0b826f6c` | none | none (speed only: 300 gradient shapes 88.9 to 27.2 M instructions a frame at `HIGH_SCAN=2`) | - |
+| 48 | w4-enlarged-bitmap | `40b8be441` | eleven new rows pass | the eleven, new, pass; `visual/define_bits_lossless2_rgb15` to 0 | bitmap rows at HIGH nearer: `avm2_turned_bitmap_high` 445 to 0, `acid-bitmap-fill` 54 to 0, `avm2/bitmap_pixelsnapping` (ignored) 5,727 to 4,233. 74 graphics rows run, 36 of 37 in no-graphics; `avm2/bitmapdata_accuracy` hit the local 300 s compile limit in both modes, CI is its check |
 
 **Interim #9** (runs 51829416395 graphics, 51829419096 no-graphics) grades landings 39 to 46 on `8db0a63b1`; baselines `d761fece2` / `e1009d825`. Landing 47 came after it.
 

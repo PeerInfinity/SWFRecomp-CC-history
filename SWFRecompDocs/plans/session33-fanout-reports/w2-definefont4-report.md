@@ -1,6 +1,127 @@
+**SIXTH DELIVERY, final.** Apply `w2-definefont4-6.patch` with `git apply --binary` **on top of the fifth** (`w2-definefont4-5.patch`); checked on master `40b8be441` plus the fifth.
+
+# w2-definefont4: the curves of `cff` text on a surface with an alpha
+
+Status: final.
+
+## Verdicts
+
+1. **The capture does not confirm my bounds, so this is a fix and a fixture.** `textline_cff_steps` goes from 20,505 channels off by more than 2 levels (max 37) to 1,124 (max 5).
+2. **There are seven curves, not five,** and they change at round tenths of the brightness of the premultiplied ink. `c` is the coverage.
+
+   | brightness | alpha | before |
+   |---|---|---|
+   | under .1 | `1 - (1 - c)^(1/1.8)` | same curve |
+   | .1 to .3 | `1 - (1 - c)^(1/1.6)` | same curve |
+   | .3 to .5 | `1 - (1 - c)^(1/1.1)` | same curve |
+   | .5 to .6 | `c^(1/1.1)` | new |
+   | .6 to .7 | `c^(1/1.22)` | same curve |
+   | .7 to .8 | `c^(1/1.36)` | new |
+   | .8 and up | `c^(1/1.525)` | same curve |
+
+3. **It goes by a brightness, but not quite by mine:** `.3 r + .6 g + .1 b`, not `.299 / .587 / .114`. Full red, green and blue sit exactly on the bounds .3, .6 and .1 and belong to the upper curve.
+4. **The rule is exact on this capture:** with one coverage per pixel, it gives Flash's value on black for all 112 inks at every pixel. What is left in our picture comes from our coverage (curve flattening) and from the shared colour slots described in the fifth delivery.
+
+## Before landing
+
+- Only `cff_curve` in `cff_raster.h` changes in the code. Only `cff` TextLines on a surface with an alpha reach it.
+- Grade as an AVM2 runtime change, together with the fifth: `categories=full`, graphics, `images=true`, plus no-graphics.
+
+## New files
+
+- `ruffle-tests/tests/swfs/regression/avm2_textline_cff_steps/{create_test_swf.py,output.expected.png,output.txt,test.swf,test.toml}`, also in `render_canary_tests.txt` and in the suite's README. The golden is Flash's picture; the movie has the md5 of the request.
+
+## Before and after
+
+Same box, `--mode=graphics --recompile`; before is `40b8be441` plus the fifth delivery. No shared row moves.
+
+| row | trace before | trace after | picture before (channels) | picture after |
+|---|---|---|---|---|
+| `visual/definefont4` | pass | pass | fail, 21 (limit 0) | fail, 21 (limit 0) |
+| `avm2/font_enumeratefonts` | pass | pass | none | none |
+| `avm2/textblock_createline_errors` | pass | pass | none | none |
+| `avm2/textblock_createline_fte` | pass | pass | none | none |
+| `avm2/textblock_line_changes` | pass | pass | none | none |
+| `avm2/textblock_properties` | pass | pass | none | none |
+| `avm2/textblock_recreate_text_line_width` | pass | pass | none | none |
+| `avm2/textblock_recreateline` | pass | pass | none | none |
+| `avm2/textblock_releaselines` | pass | pass | none | none |
+| `avm2/textline_atom_index_at_char_index` | pass | pass | none | none |
+| `avm2/textline_has_tabs` | pass | pass | none | none |
+| `avm2/textline_inapplicable_properties` | pass | pass | none | none |
+| `avm2/textline_metrics` | pass | pass | none | none |
+| `avm2/textline_name` | pass | pass | none | none |
+| `avm2/textline_raw_text_length` | pass | pass | none | none |
+| `avm2/textline_splitting_basic` | pass | pass | none | none |
+| `avm2/textline_throwerror` | pass | pass | none | none |
+| `avm2/textline_validity` | pass | pass | none | none |
+| `regression/avm1_bitmapdata_draw_edittext` | pass | pass | none | none |
+| `regression/avm1_bitmapdata_draw_text_glyph_cx` | pass | pass | none | none |
+| `regression/avm1_draw_text` | pass | pass | pass, 0 (limit 0) | pass, 0 (limit 0) |
+| `regression/avm1_edittext_rotated_glyphs` | pass | pass | pass, 0 (limit 24) | pass, 0 (limit 24) |
+| `regression/avm1_edittext_scaled_glyphs` | pass | pass | pass, 3 (limit 9) | pass, 3 (limit 9) |
+| `regression/avm2_bitmapdata_draw_edittext_box` | pass | pass | none | none |
+| `regression/avm2_bitmapdata_draw_text_glyph_cx` | pass | pass | none | none |
+| `regression/avm2_bitmapdata_draw_textfield` | pass | pass | none | none |
+| `regression/avm2_draw_text` | pass | pass | pass, 0 (limit 0) | pass, 0 (limit 0) |
+| `regression/avm2_text_high` | pass | pass | pass, 3,687 (limit 4,136) | pass, 3,687 (limit 4,136) |
+| `regression/avm2_textline_cff_color` | pass | pass | pass, 1,074 (limit 1,074) | pass, 1,074 (limit 1,074) |
+| `regression/avm2_textline_cff_layer` | pass | pass | pass, 379 (limit 379) | pass, 379 (limit 379) |
+| `regression/avm2_textline_normal` | pass | pass | pass, 450 (limit 450) | pass, 450 (limit 450) |
+| `regression/avm2_textline_normal_high` | pass | pass | pass, 1,404 (limit 1,404) | pass, 1,404 (limit 1,404) |
+| `regression/avm2_textline_recreate_reset` | pass | pass | none | none |
+| `regression/avm2_textline_shaping` | pass | pass | pass, 367 (limit 367) | pass, 367 (limit 367) |
+| `regression/lowq_avm2_text` | pass | pass | pass, 24 (limit 24) | pass, 24 (limit 24) |
+| `regression/lowq_glyph_probe_df2` | pass | pass | pass, 4,767 (limit 4,800) | pass, 4,767 (limit 4,800) |
+| `regression/lowq_glyph_probe_df3` | pass | pass | pass, 84 (limit 100) | pass, 84 (limit 100) |
+| `regression/lowq_static_text` | pass | pass | pass, 6,195 (limit 6,195) | pass, 6,195 (limit 6,195) |
+| `text/auto_size/height` | pass | pass | pass, 3 (limit 3) | pass, 3 (limit 3) |
+| `text/auto_size/return` | pass | pass | pass, 12 (limit 18) | pass, 12 (limit 18) |
+| `text/auto_size/width` | pass | pass | pass, 18 (limit 18) | pass, 18 (limit 18) |
+| `text/br_at_start` | pass | pass | pass, 0 (limit 8) | pass, 0 (limit 8) |
+| `text/html_entity_parsing` | pass | pass | none | none |
+| `text/html_entity_whitespace` | pass | pass | none | none |
+| `text/links_in_scrolled_text` | pass | pass | none | none |
+| `text/style_changes_in_html` | pass | pass | pass, 0 (limit 0) | pass, 0 (limit 0) |
+| `text/text_caret_placement_align` | pass | pass | none | none |
+| `text/text_caret_placement_leading` | pass | pass | none | none |
+| `text/text_caret_placement_scroll` | pass | pass | none | none |
+| `text/text_caret_placement_translated_bounds` | pass | pass | none | none |
+| `visual/edittext/edittext_justify` | pass | pass | pass, 0 (limit 0) | pass, 0 (limit 0) |
+| `visual/fonts/device-font` | pass | pass | fail, 3,720 (limit 3) | fail, 3,720 (limit 3) |
+| `regression/avm2_textline_cff_steps` | new | pass | 20,505 over (measured by hand) | pass, 1,124 (limit 1,124, tolerance 2) |
+
+**No-graphics, after only:** all 19 pass: `avm2/textline_metrics`, `avm2/textblock_recreate_text_line_width`, `avm2/textline_atom_index_at_char_index`, `avm2/textline_splitting_basic`, `avm2/textline_validity`, `avm2/textblock_createline_fte`, `avm2/bitmapdata_draw`, `visual/definefont4`, `regression/avm2_textline_recreate_reset`, `regression/avm2_bitmapdata_draw_textfield`, `regression/avm2_bitmapdata_draw_text_glyph_cx`, `regression/avm2_textline_shaping`, `regression/avm2_textline_normal`, `regression/avm2_textline_normal_high`, `regression/avm2_textline_cff_color`, `regression/avm2_textline_cff_layer`, `regression/avm2_textline_cff_steps`, `regression/avm1_draw_text`, `regression/avm2_draw_text`.
+
+**Not run:** the render canary, the whole `regression` suite and the browser build.
+
+## EXPECTED-FLIP LEDGER
+
+| row | trace | pixels |
+|---|---|---|
+| `regression/avm2_textline_cff_steps` | new, pass | new, pass at its budget |
+
+Nothing else should move on either axis against the fifth.
+
+## Unfinished
+
+- Coloured ink with an alpha is chosen by its premultiplied brightness. Only one such ink is captured (red at alpha .5, in `textline_shaping`), and it fits.
+- The other items of the fifth delivery's list stand, except the bounds, which are now known.
+
+## New unclaimed leads
+
+None.
+
+## LOCAL ORACLE REQUESTS
+
+None. The fifth delivery's request is answered.
+
+---
+
+# The fifth delivery, as handed in (its curve table, verdict 5 and oracle request are superseded)
+
 **FIFTH DELIVERY, final.** Apply `w2-definefont4-5.patch` to master `b0b826f6c` with `git apply --binary`. The fourth delivery is on master (`8db0a63b1`); this patch is only what comes on top.
 
-# w2-definefont4: DefineFont4 text, `cff` text on a surface with an alpha
 
 Status: final. The slot is finished.
 
