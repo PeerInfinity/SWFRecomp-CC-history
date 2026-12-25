@@ -39,12 +39,13 @@ Flash's rule for a goto the parent issues: the target script runs in the same ti
 movie's own slot it runs in the next tick.
 
 Native runs. The fixtures pass in graphics and no-graphics on `91d52886f` plus both branches. 39 loaded-movie, button and
-drag rows of `regression/` and 24 mirror rows pass with this branch alone; 73 mirror rows (mouse, key, focus, goto, load,
+drag rows of `regression/` and 24 mirror rows pass with this branch alone
+(`avm2_avm1_child_goto` and `avm2_avm1_child_unload` were cut off by a time limit at first and rerun on `3a8fbcfd0`); 73 mirror rows (mouse, key, focus, goto, load,
 `tellTarget`) with both: 72 pass, `globals_monkeypatch` fails as it did before. All in graphics, single tests. Expected
 flips in the suites: none predicted beyond the new fixtures.
 
-Landing: each branch merges with master as of `70b5bdba5`; the two together conflict only in `regression/README.md`, where
-both append rows (keep both).
+Landing: as of `3a8fbcfd0` each branch conflicts with master only in `regression/README.md`, where all sides append rows
+(keep all).
 
 ## 2. Queued constructors and a list that moves (`93dea42f0`)
 
