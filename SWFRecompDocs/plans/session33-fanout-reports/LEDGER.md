@@ -21,6 +21,8 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 14 | w1-high-text | `a02a2584e` | new `regression/avm2_text_high` | the new row passes (4,136, its limit); `avm2_turned_text` passes on limits cut from 5,700 to 3 and from 150 to 0; no other flips | about 100 HIGH pictures move, nearly all closer; lists in its report. `3_joystick` +1,264 and `blend_shader_luma_lighten` +322 in summed distance |
 | 15 | w2-gradient-spread | `86167da26` | new `regression/avm2_gradient_spread_ties`, `avm2_gradient_wide_ties` (traces) | the 2 new rows pass; no other flips | `gradients/gradients`, `blend_modes/add`, `subtract` to 0; small moves in its table. Follow-up asked for: radial scale in `draw` |
 | 16 | w2-arc-joins | `e89027e44` | new `regression/avm2_arc_joins_high`, `avm2_arc_joins_low`, `avm1_turned_widths_high` | the 3 new rows pass; no other flips | 17 limits lowered, ten to 0; `acid-shapes` 687 to 563, `graphics_direct_commands` 162 to 122 |
+| 17 | w2-gradient-spread, second delivery | `5a43aa968` | new `regression/avm2_gradient_radial_spread`: **output_mismatch in both modes** (30 of 36,864 pixels, focal ramps with reflect and repeat; third delivery asked for) | none | `lowq_gradient_orient_probe` 139 to 4; list in its report. `acid-color-0` +203 and `3_joystick` +9 in summed distance |
+| 18 | w2-definefont4 | `c373b97fa` | none | none | `visual/definefont4` 3,474 to 24 |
 
 **Not landed yet:** `w1-avm2-ops` (delivered; no status moves expected). Its open point: clang does up to 12 % more work for the generated code. Time the browser build and the frame on a real GPU before deciding on the inline `add`.
 

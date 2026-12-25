@@ -1,0 +1,1586 @@
+diff --git a/SWFModernRuntime/include/actionmodern/object.h b/SWFModernRuntime/include/actionmodern/object.h
+index 2e1394aa..dabfc90f 100644
+--- a/SWFModernRuntime/include/actionmodern/object.h
++++ b/SWFModernRuntime/include/actionmodern/object.h
+@@ -212,6 +212,11 @@ void releaseObject(SWFAppContext* app_context, ASObject* obj);
+ // Get property by name (returns NULL if not found)
+ ActionVar* getProperty(ASObject* obj, const char* name, u32 name_length);
+ 
++// getProperty with the hash of the name given: for a literal that is read often, whose
++// hash the caller keeps.
++u32 propertyNameHash(const char* name, u32 name_length);
++ActionVar* getPropertyHashed(ASObject* obj, const char* name, u32 name_length, u32 name_hash);
++
+ // Get property by name with prototype chain traversal (returns NULL if not found)
+ // Walks up the __proto__ chain to find inherited properties
+ ActionVar* getPropertyWithPrototype(ASObject* obj, const char* name, u32 name_length);
+diff --git a/SWFModernRuntime/include/rendering/render_webgpu.h b/SWFModernRuntime/include/rendering/render_webgpu.h
+index af01eb0b..725dbdc2 100644
+--- a/SWFModernRuntime/include/rendering/render_webgpu.h
++++ b/SWFModernRuntime/include/rendering/render_webgpu.h
+@@ -39,6 +39,7 @@ typedef struct BitmapPool
+ 	u32 levels;      // mip levels allocated (1 = no mips)
+ 	BitmapLayer* kept;   // dynamic: one entry per layer
+ 	u32 next;            // dynamic: no layer before it is free and keeps nothing
++	u32 found;           // dynamic: the kept layer used last
+ } BitmapPool;
+ #define BITMAP_STATIC_POOLS 8
+ #define BITMAP_DYNAMIC_POOLS 4
+@@ -297,31 +298,15 @@ typedef struct WebGPURenderContext
+ 	// wgpuQueueWriteBuffer per shape — hundreds per frame, and the per-call
+ 	// marshalling overhead dominated browser frame CPU (writeBuffer was ~88% on the
+ 	// Minesweeper difficulty screen). Instead, draws now memcpy into these CPU
+-	// arrays and render_webgpu_close_pass flushes each as a SINGLE writeBuffer of
+-	// the used range. Same bytes, same offsets → pixel-identical output.
++	// arrays and render_webgpu_close_pass sends the blocks that changed (up_* in
++	// render_webgpu.c): what the arrays hold is what the GPU has, frame after frame.
+ 	u32* dyn_vtx_staging;       // [MAX_DYNAMIC_VERTICES * 4] u32 (mirror of dynamic vertex region)
+ 	float* dyn_color_staging;   // [MAX_DYNAMIC_RECTS * 4] float (mirror of dynamic color region)
+ 
+-	// Retained-mode upload skip (browser only). Exact CPU copy of the LAST data
+-	// uploaded to the dynamic vertex/color regions; render_webgpu_close_pass skips
+-	// the writeBuffer when this frame's staging is byte-identical (the GPU buffer
+-	// still holds the retained data → pixel-identical, zero re-upload). NULL in
+-	// native/OFFSCREEN builds, where the skip is disabled (always upload).
+-	u32* prev_dyn_vtx;          // [MAX_DYNAMIC_VERTICES * 4] u32, or NULL
+-	float* prev_dyn_color;      // [MAX_DYNAMIC_RECTS * 4] float, or NULL
+-	u32 prev_dyn_vtx_used;      // vertex count of the last upload (0 = none/invalid)
+-	u32 prev_dyn_rect_count;    // color slot count of the last upload (0 = none/invalid)
+-
+-	// Retained-mode transform-upload skip (browser only). compose_children
+-	// recomputes and re-uploads EVERY transform slot via render_webgpu_write_transform
+-	// each frame; a static screen re-uploads ~hundreds of byte-identical 64-byte
+-	// matrices (each a separate wgpuQueueWriteBuffer that serializes against present
+-	// on a software backend). xform_mirror holds the last bytes written to each
+-	// xform_buffer slot; write_transform skips the upload when the slot is unchanged.
+-	// Invariant: xform_mirror_valid[i] != 0  =>  GPU xform_buffer slot i == xform_mirror[i].
+-	// NULL in native/OFFSCREEN (skip disabled → graphics-native suite bit-for-bit).
++	// Browser only (NULL in native builds): the CPU copy of xform_buffer, and which
++	// slots a frame has composed. tag.c entry_world_matrix reads them.
+ 	float* xform_mirror;        // [xform_slot_count * 16] float, or NULL
+-	u8* xform_mirror_valid;     // [xform_slot_count] u8 (0 = unknown/never written), or NULL
++	u8* xform_mirror_valid;     // [xform_slot_count] u8 (0 = never written), or NULL
+ 
+ 	// Dynamic gradient rendering (Drawing API beginGradientFill/lineGradientStyle)
+ 	u32 static_gradient_count;   // number of gradients from recompiler (static)
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index d5e87661..cfaea256 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -35953,7 +35953,7 @@ static int tf_nested_anchor_depth(MovieClip* mc, int swf_max_depth)
+ // root-timeline sprite keep their depth windows above. Empty set (every
+ // caller that does not build one) = the historical REST behaviour.
+ #define TF_ANCHOR_MAX 1024
+-typedef struct { MovieClip* field; MovieClip* unit; } TfAnchor;
++typedef struct { MovieClip* field; MovieClip* unit; int at; } TfAnchor;   // at: its child_mc_cache index
+ static TfAnchor g_tf_anchor[TF_ANCHOR_MAX];        // sorted by field
+ static MovieClip* g_tf_anchor_units[TF_ANCHOR_MAX]; // sorted, unique
+ static int g_tf_anchor_n = 0;
+@@ -35961,6 +35961,7 @@ static int g_tf_anchor_units_n = 0;
+ static MovieClip* g_tf_window_unit = NULL;
+ static MovieClip* g_tf_unit_fields[TF_ANCHOR_MAX];  // the window unit's fields
+ static int g_tf_unit_fields_n = 0;
++static int g_tf_unit_lo = 0, g_tf_unit_hi = 0;     // where child_mc_cache holds them: lo .. hi - 1
+ static int g_tf_pass_swf_max = -1;
+ static void** g_tf_units_sorted = NULL;
+ static int g_tf_units_sorted_cap = 0;
+@@ -35978,7 +35979,7 @@ static int tf_anchor_cmp(const void* a, const void* b)
+ static MovieClip* tf_anchor_of(const MovieClip* mc)
+ {
+ 	if (g_tf_anchor_n == 0) return NULL;
+-	TfAnchor key = { (MovieClip*) mc, NULL };
++	TfAnchor key = { (MovieClip*) mc, NULL, 0 };
+ 	const TfAnchor* hit = (const TfAnchor*) bsearch(&key, g_tf_anchor,
+ 		(size_t) g_tf_anchor_n, sizeof(TfAnchor), tf_anchor_cmp);
+ 	return hit != NULL ? hit->unit : NULL;
+@@ -36023,6 +36024,7 @@ void actionTextFieldAnchorsBuild(void** units, int n)
+ 			if (bsearch(&key, g_tf_units_sorted, (size_t) n, sizeof(void*), tf_ptr_cmp) != NULL) {
+ 				g_tf_anchor[g_tf_anchor_n].field = mc;
+ 				g_tf_anchor[g_tf_anchor_n].unit = a;
++				g_tf_anchor[g_tf_anchor_n].at = i;
+ 				g_tf_anchor_units[g_tf_anchor_n] = a;
+ 				g_tf_anchor_n++;
+ 				break;
+@@ -36051,9 +36053,30 @@ void actionSetTextFieldAnchorWindow(void* unit)
+ 	g_tf_window_mode = TF_WINDOW_ANCHOR;
+ 	g_tf_window_unit = (MovieClip*) unit;
+ 	g_tf_unit_fields_n = 0;
++	g_tf_unit_lo = INT_MAX;
++	g_tf_unit_hi = 0;
+ 	for (int i = 0; i < g_tf_anchor_n; i++)
+-		if (g_tf_anchor[i].unit == (MovieClip*) unit)
+-			g_tf_unit_fields[g_tf_unit_fields_n++] = g_tf_anchor[i].field;
++	{
++		if (g_tf_anchor[i].unit != (MovieClip*) unit) continue;
++		const int at = g_tf_anchor[i].at;
++		g_tf_unit_fields[g_tf_unit_fields_n++] = g_tf_anchor[i].field;
++		if (at >= child_mc_count || child_mc_cache[at] != g_tf_anchor[i].field)
++		{
++			g_tf_unit_lo = 0;   // the cache was rebuilt since: walk all of it
++			g_tf_unit_hi = INT_MAX;
++		}
++		if (at < g_tf_unit_lo) g_tf_unit_lo = at;
++		if (at >= g_tf_unit_hi) g_tf_unit_hi = at + 1;
++	}
++}
++
++// The part of child_mc_cache a text pass has to walk. With one clip per field a walk of
++// all of it for every clip made the passes quadratic.
++static int tf_walk_from(void) { return g_tf_window_mode == TF_WINDOW_ANCHOR && g_tf_unit_fields_n > 0 ? g_tf_unit_lo : 0; }
++static int tf_walk_to(void)
++{
++	return g_tf_window_mode == TF_WINDOW_ANCHOR && g_tf_unit_fields_n > 0 && g_tf_unit_hi < child_mc_count
++		? g_tf_unit_hi : child_mc_count;
+ }
+ 
+ static int tf_in_window_unit(const MovieClip* mc)
+@@ -36244,10 +36267,13 @@ static u32 tf_cx_rgb(u32 rgb)
+ 	return out;
+ }
+ 
++// A field's property by literal name; the text passes read a dozen per field and frame.
++#define TF_PROP(props, name, len) ({ static u32 h_ = 0; if (h_ == 0) h_ = propertyNameHash(name, len); \
++	getPropertyHashed(props, name, len, h_); })
+ int actionIterateTextFields(TextFieldRenderCallback cb, void* user_data)
+ {
+ 	int count = 0;
+-	for (int i = 0; i < child_mc_count; i++) {
++	for (int i = tf_walk_from(); i < tf_walk_to(); i++) {
+ 		MovieClip* mc = child_mc_cache[i];
+ 		if (mc == NULL || mc->depth == INT_MIN) continue;
+ 		if (!MC_IS_TEXTFIELD(mc)) continue;
+@@ -36265,12 +36291,12 @@ int actionIterateTextFields(TextFieldRenderCallback cb, void* user_data)
+ 		int has_bg = 0;
+ 		u32 bg_color = 0xFFFFFF;
+ 		{
+-			ActionVar* v = getProperty(props, "background", 10);
++			ActionVar* v = TF_PROP(props, "background", 10);
+ 			if (v && v->type == ACTION_STACK_VALUE_BOOLEAN && v->data.numeric_value)
+ 				has_bg = 1;
+ 		}
+ 		if (has_bg) {
+-			ActionVar* v = getProperty(props, "backgroundColor", 15);
++			ActionVar* v = TF_PROP(props, "backgroundColor", 15);
+ 			if (v) bg_color = (u32)varToDoubleSimple(v);
+ 		}
+ 
+@@ -36278,12 +36304,12 @@ int actionIterateTextFields(TextFieldRenderCallback cb, void* user_data)
+ 		int has_border = 0;
+ 		u32 bd_color = 0x000000;
+ 		{
+-			ActionVar* v = getProperty(props, "border", 6);
++			ActionVar* v = TF_PROP(props, "border", 6);
+ 			if (v && v->type == ACTION_STACK_VALUE_BOOLEAN && v->data.numeric_value)
+ 				has_border = 1;
+ 		}
+ 		if (has_border) {
+-			ActionVar* v = getProperty(props, "borderColor", 11);
++			ActionVar* v = TF_PROP(props, "borderColor", 11);
+ 			if (v) bd_color = (u32)varToDoubleSimple(v);
+ 		}
+ 
+@@ -36292,9 +36318,9 @@ int actionIterateTextFields(TextFieldRenderCallback cb, void* user_data)
+ 		// Check for visual offset (negative createTextField dimensions)
+ 		float vis_off_x = 0.0f, vis_off_y = 0.0f;
+ 		{
+-			ActionVar* vox = getProperty(props, "_tf_visualOffX", 14);
++			ActionVar* vox = TF_PROP(props, "_tf_visualOffX", 14);
+ 			if (vox) vis_off_x = (float)varToDoubleSimple(vox);
+-			ActionVar* voy = getProperty(props, "_tf_visualOffY", 14);
++			ActionVar* voy = TF_PROP(props, "_tf_visualOffY", 14);
+ 			if (voy) vis_off_y = (float)varToDoubleSimple(voy);
+ 		}
+ 
+@@ -36310,7 +36336,7 @@ int actionIterateTextFields(TextFieldRenderCallback cb, void* user_data)
+ 		// nothing at all.
+ 		int embed_fonts = 0;
+ 		{
+-			ActionVar* v = getProperty(props, "embedFonts", 10);
++			ActionVar* v = TF_PROP(props, "embedFonts", 10);
+ 			if (v && varToDoubleSimple(v) != 0.0) embed_fonts = 1;
+ 			if (!embed_fonts
+ 			    && !tf_transform_positive_scale_only(wm_a, wm_b, wm_c, wm_d))
+@@ -36690,7 +36716,7 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 	static char _tfg_utf8[4096]; // shared buffer for UTF-8 conversion (no-table fallback)
+ 	static char _tfg_styled_text[4096]; // styled-parse output buffer
+ 	static TextFieldGlyphRun _tfg_runs[TF_MAX_RUNS]; // shared run buffer
+-	for (int i = 0; i < child_mc_count; i++) {
++	for (int i = tf_walk_from(); i < tf_walk_to(); i++) {
+ 		MovieClip* mc = child_mc_cache[i];
+ 		if (mc == NULL || mc->depth == INT_MIN) continue;
+ 		if (!MC_IS_TEXTFIELD(mc)) continue;
+@@ -36706,8 +36732,8 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 		u16 font_height = 240; // 12px default
+ 		int embed_fonts = 0;
+ 		{
+-			ActionVar* fid_prop = getProperty(props, "_tf_fontId", 10);
+-			ActionVar* fh_prop = getProperty(props, "_tf_fontHeight", 14);
++			ActionVar* fid_prop = TF_PROP(props, "_tf_fontId", 10);
++			ActionVar* fh_prop = TF_PROP(props, "_tf_fontHeight", 14);
+ 			if (fid_prop) font_id = (u16)varToDoubleSimple(fid_prop);
+ 			else if (mc->ng_textfield_idx >= 0) font_id = ng_getTextFieldFontId(mc->ng_textfield_idx);
+ 			if (fh_prop) font_height = (u16)varToDoubleSimple(fh_prop);
+@@ -36724,7 +36750,7 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 			// Fonts already named with a "_" device alias point at the
+ 			// synthesized set, so they're left untouched.
+ 			{
+-				ActionVar* ef = getProperty(props, "embedFonts", 10);
++				ActionVar* ef = TF_PROP(props, "embedFonts", 10);
+ 				int embed = (ef && ef->type == ACTION_STACK_VALUE_BOOLEAN &&
+ 				             ef->data.numeric_value != 0);
+ 				embed_fonts = embed;
+@@ -36747,16 +36773,16 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 		// Get text color (fallback when no run table or run color missing)
+ 		u32 text_color = 0x000000;
+ 		{
+-			ActionVar* tc = getProperty(props, "textColor", 9);
++			ActionVar* tc = TF_PROP(props, "textColor", 9);
+ 			if (tc) text_color = (u32)varToDoubleSimple(tc);
+ 		}
+ 
+ 		// Get visual offset (negative createTextField dimensions)
+ 		float vis_off_x = 0.0f, vis_off_y = 0.0f;
+ 		{
+-			ActionVar* vox = getProperty(props, "_tf_visualOffX", 14);
++			ActionVar* vox = TF_PROP(props, "_tf_visualOffX", 14);
+ 			if (vox) vis_off_x = (float)varToDoubleSimple(vox);
+-			ActionVar* voy = getProperty(props, "_tf_visualOffY", 14);
++			ActionVar* voy = TF_PROP(props, "_tf_visualOffY", 14);
+ 			if (voy) vis_off_y = (float)varToDoubleSimple(voy);
+ 		}
+ 
+@@ -36775,11 +36801,11 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 		// `html` = true; many AS2 scripts rely on styleSheet alone.)
+ 		int used_styled = 0;
+ 		if (table == NULL || table->run_count == 0) {
+-			ActionVar* ss_var = getProperty(props, "styleSheet", 10);
++			ActionVar* ss_var = TF_PROP(props, "styleSheet", 10);
+ 			int ss_active = (ss_var != NULL && ss_var->type == ACTION_STACK_VALUE_OBJECT &&
+ 				ss_var->data.numeric_value != 0);
+ 			if (ss_active) {
+-				ActionVar* ht_var = getProperty(props, "htmlText", 8);
++				ActionVar* ht_var = TF_PROP(props, "htmlText", 8);
+ 				if (ht_var != NULL && ht_var->type == ACTION_STACK_VALUE_STRING &&
+ 				    ht_var->str_size > 0) {
+ 					const uint16_t* ht_u16 = varGetU16Ptr(ht_var);
+@@ -36848,7 +36874,7 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 			runs_out = _tfg_runs;
+ 			run_count_out = rc;
+ 		} else {
+-			ActionVar* text_var = getProperty(props, "text", 4);
++			ActionVar* text_var = TF_PROP(props, "text", 4);
+ 			if (!text_var || text_var->type != ACTION_STACK_VALUE_STRING) continue;
+ 			if (text_var->str_size == 0) {
+ 				// An empty field has no glyphs, but Ruffle still lays out one
+@@ -36919,28 +36945,28 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 		// actionTextFieldWidthOrTextWidth (action.c around line 44010).
+ 		s32 left_margin_twips = 0, right_margin_twips = 0, indent_twips = 0;
+ 		{
+-			ActionVar* lm_prop = getProperty(props, "_tf_leftMargin", 14);
++			ActionVar* lm_prop = TF_PROP(props, "_tf_leftMargin", 14);
+ 			if (lm_prop != NULL && lm_prop->type == ACTION_STACK_VALUE_F64) {
+ 				double lm; memcpy(&lm, &lm_prop->data.numeric_value, sizeof(double));
+ 				left_margin_twips = (s32)(lm * 20.0);
+ 			} else if (mc->ng_textfield_idx >= 0) {
+ 				left_margin_twips = (s32)ng_getTextFieldLeftMargin(mc->ng_textfield_idx);
+ 			}
+-			ActionVar* rm_prop = getProperty(props, "_tf_rightMargin", 15);
++			ActionVar* rm_prop = TF_PROP(props, "_tf_rightMargin", 15);
+ 			if (rm_prop != NULL && rm_prop->type == ACTION_STACK_VALUE_F64) {
+ 				double rm; memcpy(&rm, &rm_prop->data.numeric_value, sizeof(double));
+ 				right_margin_twips = (s32)(rm * 20.0);
+ 			} else if (mc->ng_textfield_idx >= 0) {
+ 				right_margin_twips = (s32)ng_getTextFieldRightMargin(mc->ng_textfield_idx);
+ 			}
+-			ActionVar* ind_prop = getProperty(props, "_tf_indent", 10);
++			ActionVar* ind_prop = TF_PROP(props, "_tf_indent", 10);
+ 			if (ind_prop != NULL && ind_prop->type == ACTION_STACK_VALUE_F64) {
+ 				double ind; memcpy(&ind, &ind_prop->data.numeric_value, sizeof(double));
+ 				indent_twips = (s32)(ind * 20.0);
+ 			} else if (mc->ng_textfield_idx >= 0) {
+ 				indent_twips = (s32)ng_getTextFieldIndent(mc->ng_textfield_idx);
+ 			}
+-			ActionVar* bi_prop = getProperty(props, "_tf_blockIndent", 15);
++			ActionVar* bi_prop = TF_PROP(props, "_tf_blockIndent", 15);
+ 			if (bi_prop != NULL && bi_prop->type == ACTION_STACK_VALUE_F64) {
+ 				double bi; memcpy(&bi, &bi_prop->data.numeric_value, sizeof(double));
+ 				left_margin_twips += (s32)(bi * 20.0);
+@@ -37015,7 +37041,7 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 		// fields line up with the golden at zero.
+ 		{
+ 			s32 _ld = 0;
+-			ActionVar* _ld_prop = getProperty(props, "_tf_leading", 11);
++			ActionVar* _ld_prop = TF_PROP(props, "_tf_leading", 11);
+ 			if (_ld_prop != NULL && _ld_prop->type == ACTION_STACK_VALUE_F64) {
+ 				double _ldv; memcpy(&_ldv, &_ld_prop->data.numeric_value, sizeof(double));
+ 				_ld = (s32)_ldv;
+@@ -37044,7 +37070,7 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 		{
+ 			// s27 w1-text-wordwrap (landed s27 w2-avm1-text-layout): the same `wordWrap` read the
+ 			// metric path uses (actionTextFieldMetric's word_wrap).
+-			ActionVar* _ww = getProperty(props, "wordWrap", 8);
++			ActionVar* _ww = TF_PROP(props, "wordWrap", 8);
+ 			info.word_wrap = (_ww != NULL && _ww->type == ACTION_STACK_VALUE_BOOLEAN
+ 			                  && _ww->data.numeric_value) ? 1 : 0;
+ 		}
+@@ -37056,7 +37082,7 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 		{
+ 			float _wa, _wb, _wc, _wd, _wtx, _wty;
+ 			tf_world_matrix(mc, &_wa, &_wb, &_wc, &_wd, &_wtx, &_wty);
+-			ActionVar* _ef = getProperty(props, "embedFonts", 10);
++			ActionVar* _ef = TF_PROP(props, "embedFonts", 10);
+ 			int _dev = !(_ef && varToDoubleSimple(_ef) != 0.0);
+ 			if (!tf_glyph_set_matrix(&info, _wa, _wb, _wc, _wd, _wtx, _wty, _dev,
+ 			                         vis_off_x, vis_off_y))
+@@ -37079,7 +37105,7 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 		info.sel_begin = -1;
+ 		info.sel_end = -1;
+ 		if (mc == g_focused_mc) {
+-			ActionVar* _sel_tp = getProperty(props, "text", 4);
++			ActionVar* _sel_tp = TF_PROP(props, "text", 4);
+ 			int _sel_tl = (_sel_tp != NULL && _sel_tp->type == ACTION_STACK_VALUE_STRING)
+ 				? (int)_sel_tp->str_size : 0;
+ 			int _sel_lo, _sel_hi, _caret;
+@@ -40295,13 +40321,29 @@ float actionDynamicFilterGroupAlpha(void* root_mc)
+ #define DRAW_INLINE_MAX 256
+ static MovieClip* g_draw_inline_done[DRAW_INLINE_MAX];
+ static int g_draw_inline_count = 0;
+-void actionDrawingInlineReset(void) { g_draw_inline_count = 0; }
++// The same clips by address, so that the pass over all clips does not search the list for
++// each: 0 = free, else 1 + the place in g_draw_inline_done. Never full.
++static u16 g_draw_inline_index[4 * DRAW_INLINE_MAX];
++#define DRAW_INLINE_SLOT(mc) ((u32) (((uintptr_t) (mc) >> 4) * 2654435761u) % (4 * DRAW_INLINE_MAX))
++void actionDrawingInlineReset(void)
++{
++	if (g_draw_inline_count != 0) memset(g_draw_inline_index, 0, sizeof(g_draw_inline_index));
++	g_draw_inline_count = 0;
++}
+ static int drawingInlineDone(const MovieClip* mc)
+ {
+-	for (int i = 0; i < g_draw_inline_count; i++)
+-		if (g_draw_inline_done[i] == mc) return 1;
++	if (g_draw_inline_count == 0) return 0;
++	for (u32 i = DRAW_INLINE_SLOT(mc); g_draw_inline_index[i] != 0; i = (i + 1) % (4 * DRAW_INLINE_MAX))
++		if (g_draw_inline_done[g_draw_inline_index[i] - 1] == mc) return 1;
+ 	return 0;
+ }
++static void drawingInlineNote(MovieClip* mc)
++{
++	u32 i = DRAW_INLINE_SLOT(mc);
++	while (g_draw_inline_index[i] != 0) i = (i + 1) % (4 * DRAW_INLINE_MAX);
++	g_draw_inline_done[g_draw_inline_count++] = mc;
++	g_draw_inline_index[i] = (u16) g_draw_inline_count;
++}
+ void* actionFindMCForDisplayObj(const void* obj)
+ {
+ 	if (obj == NULL) return NULL;
+@@ -40330,7 +40372,7 @@ int actionRenderMCDrawingsInline(void* mc_v, DrawingRenderCallback cb, void* use
+ 	if (mc == NULL || mc->drawing_state == NULL || !mc->visible) return 0;
+ 	if (mc->is_mask || mc->mask_mc != NULL) return 0;   // masked routes unchanged
+ 	if (g_draw_inline_count >= DRAW_INLINE_MAX) return 0;
+-	g_draw_inline_done[g_draw_inline_count++] = mc;
++	drawingInlineNote(mc);
+ 	DrawingRenderInfo infos[64];
+ 	int n = fillDrawingInfos(mc, infos, 64);
+ 	for (int j = 0; j < n; j++) cb(&infos[j], user_data);
+diff --git a/SWFModernRuntime/src/actionmodern/object.c b/SWFModernRuntime/src/actionmodern/object.c
+index d634d9b9..57eee5b0 100644
+--- a/SWFModernRuntime/src/actionmodern/object.c
++++ b/SWFModernRuntime/src/actionmodern/object.c
+@@ -192,6 +192,13 @@ static void hashIndexOnInsert(ASObject* obj, u32 slot)
+ 	}
+ }
+ 
++static u32 proto_name_hash(void)
++{
++	static u32 h = 0;
++	if (h == 0) h = name_fold_hash("__proto__", 9);
++	return h;
++}
++
+ // Core property lookup. Returns the slot index of the matching property or
+ // PROP_HASH_EMPTY. `qhash` must be name_fold_hash(name, name_length). Uses the
+ // hash index when present, else a hash-gated linear scan.
+@@ -818,7 +825,18 @@ bool hasPropertyRaw(ASObject* obj, const char* name, u32 name_length)
+ 	return findPropertyRaw(obj, name, name_length) != NULL;
+ }
+ 
++u32 propertyNameHash(const char* name, u32 name_length)
++{
++	return name_fold_hash(name, name_length);
++}
++
+ ActionVar* getProperty(ASObject* obj, const char* name, u32 name_length)
++{
++	if (obj == NULL || name == NULL) return NULL;
++	return getPropertyHashed(obj, name, name_length, name_fold_hash(name, name_length));
++}
++
++ActionVar* getPropertyHashed(ASObject* obj, const char* name, u32 name_length, u32 name_hash)
+ {
+ 	if (obj == NULL || name == NULL)
+ 	{
+@@ -832,7 +850,7 @@ ActionVar* getProperty(ASObject* obj, const char* name, u32 name_length)
+ 		return NULL;
+ 	}
+ 
+-	u32 s = findPropertySlot(obj, name, name_length, name_fold_hash(name, name_length));
++	u32 s = findPropertySlot(obj, name, name_length, name_hash);
+ 	if (s == PROP_HASH_EMPTY)
+ 		return NULL;  // Property not found
+ 	// Check version-based hiding (ASSetPropFlags)
+@@ -865,7 +883,7 @@ ActionVar* getPropertyWithPrototype(ASObject* obj, const char* name, u32 name_le
+ 	int max_depth = 256;  // Prevent infinite loops in deep prototype chains
+ 	int depth = 0;
+ 	u32 qhash = name_fold_hash(name, name_length);   // hashed once for the whole walk
+-	u32 proto_h = name_fold_hash("__proto__", 9);
++	const u32 proto_h = proto_name_hash();
+ 
+ 	while (current != NULL && depth < max_depth)
+ 	{
+@@ -930,7 +948,7 @@ ASProperty* findPropertyStructWithPrototype(ASObject* obj, const char* name, u32
+ 	int max_depth = 256;
+ 	int depth = 0;
+ 	u32 qhash = name_fold_hash(name, name_length);   // hashed once for the whole walk
+-	u32 proto_h = name_fold_hash("__proto__", 9);
++	const u32 proto_h = proto_name_hash();
+ 
+ 	while (current != NULL && depth < max_depth)
+ 	{
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index 1b27ab58..a6693ef5 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -9645,6 +9645,7 @@ static float tf_tab_stop(float line_x, s16 ascent, s16 descent, int em, u16 fh,
+ // s30 w2b-lowq-text: the em square of the glyph run being snapped (the
+ // caller's run_em), read by the LOW field-local pen arm.
+ static int g_tf_low_pen_run_em = 1024;
++#define TF_GLYPH_MAX_VERTS 8192   // of a drawn glyph; a larger one is dropped
+ #if defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+ // s31 w1-lowq-pixels: at LOW, Flash flattens a glyph's curves coarsely, into
+ // ceil(d / 0.5 px) lines for a curve d device px off its chord (FP32: gnash
+@@ -9685,6 +9686,52 @@ static void tf_low_glyph_path(size_t global_idx, float scale, float x, float y,
+ 	lowq_glyph_path(global_idx, m, pen, origin, -1, verts, 0);
+ }
+ #endif
++#if !defined(TF_GLYPH_NO_QSNAP) && defined(MSAA_SAMPLES) && MSAA_SAMPLES > 1
++// A glyph's outline at `scale`, rounded to the grid q, before the pen is added. Kept,
++// because a page of text uses few glyphs and draws them again in every frame.
++static const float* tf_quarter_outline(const u32 (*sd)[4], size_t off, size_t n, float scale, float q)
++{
++	static struct { const void* sd; size_t off, n; float scale, q; u32 probe[6]; float* xy; } kept[512];
++	static float big[TF_GLYPH_MAX_VERTS * 2];
++	const int keep = n <= 1024;
++	const size_t k = (off / 3 * 31 + (size_t) fabsf(scale) + (size_t) fabsf(scale * 4096.0f)) % (sizeof(kept) / sizeof(kept[0]));
++	// Six coordinates of the outline, in case the table is another one at the same address.
++	const u32* a = sd[off], * b = sd[off + n / 2], * c = sd[off + n - 1];
++	const u32 probe[6] = { a[0], a[1], b[0], b[1], c[0], c[1] };
++	if (keep && kept[k].xy != NULL && kept[k].sd == (const void*) sd && kept[k].off == off && kept[k].n == n
++	    && kept[k].scale == scale && kept[k].q == q && memcmp(kept[k].probe, probe, sizeof(probe)) == 0)
++		return kept[k].xy;
++	float* o = big;
++	if (keep)
++	{
++		float* p = (float*) realloc(kept[k].xy, n * 2 * sizeof(float));
++		if (p != NULL)
++		{
++			o = kept[k].xy = p;
++			kept[k].sd = sd; kept[k].off = off; kept[k].n = n; kept[k].scale = scale; kept[k].q = q;
++			memcpy(kept[k].probe, probe, sizeof(probe));
++		}
++	}
++	for (size_t v = 0; v < n; v++) {
++		union { u32 u; float f; } vx, vy;
++		vx.u = sd[off + v][0];
++		vy.u = sd[off + v][1];
++		o[2 * v]     = rintf(vx.f * scale / q) * q;
++		o[2 * v + 1] = rintf(vy.f * scale / q) * q;
++	}
++	return o;
++}
++#endif
++// Whether tf_glyph_quarter_snap writes the vertices anew (else it moves what is there).
++static int tf_glyph_quarter_writes(const TextFieldGlyphInfo* info)
++{
++#if !defined(TF_GLYPH_NO_QSNAP) && defined(MSAA_SAMPLES) && MSAA_SAMPLES > 1
++	return !info->device_font;
++#else
++	(void) info;
++	return 0;
++#endif
++}
+ #if defined(MSAA_SAMPLES) && MSAA_SAMPLES > 1
+ // 1 = this glyph's outline goes to the renderer's scan at HIGH (render_webgpu.c
+ // hqs_glyph_run).
+@@ -9722,12 +9769,10 @@ static void tf_glyph_quarter_snap(float* xy, const TextFieldGlyphInfo* info,
+ 	const float q = 5.0f / dscale;   // 1/4 device px, in stage twips
+ 	const float px = rintf(x_pos / q) * q;
+ 	const float py = rintf(y_pos / q) * q;
++	const float* o = tf_quarter_outline(sd, g_offset, g_size, scale, q);
+ 	for (size_t v = 0; v < g_size; v++) {
+-		union { u32 u; float f; } vx, vy;
+-		vx.u = sd[g_offset + v][0];
+-		vy.u = sd[g_offset + v][1];
+-		xy[2 * v]     = rintf(vx.f * scale / q) * q + px;
+-		xy[2 * v + 1] = rintf(vy.f * scale / q) * q + py;
++		xy[2 * v]     = o[2 * v] + px;
++		xy[2 * v + 1] = o[2 * v + 1] + py;
+ 	}
+ #elif !defined(TF_GLYPH_NO_QSNAP) && !defined(TF_GLYPH_NO_LOW_PEN) \
+       && defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1
+@@ -10043,7 +10088,6 @@ static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void*
+ 	// Vera Sans '8' is 582 vertices = 1164 floats). 8192 vertices (16384
+ 	// floats / 64KB) covers anything reasonable; oversized glyphs hit the
+ 	// guard below and are dropped, matching the previous behavior.
+-	#define TF_GLYPH_MAX_VERTS 8192
+ 	static float xy_buf[TF_GLYPH_MAX_VERTS * 2];
+ 
+ 	const char* text = info->text_utf8;
+@@ -10601,7 +10645,7 @@ static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void*
+ 		if (g_size > 0 && g_size <= TF_GLYPH_MAX_VERTS) {
+ 			// Transform glyph vertices: scale from EM space + translate to position
+ 			if (!tf_mm) {
+-			for (size_t v = 0; v < g_size; v++) {
++			for (size_t v = 0; v < g_size && !tf_glyph_quarter_writes(info); v++) {
+ 				union { u32 u; float f; } vx, vy;
+ 				vx.u = _sd[g_offset + v][0];
+ 				vy.u = _sd[g_offset + v][1];
+diff --git a/SWFModernRuntime/src/rendering/render_webgpu.c b/SWFModernRuntime/src/rendering/render_webgpu.c
+index 46cc03df..c8ac6a2f 100644
+--- a/SWFModernRuntime/src/rendering/render_webgpu.c
++++ b/SWFModernRuntime/src/rendering/render_webgpu.c
+@@ -99,8 +99,309 @@ EM_JS(void, swf_render_stats, (double wb_calls, double wb_bytes, double draws, d
+ 	push('wt', wt_calls); push('wtbytes', wt_bytes);
+ 	if (R.wb.length >= R.cap) R.i = (R.i + 1) % R.cap;
+ });
++#elif defined(RENDER_COUNTERS)
++// -DRENDER_COUNTERS (native measurement builds only, SWFRECOMP_EXTRA_DEFINES): one stderr
++// line per frame with what the renderer handed to WebGPU, and the bytes per buffer.
++// RENDER_NULL=1 in the environment picks Dawn's null backend (no rasteriser), so that
++// callgrind sees the CPU work of the renderer and of Dawn's front end only. Its counts
++// start after frame RENDER_CG_FROM (default 4): SWFRECOMP_EXTRA_DEFINES also needs -DRENDER_CALLGRIND.
++#ifdef RENDER_CALLGRIND
++#include <valgrind/callgrind.h>
++#endif
++enum { RC_WB, RC_WB_BYTES, RC_WT, RC_WT_BYTES, RC_DRAW, RC_VERTS, RC_PIPE, RC_BIND, RC_VBUF, RC_PASS, RC_COPY, RC_COPY_PX, RC_NEW_BG, RC_N };
++static unsigned long g_rc[RC_N];
++static struct { WGPUBuffer buf; const char* label; unsigned long calls, bytes; } g_rc_buf[24];
++static void rc_buffer(WGPUBuffer buf, const char* label, size_t bytes)
++{
++	int i = 0;
++	while (i < 23 && g_rc_buf[i].buf != NULL && g_rc_buf[i].buf != buf) i++;
++	if (g_rc_buf[i].buf == NULL) { g_rc_buf[i].buf = buf; g_rc_buf[i].label = label ? label : "other"; }
++	if (bytes) { g_rc_buf[i].calls++; g_rc_buf[i].bytes += bytes; }
++}
++static void rc_flush(void)
++{
++	static int frame = 0;
++	static const char* const name[RC_N] = { "wb", "wbB", "wt", "wtB", "draw", "verts", "pipe", "bind", "vbuf", "pass", "copy", "copyPx", "newbg" };
++	fprintf(stderr, "RC %d", frame++);
++	for (int i = 0; i < RC_N; i++) fprintf(stderr, " %s=%lu", name[i], g_rc[i]);
++	for (int i = 0; i < 24; i++)
++	{
++		if (g_rc_buf[i].bytes) fprintf(stderr, " %s=%lu/%lu", g_rc_buf[i].label, g_rc_buf[i].calls, g_rc_buf[i].bytes);
++		g_rc_buf[i].calls = g_rc_buf[i].bytes = 0;
++	}
++	fputc('\n', stderr);
++	memset(g_rc, 0, sizeof(g_rc));
++#ifdef RENDER_CALLGRIND
++	if (frame == (getenv("RENDER_CG_FROM") ? atoi(getenv("RENDER_CG_FROM")) : 4)) { CALLGRIND_ZERO_STATS; }
++#endif
++}
++#define wgpuQueueWriteBuffer(q, b, o, d, s) \
++	do { g_rc[RC_WB]++; g_rc[RC_WB_BYTES] += (s); rc_buffer(b, NULL, s); (wgpuQueueWriteBuffer)(q, b, o, d, s); } while (0)
++#define wgpuQueueWriteTexture(q, d, data, sz, l, e) \
++	do { g_rc[RC_WT]++; g_rc[RC_WT_BYTES] += (sz); (wgpuQueueWriteTexture)(q, d, data, sz, l, e); } while (0)
++#define wgpuRenderPassEncoderDraw(p, vc, ic, fv, fi) \
++	do { g_rc[RC_DRAW]++; g_rc[RC_VERTS] += (vc) * (ic); (wgpuRenderPassEncoderDraw)(p, vc, ic, fv, fi); } while (0)
++#define wgpuRenderPassEncoderSetPipeline(p, x) \
++	do { g_rc[RC_PIPE]++; (wgpuRenderPassEncoderSetPipeline)(p, x); } while (0)
++#define wgpuRenderPassEncoderSetBindGroup(p, i, g, n, o) \
++	do { g_rc[RC_BIND]++; (wgpuRenderPassEncoderSetBindGroup)(p, i, g, n, o); } while (0)
++#define wgpuRenderPassEncoderSetVertexBuffer(p, i, b, o, n) \
++	do { g_rc[RC_VBUF]++; (wgpuRenderPassEncoderSetVertexBuffer)(p, i, b, o, n); } while (0)
++#define wgpuCommandEncoderBeginRenderPass(e, d) (g_rc[RC_PASS]++, (wgpuCommandEncoderBeginRenderPass)(e, d))
++#define wgpuDeviceCreateBindGroup(e, d) (g_rc[RC_NEW_BG]++, (wgpuDeviceCreateBindGroup)(e, d))
++#define wgpuCommandEncoderCopyTextureToTexture(e, a, b, x) \
++	do { g_rc[RC_COPY]++; g_rc[RC_COPY_PX] += (unsigned long) (x)->width * (x)->height; (wgpuCommandEncoderCopyTextureToTexture)(e, a, b, x); } while (0)
+ #endif
+ 
++// ---------------------------------------------------------------------------
++// up_*: buffer writes, collected during a frame and sent by render_webgpu_close_pass.
++// A write to a registered buffer lands in its CPU copy; the 256-byte (vertices: 4 KB)
++// blocks it changed are sent once, neighbours less than UP_GAP bytes apart in one call.
++// The frame has one submit, and a queue write takes effect before the submit however
++// early it was made, so the last write to a place wins, as it did before.
++// The copy equals the GPU's buffer outside the marked blocks (both start as zeros), so
++// with up_diff a write that changes nothing marks nothing. That is on in the browser;
++// native builds count every write as a change unless SWF_PARTIAL_UPLOAD=1.
++// The dynamic vertices and colours use their staging arrays as the copy (`from` = where
++// that region starts); a write in front of it goes straight to the queue.
++// Every wgpuQueueWriteBuffer below this block goes through up_write.
++// ---------------------------------------------------------------------------
++#define UP_MAX 16
++#define UP_GAP 4096u
++typedef struct { WGPUBuffer buf; u8* now; u8* dirty; size_t from, size, lo, hi; u32 shift; int owned; } UpBuf;
++static UpBuf g_up[UP_MAX];
++static int g_up_n = 0;
++static int up_diff = 0;
++static u32 g_up_frame = 1;      // frames closed so far, + 1
++
++static UpBuf* up_find(WGPUBuffer buf)
++{
++	for (int i = 0; i < g_up_n; i++)
++		if (g_up[i].buf == buf) return &g_up[i];
++	return NULL;
++}
++
++// now = NULL: a zeroed copy is made. Without memory the buffer keeps its direct writes.
++static UpBuf* up_register(WGPUBuffer buf, void* now, size_t from, size_t size, u32 shift)
++{
++	if (g_up_n == UP_MAX || buf == NULL || size == 0) return NULL;
++	UpBuf u = { buf, (u8*) now, NULL, from, size, 1, 0, shift, now == NULL };
++	u.dirty = (u8*) calloc((size >> shift) + 1, 1);
++	if (now == NULL) u.now = (u8*) calloc(size, 1);
++	if (u.dirty == NULL || u.now == NULL)
++	{
++		free(u.dirty);
++		if (u.owned) free(u.now);
++		return NULL;
++	}
++	g_up[g_up_n] = u;
++	return &g_up[g_up_n++];
++}
++
++static void up_free(void)
++{
++	for (int i = 0; i < g_up_n; i++)
++	{
++		free(g_up[i].dirty);
++		if (g_up[i].owned) free(g_up[i].now);
++	}
++	memset(g_up, 0, sizeof(g_up));
++	g_up_n = 0;
++}
++
++// Bytes [at, at + n) of the copy differ from the GPU's.
++static inline void up_mark(UpBuf* u, size_t at, size_t n)
++{
++	const size_t a = at >> u->shift, b = (at + n - 1) >> u->shift;
++	memset(u->dirty + a, 1, b - a + 1);
++	if (u->lo > u->hi) { u->lo = a; u->hi = b; return; }
++	if (a < u->lo) u->lo = a;
++	if (b > u->hi) u->hi = b;
++}
++
++static void up_write(WGPUQueue queue, WGPUBuffer buf, uint64_t offset, const void* data, size_t n)
++{
++	UpBuf* u = up_find(buf);
++	if (n == 0) return;
++	if (u == NULL || offset < u->from || offset - u->from + n > u->size)
++	{
++		wgpuQueueWriteBuffer(queue, buf, offset, data, n);
++		return;
++	}
++	const size_t at = (size_t) offset - u->from;
++	if (up_diff && memcmp(u->now + at, data, n) == 0) return;
++	memcpy(u->now + at, data, n);
++	up_mark(u, at, n);
++}
++
++static void up_flush(WGPUQueue queue)
++{
++	for (int i = 0; i < g_up_n; i++)
++	{
++		UpBuf* u = &g_up[i];
++		const size_t gap = UP_GAP >> u->shift;
++		size_t b = u->lo;
++		while (b <= u->hi)
++		{
++			if (!u->dirty[b]) { b++; continue; }
++			size_t last = b;
++			for (size_t e = b + 1; e <= u->hi && e - last <= gap + 1; e++)
++				if (u->dirty[e]) last = e;
++			const size_t at = b << u->shift;
++			size_t end = (last + 1) << u->shift;
++			if (end > u->size) end = u->size;
++			wgpuQueueWriteBuffer(queue, u->buf, (uint64_t) (u->from + at), u->now + at, end - at);
++			b = last + 1;
++		}
++		if (u->lo <= u->hi) memset(u->dirty + u->lo, 0, u->hi - u->lo + 1);
++		u->lo = 1; u->hi = 0;
++	}
++	g_up_frame++;
++}
++#undef wgpuQueueWriteBuffer
++#define wgpuQueueWriteBuffer(q, b, o, d, s) up_write(q, b, o, d, s)
++
++// ---------------------------------------------------------------------------
++// rp_*: the state of the open render pass. A pipeline, bind group or stencil reference
++// is sent only when a draw needs another one than the last draw did. The vertex buffer
++// is bound once per pass; a draw names its first vertex instead (the vertex shader of a
++// mesh draw does not read vertex_index). A mesh draw that goes on where the last one
++// ended, with the same state and instance, is made longer instead of sent: the triangles
++// come in the same order, so blending and the stencil see the same thing.
++// Every pass call below this block goes through here. A mesh draw is a Draw with a
++// SetVertexBuffer of its own in front of it; any other Draw makes its own vertices.
++// ---------------------------------------------------------------------------
++#define RP_GROUPS 4   // WebGPU's own limit (maxBindGroups)
++static struct
++{
++	WGPURenderPassEncoder pass;
++	WGPURenderPipeline pipe, pipe_set;      // wanted, and what the pass has
++	WGPUBindGroup group[RP_GROUPS], group_set[RP_GROUPS];
++	u32 ref, ref_set;
++	WGPUBuffer vb, vb_set;                  // vb != NULL: the next Draw is a mesh draw
++	u32 vb_first;
++	u32 first, n, instance;                 // the draw not sent yet, n = 0: none
++} g_rp;
++
++static void rp_send(void)
++{
++	if (g_rp.n == 0) return;
++	const u32 n = g_rp.n;
++	g_rp.n = 0;
++	wgpuRenderPassEncoderDraw(g_rp.pass, n, 1, g_rp.first, g_rp.instance);
++}
++
++static inline void rp_on(WGPURenderPassEncoder p)
++{
++	if (g_rp.pass == p) return;
++	memset(&g_rp, 0, sizeof(g_rp));
++	g_rp.pass = p;
++}
++
++static void rp_draw(WGPURenderPassEncoder p, u32 n, u32 instances, u32 first, u32 instance)
++{
++	rp_on(p);
++	const int mesh = g_rp.vb != NULL;
++	int same = g_rp.pipe == g_rp.pipe_set && g_rp.ref == g_rp.ref_set && (!mesh || g_rp.vb == g_rp.vb_set);
++	for (int i = 0; i < RP_GROUPS; i++) same &= g_rp.group[i] == g_rp.group_set[i];
++	if (mesh) first += g_rp.vb_first;
++	if (mesh && same && g_rp.n != 0 && instances == 1 && instance == g_rp.instance && first == g_rp.first + g_rp.n)
++	{
++		g_rp.n += n;
++		g_rp.vb = NULL;
++		return;
++	}
++	rp_send();
++	if (!same)
++	{
++		if (g_rp.pipe != g_rp.pipe_set) wgpuRenderPassEncoderSetPipeline(p, g_rp.pipe);
++		if (g_rp.ref != g_rp.ref_set) wgpuRenderPassEncoderSetStencilReference(p, g_rp.ref);
++		for (u32 i = 0; i < RP_GROUPS; i++)
++			if (g_rp.group[i] != g_rp.group_set[i] && g_rp.group[i] != NULL)
++				wgpuRenderPassEncoderSetBindGroup(p, i, g_rp.group[i], 0, NULL);
++		if (mesh && g_rp.vb != g_rp.vb_set)
++		{
++			wgpuRenderPassEncoderSetVertexBuffer(p, 0, g_rp.vb, 0, WGPU_WHOLE_SIZE);
++			g_rp.vb_set = g_rp.vb;
++		}
++		g_rp.pipe_set = g_rp.pipe;
++		g_rp.ref_set = g_rp.ref;
++		memcpy(g_rp.group_set, g_rp.group, sizeof(g_rp.group));
++	}
++	g_rp.vb = NULL;
++	if (mesh && instances == 1) { g_rp.first = first; g_rp.n = n; g_rp.instance = instance; }
++	else wgpuRenderPassEncoderDraw(p, n, instances, first, instance);
++}
++
++static void rp_vertices(WGPURenderPassEncoder p, WGPUBuffer buf, uint64_t offset)
++{
++	rp_on(p);
++	assert(offset % 16 == 0);
++	g_rp.vb = buf;
++	g_rp.vb_first = (u32) (offset / 16);
++}
++
++static void rp_scissor(WGPURenderPassEncoder p, u32 x, u32 y, u32 w, u32 h)
++{
++	rp_on(p);
++	rp_send();
++	wgpuRenderPassEncoderSetScissorRect(p, x, y, w, h);
++}
++
++static void rp_end(WGPURenderPassEncoder p)
++{
++	rp_on(p);
++	rp_send();
++	memset(&g_rp, 0, sizeof(g_rp));
++	wgpuRenderPassEncoderEnd(p);
++}
++
++// A new group can get the address of a released one: it must be set all the same.
++static void rp_group_release(WGPUBindGroup bg)
++{
++	for (int i = 0; i < RP_GROUPS; i++)
++		if (g_rp.group_set[i] == bg) g_rp.group_set[i] = NULL;
++	wgpuBindGroupRelease(bg);
++}
++
++// Which part of the two stage-sized layers that pad_finish fills can hold something:
++// all that is outside is transparent. Any other pass or copy into the texture ends that.
++static struct { WGPUTexture tex; WGPUTextureView view; u32 x0, y0, x1, y1; } g_kept_rect[2];
++
++static WGPURenderPassEncoder rp_begin(WGPUCommandEncoder e, const WGPURenderPassDescriptor* d)
++{
++	for (size_t k = 0; k < d->colorAttachmentCount; k++)
++		for (int i = 0; i < 2; i++)
++			if (g_kept_rect[i].tex != NULL && (d->colorAttachments[k].view == g_kept_rect[i].view
++			                                   || d->colorAttachments[k].resolveTarget == g_kept_rect[i].view))
++				g_kept_rect[i].tex = NULL;
++	return wgpuCommandEncoderBeginRenderPass(e, d);
++}
++
++static void rp_copy(WGPUCommandEncoder e, const WGPUTexelCopyTextureInfo* from, const WGPUTexelCopyTextureInfo* to,
++                    const WGPUExtent3D* size)
++{
++	for (int i = 0; i < 2; i++)
++		if (g_kept_rect[i].tex == to->texture) g_kept_rect[i].tex = NULL;
++	wgpuCommandEncoderCopyTextureToTexture(e, from, to, size);
++}
++#undef wgpuCommandEncoderBeginRenderPass
++#undef wgpuCommandEncoderCopyTextureToTexture
++#define wgpuCommandEncoderBeginRenderPass(e, d) rp_begin(e, d)
++#define wgpuCommandEncoderCopyTextureToTexture(e, a, b, x) rp_copy(e, a, b, x)
++#undef wgpuRenderPassEncoderDraw
++#undef wgpuRenderPassEncoderSetPipeline
++#undef wgpuRenderPassEncoderSetBindGroup
++#undef wgpuRenderPassEncoderSetVertexBuffer
++#define wgpuRenderPassEncoderDraw(p, vc, ic, fv, fi) rp_draw(p, vc, ic, fv, fi)
++#define wgpuRenderPassEncoderSetPipeline(p, x) do { rp_on(p); g_rp.pipe = (x); } while (0)
++#define wgpuRenderPassEncoderSetStencilReference(p, r) do { rp_on(p); g_rp.ref = (r); } while (0)
++#define wgpuRenderPassEncoderSetBindGroup(p, i, g, n, o) do { rp_on(p); g_rp.group[i] = (g); } while (0)
++#define wgpuRenderPassEncoderSetVertexBuffer(p, i, b, o, n) rp_vertices(p, b, o)
++#define wgpuRenderPassEncoderSetScissorRect(p, x, y, w, h) rp_scissor(p, x, y, w, h)
++#define wgpuRenderPassEncoderEnd(p) rp_end(p)
++#define wgpuBindGroupRelease(g) rp_group_release(g)
++
+ // ---------------------------------------------------------------------------
+ // Embedded WGSL shader sources
+ // ---------------------------------------------------------------------------
+@@ -1242,6 +1543,9 @@ static WGPUBuffer create_buffer(WGPUDevice device, WGPUQueue queue,
+ 	desc.mappedAtCreation = false;
+ 
+ 	WGPUBuffer buffer = wgpuDeviceCreateBuffer(device, &desc);
++#if defined(RENDER_COUNTERS) && defined(OFFSCREEN_RENDER)
++	rc_buffer(buffer, label, 0);
++#endif
+ 	if (data && data_size > 0)
+ 	{
+ 		wgpuQueueWriteBuffer(queue, buffer, 0, data, data_size);
+@@ -1842,6 +2146,9 @@ void render_webgpu_init(SWFAppContext* app_context, WebGPURenderContext* ctx)
+ 		opts.compatibleSurface = ctx->surface;
+ #endif
+ 		opts.powerPreference = WGPUPowerPreference_HighPerformance;
++#if defined(RENDER_COUNTERS) && defined(OFFSCREEN_RENDER)
++		if (getenv("RENDER_NULL") != NULL) opts.backendType = WGPUBackendType_Null;
++#endif
+ 
+ 		request_adapter_sync(ctx, &opts);
+ 		assert(ctx->adapter != NULL);
+@@ -2317,8 +2624,7 @@ static void bitmap_write_mips(WebGPURenderContext* ctx, BitmapPool* p, u32 layer
+ }
+ 
+ // --- Kept layers -------------------------------------------------------------
+-// A bitmap shrunk 2x or more needs mip levels, built on the CPU and uploaded. Its
+-// pool layer is therefore kept: the next draw of the same pixels, in this frame or a
++// The pool layer of a bitmap is kept: the next draw of the same pixels, in this frame or a
+ // later one, uses the layer again and uploads nothing. No memory is added: the layers
+ // are the pool's own, and any other upload may take one no draw has used this frame,
+ // the one unused for longest first.
+@@ -2367,7 +2673,7 @@ static u64 bitmap_hash(const u32* px, size_t n, u64 h)
+ // The key of a draw, 0 = keep nothing. `wrap`: the edge column and row are a wrap copy.
+ static u64 bitmap_keep_key(const u32* px, u32 w, u32 h, u32 mips, int wrap, u64 version)
+ {
+-	if (mips == 0 || !bitmap_keep_opt(0)) return 0;
++	if (!bitmap_keep_opt(0)) return 0;
+ 	const u64 k = version ? version << 2 | 3u : (bitmap_hash(px, (size_t) w * h, 0) & ~(u64) 3) | 1u;
+ 	return wrap ? k ^ (1ull << 63) : k;
+ }
+@@ -2446,8 +2752,9 @@ static void write_bitmap_slot(WebGPURenderContext* ctx, u32 slot, u32 cw, u32 ch
+ static void dynamic_bitmap_capacity_hit(WebGPURenderContext* ctx, u32 pi)
+ {
+ 	static int warned = 0;
+-	if (warned || getenv("SWF_WARN_BITMAP_CAP") == NULL) return;
++	if (warned) return;
+ 	warned = 1;
++	if (getenv("SWF_WARN_BITMAP_CAP") == NULL) return;
+ 	if (pi < BITMAP_POOL_COUNT)
+ 	{
+ 		BitmapPool* p = &ctx->bitmap_pools[pi];
+@@ -2502,8 +2809,11 @@ static int dynamic_bitmap_acquire(WebGPURenderContext* ctx, u32 src_w, u32 src_h
+ 	// frame keep the old texture).
+ 	int resized = p->w != 0 && (p->w != pw || p->h != ph);
+ 	if (key != 0 && !resized && p->kept != NULL)
+-		for (u32 i = 0; i < p->layers; i++)
++		// The bitmaps of a frame mostly come in the order of the last one, so the
++		// search goes on where it ended.
++		for (u32 n = 0; n < p->layers; n++)
+ 		{
++			const u32 i = (p->found + 1 + n) % p->layers;
+ 			BitmapLayer* e = &p->kept[i];
+ 			if (e->key != key || e->w != src_w || e->h != src_h || e->levels < mips) continue;
+ 			if (e->check != 0 && e->check != bitmap_hash(px, (size_t) src_w * src_h, 1))
+@@ -2513,6 +2823,7 @@ static int dynamic_bitmap_acquire(WebGPURenderContext* ctx, u32 src_w, u32 src_h
+ 			}
+ 			if (e->frame != g_bitmap_frame) { e->frame = g_bitmap_frame; p->used++; }
+ 			g_bitmap_stats.reused++;
++			p->found = i;
+ 			*out_layer = i;
+ 			*out_pool = pi;
+ 			*out_slot = ctx->dynamic_bitmap_base + ctx->dynamic_bitmap_used++;
+@@ -3351,6 +3662,12 @@ static void create_buffers_and_upload(WebGPURenderContext* ctx)
+ 		u32 orig_verts = (u32)(ctx->shape_data_size / (4 * sizeof(u32)));
+ 		size_t extra_bytes = (size_t)MAX_DYNAMIC_VERTICES * 4 * sizeof(u32);
+ 		size_t total_size = ctx->shape_data_size + extra_bytes;
++		up_free();
++#ifdef __EMSCRIPTEN__
++		up_diff = 1;
++#else
++		up_diff = getenv("SWF_PARTIAL_UPLOAD") != NULL && getenv("SWF_PARTIAL_UPLOAD")[0] == '1';
++#endif
+ 		ctx->vertex_buffer = create_buffer(ctx->device, ctx->queue,
+ 			WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst,
+ 			NULL, total_size, "vertex_buffer");
+@@ -3380,6 +3697,14 @@ static void create_buffers_and_upload(WebGPURenderContext* ctx)
+ 		ctx->xform_buffer = create_buffer(ctx->device, ctx->queue,
+ 			WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
+ 			NULL, total_size, "xform_buffer");
++		UpBuf* up = up_register(ctx->xform_buffer, NULL, 0, total_size, 8);
++#ifdef __EMSCRIPTEN__
++		// tag.c reads composed matrices back from here (entry_world_matrix).
++		ctx->xform_mirror = up != NULL ? (float*) up->now : NULL;
++		ctx->xform_mirror_valid = (u8*) calloc((size_t) total_slots, 1);
++#else
++		(void) up;
++#endif
+ 		// Upload original data into the first orig_slots
+ 		if (ctx->transform_data && ctx->transform_data_size > 0)
+ 			wgpuQueueWriteBuffer(ctx->queue, ctx->xform_buffer, 0,
+@@ -3404,22 +3729,20 @@ static void create_buffers_and_upload(WebGPURenderContext* ctx)
+ 
+ 	// CPU staging mirrors for the dynamic vertex/color regions (batched upload —
+ 	// see the comment on dyn_vtx_staging in render_webgpu.h).
+-	ctx->dyn_vtx_staging = (u32*)malloc((size_t)MAX_DYNAMIC_VERTICES * 4 * sizeof(u32));
+-	ctx->dyn_color_staging = (float*)malloc((size_t)MAX_DYNAMIC_RECTS * 4 * sizeof(float));
+-
+-	// Retained-upload-skip mirrors (browser only — see prev_dyn_vtx in the header).
+-	// Native/OFFSCREEN leave these NULL so the skip is disabled and every frame
+-	// uploads as before (keeps the graphics-native test suite bit-for-bit).
+-#ifdef __EMSCRIPTEN__
+-	ctx->prev_dyn_vtx = (u32*)malloc((size_t)MAX_DYNAMIC_VERTICES * 4 * sizeof(u32));
+-	ctx->prev_dyn_color = (float*)malloc((size_t)MAX_DYNAMIC_RECTS * 4 * sizeof(float));
+-	// Transform-slot retained-skip mirror (zeroed → all slots start "invalid", so the
+-	// first write_transform per slot always uploads and syncs the mirror to the GPU).
+-	ctx->xform_mirror = (float*)calloc((size_t)ctx->xform_slot_count * 16, sizeof(float));
+-	ctx->xform_mirror_valid = (u8*)calloc((size_t)ctx->xform_slot_count, 1);
+-#endif
+-	ctx->prev_dyn_vtx_used = 0;
+-	ctx->prev_dyn_rect_count = 0;
++	ctx->dyn_vtx_staging = (u32*)calloc((size_t)MAX_DYNAMIC_VERTICES * 4, sizeof(u32));
++	ctx->dyn_color_staging = (float*)calloc((size_t)MAX_DYNAMIC_RECTS * 4, sizeof(float));
++	if (ctx->dyn_vtx_staging != NULL && up_register(ctx->vertex_buffer, ctx->dyn_vtx_staging,
++		(size_t)ctx->dynamic_vertex_base * 4 * sizeof(u32), (size_t)MAX_DYNAMIC_VERTICES * 4 * sizeof(u32), 12) == NULL)
++	{
++		free(ctx->dyn_vtx_staging);
++		ctx->dyn_vtx_staging = NULL;
++	}
++	if (ctx->dyn_color_staging != NULL && up_register(ctx->color_buffer, ctx->dyn_color_staging,
++		(size_t)ctx->dynamic_color_base * 4 * sizeof(float), (size_t)MAX_DYNAMIC_RECTS * 4 * sizeof(float), 8) == NULL)
++	{
++		free(ctx->dyn_color_staging);
++		ctx->dyn_color_staging = NULL;
++	}
+ 
+ 	hairline_init(ctx);
+ 
+@@ -3442,6 +3765,7 @@ static void create_buffers_and_upload(WebGPURenderContext* ctx)
+ 		ctx->inv_mat_buffer = create_buffer(ctx->device, ctx->queue,
+ 			WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
+ 			NULL, total_mat_size, "inv_mat_buffer");
++		up_register(ctx->inv_mat_buffer, NULL, 0, total_mat_size, 8);
+ 
+ 		ctx->static_mat_count = static_mats;
+ 		ctx->dynamic_gradient_capacity = MAX_DYNAMIC_GRADIENTS;
+@@ -3453,6 +3777,7 @@ static void create_buffers_and_upload(WebGPURenderContext* ctx)
+ 		ctx->bitmap_sizes_buffer = create_buffer(ctx->device, ctx->queue,
+ 			WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
+ 			NULL, 8 * sizeof(u32) * total_bmp_slots, "bitmap_sizes_buffer");
++		up_register(ctx->bitmap_sizes_buffer, NULL, 0, 8 * sizeof(u32) * total_bmp_slots, 8);
+ 		ctx->dynamic_bitmap_base = (u32)ctx->bitmap_count;
+ 		ctx->dynamic_bitmap_capacity = dynamic_bitmap_cap;
+ 		ctx->dynamic_bitmap_used = 0;
+@@ -3469,6 +3794,7 @@ static void create_buffers_and_upload(WebGPURenderContext* ctx)
+ 		ctx->cxform_buffer = create_buffer(ctx->device, ctx->queue,
+ 			WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
+ 			NULL, total_cxform_size, "cxform_buffer");
++		up_register(ctx->cxform_buffer, NULL, 0, total_cxform_size, 8);
+ 		if (ctx->cxform_data && ctx->cxform_data_size > 0)
+ 			wgpuQueueWriteBuffer(ctx->queue, ctx->cxform_buffer, 0,
+ 				ctx->cxform_data, ctx->cxform_data_size);
+@@ -3499,6 +3825,12 @@ static void create_buffers_and_upload(WebGPURenderContext* ctx)
+ 	ctx->cxform_uniform_buf = create_buffer(ctx->device, ctx->queue,
+ 		WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
+ 		NULL, 80, "cxform_uniform");  // 20 floats = 80 bytes
++
++	up_register(ctx->stage_to_ndc_buf, NULL, 0, 64, 8);
++	up_register(ctx->extra_transform_id_buf, NULL, 0, 16, 8);
++	up_register(ctx->extra_transform_buf, NULL, 0, 64, 8);
++	up_register(ctx->cxform_id_buf, NULL, 0, 16, 8);
++	up_register(ctx->cxform_uniform_buf, NULL, 0, 80, 8);
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -5034,16 +5366,26 @@ static void hairline_flash_offset(double m00, double m01, double m10, double m11
+ 
+ // Drawing-API stroke snap cache (render_webgpu_stroke_snap), keyed on the
+ // soup generation + device affine: a static drawing restages (and, when
+-// translucent, re-unions) once instead of every frame.
++// translucent, re-unions) once instead of every frame. A probe looks at
++// STROKE_SNAP_CACHE_WAYS slots. When all of them were used in this frame or the last
++// one, the table doubles: 1,000 strokes in 1,024 slots of one way each threw a third
++// of each other out in every frame. Entries no frame has used for
++// STROKE_SNAP_CACHE_KEEP frames are freed (a moving stroke leaves one per position).
+ typedef struct {
+ 	unsigned long long gen;
+ 	double key[7];
+ 	float* xy;        // NULL = empty
+ 	unsigned n;
+ 	int lq;           // s30 w2-lowq-land: restaged under the LOW stroke rule
++	u32 frame;        // g_up_frame of the last use
++	uint64_t h;
+ } StrokeSnapCacheEntry;
+-#define STROKE_SNAP_CACHE_SLOTS 1024u
++#define STROKE_SNAP_CACHE_SLOTS 1024u         // at first
++#define STROKE_SNAP_CACHE_MAX 16384u
++#define STROKE_SNAP_CACHE_WAYS 8u
++#define STROKE_SNAP_CACHE_KEEP 120u
+ static StrokeSnapCacheEntry* stroke_snap_cache = NULL;
++static u32 stroke_snap_cache_slots = 0;
+ static float* stroke_snap_scratch = NULL;
+ static int stroke_snap_cache_on = -1;
+ 
+@@ -5051,8 +5393,54 @@ static void stroke_snap_cache_clear(void)
+ {
+ 	if (stroke_snap_cache != NULL)
+ 	{
+-		for (u32 i = 0; i < STROKE_SNAP_CACHE_SLOTS; i++) free(stroke_snap_cache[i].xy);
+-		memset(stroke_snap_cache, 0, STROKE_SNAP_CACHE_SLOTS * sizeof(StrokeSnapCacheEntry));
++		for (u32 i = 0; i < stroke_snap_cache_slots; i++) free(stroke_snap_cache[i].xy);
++		memset(stroke_snap_cache, 0, stroke_snap_cache_slots * sizeof(StrokeSnapCacheEntry));
++	}
++}
++
++// The slot for a new entry of hash h: an empty one, else the one unused for longest.
++static StrokeSnapCacheEntry* stroke_snap_cache_slot(uint64_t h)
++{
++	StrokeSnapCacheEntry* old = NULL;
++	for (u32 i = 0; i < STROKE_SNAP_CACHE_WAYS; i++)
++	{
++		StrokeSnapCacheEntry* e = &stroke_snap_cache[(h + i) & (stroke_snap_cache_slots - 1)];
++		if (e->xy == NULL) return e;
++		if (old == NULL || e->frame < old->frame) old = e;
++	}
++	return old;
++}
++
++static void stroke_snap_cache_grow(void)
++{
++	StrokeSnapCacheEntry* from = stroke_snap_cache;
++	const u32 n = stroke_snap_cache_slots, want = n != 0 ? 2 * n : STROKE_SNAP_CACHE_SLOTS;
++	StrokeSnapCacheEntry* to = (StrokeSnapCacheEntry*) calloc(want, sizeof(StrokeSnapCacheEntry));
++	if (to == NULL) return;
++	stroke_snap_cache = to;
++	stroke_snap_cache_slots = want;
++	for (u32 i = 0; i < n; i++)
++	{
++		if (from[i].xy == NULL) continue;
++		StrokeSnapCacheEntry* e = stroke_snap_cache_slot(from[i].h);
++		free(e->xy);
++		*e = from[i];
++	}
++	free(from);
++}
++
++// Frees what was not used for a while: a sixteenth of the table per frame.
++static void stroke_snap_cache_sweep(void)
++{
++	static u32 done = 0, at = 0;
++	if (done == g_up_frame || stroke_snap_cache == NULL) return;
++	done = g_up_frame;
++	for (u32 i = 0; i < stroke_snap_cache_slots / 16; i++)
++	{
++		StrokeSnapCacheEntry* e = &stroke_snap_cache[at++ & (stroke_snap_cache_slots - 1)];
++		if (e->xy == NULL || g_up_frame - e->frame <= STROKE_SNAP_CACHE_KEEP) continue;
++		free(e->xy);
++		e->xy = NULL;
+ 	}
+ }
+ 
+@@ -5155,6 +5543,28 @@ static const u8* stroke_outline_select(const float* xy, int xs, const float* cen
+ #endif
+ }
+ 
++// stroke_outline_select of a stroke that keeps its generation: the answer is about the
++// stroke's own space, so a stroke that moves has the same one in every frame.
++static const u8* stroke_outline_of(const StrokeSnapSrc* src)
++{
++	static struct { u64 gen; u32 n; int none; u8* q; } kept[2048];
++	const u32 k = (u32) (src->gen % (sizeof(kept) / sizeof(kept[0])));
++	if (src->gen != 0 && kept[k].gen == src->gen && kept[k].n == src->n) return kept[k].none ? NULL : kept[k].q;
++	const u8* q = stroke_outline_select(src->xy, 2, src->cen, src->n);
++	if (src->gen == 0) return q;
++	if (q != NULL)
++	{
++		u8* to = (u8*) realloc(kept[k].q, src->n);
++		if (to == NULL) { kept[k].gen = 0; return q; }
++		memcpy(to, q, src->n);
++		kept[k].q = to;
++	}
++	kept[k].gen = src->gen;
++	kept[k].n = src->n;
++	kept[k].none = q == NULL;
++	return q;
++}
++
+ static size_t hairline_restage(WebGPURenderContext* ctx, size_t offset,
+                                size_t num_verts, u32 transform_id)
+ {
+@@ -5458,22 +5868,39 @@ const float* render_webgpu_stroke_snap(WebGPURenderContext* ctx, const StrokeSna
+ 			const char* e = getenv("SWF_STROKE_SNAP_CACHE");
+ 			stroke_snap_cache_on = !(e != NULL && e[0] == '0');
+ 		}
+-		if (stroke_snap_cache_on && stroke_snap_cache == NULL)
+-			stroke_snap_cache = (StrokeSnapCacheEntry*) calloc(STROKE_SNAP_CACHE_SLOTS,
+-			                                                   sizeof(StrokeSnapCacheEntry));
++		if (stroke_snap_cache_on && stroke_snap_cache == NULL) stroke_snap_cache_grow();
+ 		if (stroke_snap_cache_on && stroke_snap_cache != NULL)
+ 		{
+-			uint64_t h = 1469598103934665603ull;
+-			const unsigned char* kb = (const unsigned char*) key;
+-			for (size_t i = 0; i < sizeof(key); i++) { h ^= kb[i]; h *= 1099511628211ull; }
+-			h ^= src->gen * 0x9E3779B97F4A7C15ull;
+-			ce = &stroke_snap_cache[(h ^ (h >> 29)) & (STROKE_SNAP_CACHE_SLOTS - 1)];
+-			if (ce->xy != NULL && ce->gen == src->gen && memcmp(ce->key, key, sizeof(key)) == 0)
++			uint64_t h = src->gen * 0x9E3779B97F4A7C15ull;
++			for (int i = 0; i < 7; i++)
++			{
++				uint64_t w;
++				memcpy(&w, &key[i], sizeof(w));
++				h = (h ^ w) * 0xD6E8FEB86659FD93ull;
++				h ^= h >> 32;
++			}
++			stroke_snap_cache_sweep();
++			for (u32 i = 0; i < STROKE_SNAP_CACHE_WAYS; i++)
+ 			{
+-				*out_n = ce->n;
+-				g_lowq_stroke_soup_next = ce->lq;
+-				return ce->xy;
++				ce = &stroke_snap_cache[(h + i) & (stroke_snap_cache_slots - 1)];
++				if (ce->xy != NULL && ce->h == h && ce->gen == src->gen && memcmp(ce->key, key, sizeof(key)) == 0)
++				{
++					ce->frame = g_up_frame;
++					*out_n = ce->n;
++					g_lowq_stroke_soup_next = ce->lq;
++					return ce->xy;
++				}
+ 			}
++			ce = stroke_snap_cache_slot(h);
++			if (ce->xy != NULL && ce->frame + 1 >= g_up_frame && stroke_snap_cache_slots < STROKE_SNAP_CACHE_MAX)
++			{
++				stroke_snap_cache_grow();
++				ce = stroke_snap_cache_slot(h);
++			}
++			free(ce->xy);
++			ce->xy = NULL;
++			ce->h = h;
++			ce->frame = g_up_frame;
+ 		}
+ 	}
+ 
+@@ -5534,7 +5961,7 @@ const float* render_webgpu_stroke_snap(WebGPURenderContext* ctx, const StrokeSna
+ 	}
+ 	float* out = (float*) malloc((size_t) src->n * 2 * sizeof(float));
+ 	if (out == NULL) return NULL;
+-	const u8* oq = stroke_outline_select(src->xy, 2, src->cen, src->n);
++	const u8* oq = stroke_outline_of(src);
+ 	for (unsigned v = 0; v < src->n; v++)
+ 	{
+ 		const double vx = src->xy[v * 2], vy = src->xy[v * 2 + 1];
+@@ -5600,7 +6027,6 @@ const float* render_webgpu_stroke_snap(WebGPURenderContext* ctx, const StrokeSna
+ 
+ 	if (ce != NULL)
+ 	{
+-		free(ce->xy);
+ 		ce->gen = src->gen;
+ 		memcpy(ce->key, key, sizeof(key));
+ 		ce->xy = out;
+@@ -9250,11 +9676,12 @@ static void over_run(OverDraw* r, size_t a, size_t b, int see)
+ 		over_box(ctx, r->v + a * 4, r->n - a, r->k, have);
+ 		see = over_copy(ctx, r->target, have);
+ 		memset(dirty, 0, 4 * sizeof(int));
+-		wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, ctx->vertex_buffer,
+-		                                     (uint64_t) r->offset * 16, (uint64_t) r->n * 16);
+ 		over_bind(r, see);
+ 	}
+ 	else if (r->own != see) over_bind(r, see);
++	// Before every draw (rp_draw): a repeated bind is not sent.
++	wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, ctx->vertex_buffer,
++	                                     (uint64_t) r->offset * 16, (uint64_t) r->n * 16);
+ 	wgpuRenderPassEncoderDraw(ctx->render_pass, (u32) (b - a), 1, (u32) a, r->id);
+ 	const int fresh = dirty[2] <= dirty[0];
+ 	for (int c = 0; c < 4; c++)
+@@ -9460,10 +9887,58 @@ static inline void stage_dyn_verts(WebGPURenderContext* ctx, u32 vert_base,
+ 			(uint64_t)vert_base * 4 * sizeof(u32), verts, (size_t)vcount * 4 * sizeof(u32));
+ 		return;
+ 	}
+-	memcpy(&ctx->dyn_vtx_staging[(size_t)(vert_base - ctx->dynamic_vertex_base) * 4],
++	up_write(ctx->queue, ctx->vertex_buffer, (uint64_t)vert_base * 4 * sizeof(u32),
+ 		verts, (size_t)vcount * 4 * sizeof(u32));
+ }
+ 
++// stage_dyn_verts for a soup of one style: written in place, 16 bytes per vertex.
++static void stage_dyn_soup(WebGPURenderContext* ctx, u32 vert_base, const float* xy_pairs, u32 vcount, u32 sx, u32 sy)
++{
++	const u32 word[2] = { sx, sy };
++	u64 style, p, diff = 0;
++	memcpy(&style, word, 8);
++	UpBuf* u = up_find(ctx->vertex_buffer);
++	const size_t at = (size_t)(vert_base - ctx->dynamic_vertex_base) * 16;
++	if (vcount == 0) return;
++	if (ctx->dyn_vtx_staging == NULL || u == NULL)
++	{
++		for (u32 i = 0; i < vcount; i++)
++		{
++			u32 v[4] = { 0, 0, sx, sy };
++			memcpy(v, xy_pairs + (size_t)i * 2, 8);
++			stage_dyn_verts(ctx, vert_base + i, v, 1);
++		}
++		return;
++	}
++	u64* d = (u64*)(void*)(u->now + at);
++	u32 i = 0;
++#if defined(__SSE2__) || defined(__wasm_simd128__) || defined(__ARM_NEON)
++	// Two vertices at a time: this loop is the largest part of a frame of drawings.
++	typedef u64 V2 __attribute__((vector_size(16)));
++	V2 diff2 = { 0, 0 };
++	for (; i + 2 <= vcount; i += 2)
++	{
++		V2 xy, old0, old1;
++		memcpy(&xy, xy_pairs + (size_t)i * 2, 16);
++		memcpy(&old0, d + (size_t)i * 2, 16);
++		memcpy(&old1, d + (size_t)i * 2 + 2, 16);
++		const V2 v0 = { xy[0], style }, v1 = { xy[1], style };
++		diff2 |= (old0 ^ v0) | (old1 ^ v1);
++		memcpy(d + (size_t)i * 2, &v0, 16);
++		memcpy(d + (size_t)i * 2 + 2, &v1, 16);
++	}
++	diff = diff2[0] | diff2[1];
++#endif
++	for (; i < vcount; i++)
++	{
++		memcpy(&p, xy_pairs + (size_t)i * 2, 8);
++		diff |= (d[(size_t)i * 2] ^ p) | (d[(size_t)i * 2 + 1] ^ style);
++		d[(size_t)i * 2] = p;
++		d[(size_t)i * 2 + 1] = style;
++	}
++	if (diff != 0 || !up_diff) up_mark(u, at, (size_t)vcount * 16);
++}
++
+ static inline void stage_dyn_color(WebGPURenderContext* ctx, u32 color_idx,
+ 	const float color[4])
+ {
+@@ -9472,8 +9947,7 @@ static inline void stage_dyn_color(WebGPURenderContext* ctx, u32 color_idx,
+ 			(uint64_t)color_idx * 4 * sizeof(float), color, 4 * sizeof(float));
+ 		return;
+ 	}
+-	float* dst = &ctx->dyn_color_staging[(size_t)(color_idx - ctx->dynamic_color_base) * 4];
+-	dst[0] = color[0]; dst[1] = color[1]; dst[2] = color[2]; dst[3] = color[3];
++	up_write(ctx->queue, ctx->color_buffer, (uint64_t)color_idx * 4 * sizeof(float), color, 4 * sizeof(float));
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -9744,20 +10218,8 @@ void render_webgpu_draw_tris(WebGPURenderContext* ctx,
+ #endif
+ 	g_lowq_stroke_soup_next = 0;
+ 	u32 sy = color_idx;
+-	u32* verts = (u32*)malloc(vertex_count * 4 * sizeof(u32));
+-	for (u32 i = 0; i < vertex_count; i++) {
+-		union { float f; u32 u; } xv, yv;
+-		xv.f = xy_pairs[i * 2];
+-		yv.f = xy_pairs[i * 2 + 1];
+-		verts[i * 4 + 0] = xv.u;
+-		verts[i * 4 + 1] = yv.u;
+-		verts[i * 4 + 2] = sx;
+-		verts[i * 4 + 3] = sy;
+-	}
+-
+ 	// Write vertices to the dynamic area
+-	stage_dyn_verts(ctx, vert_base, verts, vertex_count);
+-	free(verts);
++	stage_dyn_soup(ctx, vert_base, xy_pairs, vertex_count, sx, sy);
+ 
+ 	// Issue draw call
+ #if MSAA_SAMPLES != 1
+@@ -9887,19 +10349,7 @@ void render_webgpu_draw_gradient_tris(WebGPURenderContext* ctx,
+ 	u16 focal_encoded = (u16)(focal_enc_src * 16384.0f + 32768.0f);
+ 	u32 sy = (u32)grad_id | ((u32)focal_encoded << 16);
+ 
+-	u32* verts = (u32*)malloc(vertex_count * 4 * sizeof(u32));
+-	for (u32 i = 0; i < vertex_count; i++) {
+-		union { float f; u32 u; } xv, yv;
+-		xv.f = xy_pairs[i * 2];
+-		yv.f = xy_pairs[i * 2 + 1];
+-		verts[i * 4 + 0] = xv.u;
+-		verts[i * 4 + 1] = yv.u;
+-		verts[i * 4 + 2] = sx;
+-		verts[i * 4 + 3] = sy;
+-	}
+-
+-	stage_dyn_verts(ctx, vert_base, verts, vertex_count);
+-	free(verts);
++	stage_dyn_soup(ctx, vert_base, xy_pairs, vertex_count, sx, sy);
+ 
+ #if MSAA_SAMPLES != 1
+ 	g_hqs.defer = 1;
+@@ -9961,7 +10411,8 @@ static void draw_bitmap_quad(WebGPURenderContext* ctx,
+ 	// Allocate a dynamic slot + a pool layer that fits the source.
+ 	u32 bmp_slot, bmp_pool, bmp_layer;
+ 	const int got = dynamic_bitmap_acquire(ctx, src_w, src_h, mips,
+-		bitmap_keep_key(argb_pixels, src_w, src_h, mips, 0, version), argb_pixels,
++		// Pixels that come from a texture (g_quad_src) can't be hashed: never kept.
++		g_quad_src.tex != NULL ? 0 : bitmap_keep_key(argb_pixels, src_w, src_h, mips, 0, version), argb_pixels,
+ 		&bmp_slot, &bmp_pool, &bmp_layer);
+ 	if (!got) return;
+ 	BitmapPool* pool = &ctx->bitmap_pools[bmp_pool];
+@@ -10415,18 +10866,7 @@ void render_webgpu_draw_bitmap_tris(WebGPURenderContext* ctx,
+ 	u32 vert_base = ctx->dynamic_vertex_base + ctx->dynamic_vertex_used;
+ 	ctx->dynamic_vertex_used += vertex_count;
+ 
+-	u32* verts = (u32*)malloc((size_t)vertex_count * 4 * sizeof(u32));
+-	for (u32 i = 0; i < vertex_count; i++) {
+-		union { float f; u32 u; } xv, yv;
+-		xv.f = xy_pairs[i * 2];
+-		yv.f = xy_pairs[i * 2 + 1];
+-		verts[i * 4 + 0] = xv.u;
+-		verts[i * 4 + 1] = yv.u;
+-		verts[i * 4 + 2] = sx_word;
+-		verts[i * 4 + 3] = sy_word;
+-	}
+-	stage_dyn_verts(ctx, vert_base, verts, vertex_count);
+-	free(verts);
++	stage_dyn_soup(ctx, vert_base, xy_pairs, vertex_count, sx_word, sy_word);
+ 
+ 	// Premultiplied blend (bitmap data is pre-multiplied via fillRect), through
+ 	// bind_premul_pipeline so an open clip mask survives the switch.
+@@ -10572,63 +11012,9 @@ void render_webgpu_close_pass(WebGPURenderContext* ctx)
+ {
+ 	if (!ctx->renderer_ok) return;
+ 
+-	// Flush this frame's batched dynamic vertex/color staging — ONE writeBuffer per
+-	// buffer instead of one tiny writeBuffer per shape (the per-call overhead
+-	// dominated browser frame CPU). queue.writeBuffer is ordered before the submit
+-	// below, so the dynamic regions hold their final data before any recorded draw
+-	// executes. The used ranges are fully populated (each draw writes its slice
+-	// contiguously from offset 0), so flushing [0, used) is exact.
+-	// Retained-mode upload skip: a fully static screen (e.g. the Minesweeper
+-	// difficulty screen) re-tessellates and re-stages byte-identical dynamic
+-	// geometry every frame — ~281 KB/frame of vertices that never change. The
+-	// vertex/color buffers still hold the previous frame's bytes (we never clear
+-	// them), and the per-frame draw calls reference the same offsets, so when this
+-	// frame's staged content matches what was last uploaded we can skip the
+-	// writeBuffer entirely and the GPU reads the identical retained data →
+-	// pixel-identical output, zero re-upload. We compare against an exact CPU copy
+-	// of the last upload (memcmp, not a hash) so correctness is provable, and skip
+-	// the vertex and color regions independently. writeBuffer bytes were the only
+-	// frame-CPU cost that survives on a real GPU (the SwiftShader createView cost
+-	// is a software-present artifact), so cutting them is the lever toward 30fps.
+-	if (ctx->dyn_vtx_staging != NULL && ctx->dynamic_vertex_used > 0)
+-	{
+-		size_t vbytes = (size_t)ctx->dynamic_vertex_used * 4 * sizeof(u32);
+-		int unchanged = (ctx->prev_dyn_vtx != NULL &&
+-			ctx->prev_dyn_vtx_used == ctx->dynamic_vertex_used &&
+-			memcmp(ctx->prev_dyn_vtx, ctx->dyn_vtx_staging, vbytes) == 0);
+-		if (!unchanged)
+-		{
+-			wgpuQueueWriteBuffer(ctx->queue, ctx->vertex_buffer,
+-				(uint64_t)ctx->dynamic_vertex_base * 4 * sizeof(u32),
+-				ctx->dyn_vtx_staging, vbytes);
+-			if (ctx->prev_dyn_vtx != NULL)
+-			{
+-				memcpy(ctx->prev_dyn_vtx, ctx->dyn_vtx_staging, vbytes);
+-				ctx->prev_dyn_vtx_used = ctx->dynamic_vertex_used;
+-			}
+-		}
+-	}
+-	else { ctx->prev_dyn_vtx_used = 0; }  // empty frame: invalidate retained copy
+-
+-	if (ctx->dyn_color_staging != NULL && ctx->dynamic_rect_count > 0)
+-	{
+-		size_t cbytes = (size_t)ctx->dynamic_rect_count * 4 * sizeof(float);
+-		int unchanged = (ctx->prev_dyn_color != NULL &&
+-			ctx->prev_dyn_rect_count == ctx->dynamic_rect_count &&
+-			memcmp(ctx->prev_dyn_color, ctx->dyn_color_staging, cbytes) == 0);
+-		if (!unchanged)
+-		{
+-			wgpuQueueWriteBuffer(ctx->queue, ctx->color_buffer,
+-				(uint64_t)ctx->dynamic_color_base * 4 * sizeof(float),
+-				ctx->dyn_color_staging, cbytes);
+-			if (ctx->prev_dyn_color != NULL)
+-			{
+-				memcpy(ctx->prev_dyn_color, ctx->dyn_color_staging, cbytes);
+-				ctx->prev_dyn_rect_count = ctx->dynamic_rect_count;
+-			}
+-		}
+-	}
+-	else { ctx->prev_dyn_rect_count = 0; }  // empty frame: invalidate retained copy
++	// Send what this frame changed in the buffers (up_*). queue.writeBuffer is ordered
++	// before the submit below, so every recorded draw sees the final data.
++	up_flush(ctx->queue);
+ 
+ 	wgpuRenderPassEncoderEnd(ctx->render_pass);
+ 
+@@ -10682,6 +11068,9 @@ void render_webgpu_close_pass(WebGPURenderContext* ctx)
+ 	double _submit_t0 = emscripten_get_now();
+ #endif
+ 	wgpuQueueSubmit(ctx->queue, 1, &cmd);
++#if defined(RENDER_COUNTERS) && defined(OFFSCREEN_RENDER)
++	rc_flush();
++#endif
+ #if defined(__EMSCRIPTEN__) && !defined(OFFSCREEN_RENDER)
+ 	// Publish this frame's render workload (writeBuffer calls/bytes, draw calls,
+ 	// queue-submit time) and reset the per-frame counters for the next pass.
+@@ -10886,23 +11275,15 @@ static void mat4_multiply(float* out, const float* A, const float* B)
+ 
+ // ---------------------------------------------------------------------------
+ // xform_slot_write: write one composed 16-float matrix to GPU xform_buffer at
+-// `transform_id`, with the retained-skip described on xform_mirror in the header.
+-// Single choke point for ALL per-frame xform_buffer writers so the mirror stays
+-// consistent (compose_text/sprite/write_transform). Mirror NULL → always upload.
++// `transform_id` (up_write sends it, if it changed). The one place for ALL per-frame
++// xform_buffer writers (compose_text/sprite/write_transform).
+ // ---------------------------------------------------------------------------
+ static inline void xform_slot_write(WebGPURenderContext* ctx, u32 transform_id,
+                                     const float composed[16])
+ {
+ 	hairline_note_xform(transform_id, composed);
+-	if (ctx->xform_mirror != NULL && transform_id < ctx->xform_slot_count)
+-	{
+-		float* slot = &ctx->xform_mirror[(size_t)transform_id * 16];
+-		if (ctx->xform_mirror_valid[transform_id] &&
+-			memcmp(slot, composed, 16 * sizeof(float)) == 0)
+-			return;  // unchanged — GPU still holds identical bytes
+-		memcpy(slot, composed, 16 * sizeof(float));
++	if (ctx->xform_mirror_valid != NULL && transform_id < ctx->xform_slot_count)
+ 		ctx->xform_mirror_valid[transform_id] = 1;
+-	}
+ 	uint64_t offset = (uint64_t)transform_id * 16 * sizeof(float);
+ 	wgpuQueueWriteBuffer(ctx->queue, ctx->xform_buffer, offset,
+ 	                     composed, 16 * sizeof(float));
+@@ -11442,6 +11823,7 @@ void render_webgpu_ensure_filter_resources(WebGPURenderContext* ctx)
+ 		buf_desc.size = (u64)FILTER_UNIFORM_SLOT * FILTER_UNIFORM_SLOTS;
+ 		buf_desc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+ 		ctx->filter_uniform_ring = wgpuDeviceCreateBuffer(ctx->device, &buf_desc);
++		up_register(ctx->filter_uniform_ring, NULL, 0, (size_t) FILTER_UNIFORM_SLOT * FILTER_UNIFORM_SLOTS, 8);
+ 		ctx->filter_uniform_cursor = 0;
+ 	}
+ 
+@@ -12915,6 +13297,51 @@ static void pad_swap(WebGPURenderContext* ctx, FilterPadSet* ps)
+ 	PAD_SWAP(WGPUBindGroup, ctx->vertex_uniform_bg, ps->vertex_uniform_bg);
+ }
+ 
++// Copies the stage window of a padded layer into the stage-sized one: only what holds
++// something, and what the stage-sized one still holds of the object before.
++static void pad_copy_window(WebGPURenderContext* ctx, int which, WGPUTexture from, WGPUTexture to, WGPUTextureView to_view)
++{
++	const u32 P = (u32) ctx->filter_pad, w = (u32) ctx->width, h = (u32) ctx->height;
++	u32 r[4];
++	filter_ext_rect(ctx, 0.0, 0.0, r);
++	#define PAD_CLIP(v, hi) ((v) < P ? 0 : (v) - P > (hi) ? (hi) : (v) - P)
++	const u32 x0 = PAD_CLIP(r[0], w), y0 = PAD_CLIP(r[1], h);
++	const u32 x1 = PAD_CLIP(r[0] + r[2], w), y1 = PAD_CLIP(r[1] + r[3], h);
++	#undef PAD_CLIP
++	u32 cx0 = x0, cy0 = y0, cx1 = x1, cy1 = y1;
++	if (g_kept_rect[which].tex != to || g_kept_rect[which].view != to_view)
++	{
++		cx0 = cy0 = 0;
++		cx1 = w; cy1 = h;
++	}
++	else if (g_kept_rect[which].x0 < g_kept_rect[which].x1 && g_kept_rect[which].y0 < g_kept_rect[which].y1)
++	{
++		const int empty = x0 >= x1 || y0 >= y1;
++		if (empty || g_kept_rect[which].x0 < cx0) cx0 = g_kept_rect[which].x0;
++		if (empty || g_kept_rect[which].y0 < cy0) cy0 = g_kept_rect[which].y0;
++		if (empty || g_kept_rect[which].x1 > cx1) cx1 = g_kept_rect[which].x1;
++		if (empty || g_kept_rect[which].y1 > cy1) cy1 = g_kept_rect[which].y1;
++	}
++	if (cx0 < cx1 && cy0 < cy1)
++	{
++		WGPUTexelCopyTextureInfo src = {0}, dst = {0};
++		src.texture = from;
++		src.aspect = WGPUTextureAspect_All;
++		src.origin = (WGPUOrigin3D){cx0 + P, cy0 + P, 0};
++		dst.texture = to;
++		dst.aspect = WGPUTextureAspect_All;
++		dst.origin = (WGPUOrigin3D){cx0, cy0, 0};
++		const WGPUExtent3D extent = {cx1 - cx0, cy1 - cy0, 1};
++		wgpuCommandEncoderCopyTextureToTexture(ctx->encoder, &src, &dst, &extent);
++	}
++	g_kept_rect[which].tex = filter_bounds_on() ? to : NULL;
++	g_kept_rect[which].view = to_view;
++	g_kept_rect[which].x0 = x0; g_kept_rect[which].y0 = y0;
++	g_kept_rect[which].x1 = x1; g_kept_rect[which].y1 = y1;
++}
++
++static int g_pad_snapped = 0;   // the padded capture has a source snapshot
++
+ // Close a padded capture: copy the stage window of the padded layer (and of
+ // the padded source snapshot) into the stage-sized textures, then unswap.
+ // Encoder-level copies: the caller must have no render pass open.
+@@ -12922,17 +13349,9 @@ static void pad_finish(WebGPURenderContext* ctx)
+ {
+ 	if (ctx->filter_pad <= 0) return;
+ 	FilterPadSet* ps = &ctx->pad_sets[ctx->filter_pad_set];
+-	u32 P = (u32) ctx->filter_pad;
+-	WGPUExtent3D extent = {(u32) ctx->width, (u32) ctx->height, 1};
+-	WGPUTexelCopyTextureInfo src = {0}, dst = {0};
+-	src.aspect = WGPUTextureAspect_All;
+-	dst.aspect = WGPUTextureAspect_All;
+-	src.origin = (WGPUOrigin3D){P, P, 0};
+-	dst.origin = (WGPUOrigin3D){0, 0, 0};
+-	src.texture = ctx->filter_tex_a;  dst.texture = ps->tex_a;
+-	wgpuCommandEncoderCopyTextureToTexture(ctx->encoder, &src, &dst, &extent);
+-	src.texture = ctx->filter_src_tex; dst.texture = ps->src_tex;
+-	wgpuCommandEncoderCopyTextureToTexture(ctx->encoder, &src, &dst, &extent);
++	const int P = ctx->filter_pad;
++	pad_copy_window(ctx, 0, ctx->filter_tex_a, ps->tex_a, ps->view_a);
++	if (g_pad_snapped) pad_copy_window(ctx, 1, ctx->filter_src_tex, ps->src_tex, ps->src_view);
+ 	pad_swap(ctx, ps);
+ 	ctx->filter_pad = 0;
+ 	g_ext.x0 -= P; g_ext.x1 -= P;
+@@ -12974,6 +13393,7 @@ void render_webgpu_begin_offscreen_pass(WebGPURenderContext* ctx)
+ 				wgpuQueueWriteBuffer(ctx->queue, ps->stage_buf, 0, m, sizeof(m));
+ 				pad_swap(ctx, ps);
+ 				ctx->filter_pad = P;
++				g_pad_snapped = 0;
+ 				ctx->filter_pad_set = (int) (ps - ctx->pad_sets);
+ 			}
+ 		}
+@@ -13428,6 +13848,7 @@ void render_webgpu_snapshot_filter_source(WebGPURenderContext* ctx)
+ 		wgpuRenderPassEncoderRelease(pass);
+ 	}
+ 	filter_ext_copy(ctx, ctx->filter_tex_a, ctx->filter_src_tex, 0.0, 0.0);
++	if (ctx->filter_pad > 0) g_pad_snapped = 1;
+ }
+ 
+ // Compose the blurred filter against the snapshotted source; see compose_wgsl.
+@@ -14883,6 +15304,8 @@ void render_webgpu_free(SWFAppContext* app_context, WebGPURenderContext* ctx)
+ 	over_free();
+ #endif
+ 	release_color_matrix_resources();
++	up_free();
++	memset(g_kept_rect, 0, sizeof(g_kept_rect));
+ 
+ 	// Nested-filter backdrop twins (render_webgpu_begin_nested_filter). Only
+ 	// unparked twins live here; a parked one is in ctx->filter_tex_b.
