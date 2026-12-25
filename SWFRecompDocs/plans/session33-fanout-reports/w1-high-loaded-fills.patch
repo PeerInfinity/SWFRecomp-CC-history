@@ -1,0 +1,1994 @@
+diff --git a/SWFModernRuntime/include/libswf/swf.h b/SWFModernRuntime/include/libswf/swf.h
+index 3d1d1b22..a2a95d5b 100644
+--- a/SWFModernRuntime/include/libswf/swf.h
++++ b/SWFModernRuntime/include/libswf/swf.h
+@@ -614,9 +614,10 @@ typedef struct MovieEntry {
+ 	size_t       uninv_mat_count;
+ 	const u8*    gradient_data_ptr;   // u8[gradient_count * 256][4]
+ 	size_t       gradient_count;      // ramps, 256 RGBA rows each
+-	// path_data is NOT combined: it is read only by the CPU hit tester, so the
+-	// movie's own table is recorded per CHARACTER at ng_record_char_path time
+-	// (the same shape as place_transform_data) instead.
++	// path_data is NOT combined here: the CPU hit tester records the movie's own
++	// table per CHARACTER at ng_record_char_path time (the same shape as
++	// place_transform_data), and the renderer joins its own copy
++	// (render_webgpu.c scan_tables_init).
+ 	const float* path_data_ptr;       // float[path_count][3]
+ 	size_t       path_count;
+ 	size_t       transform_count;     // rows in transform_data_ptr
+@@ -657,6 +658,25 @@ typedef struct MovieEntry {
+ 	u32 glyph_base;
+ 	u32 morph_end_vert_base;
+ 	u32 morph_end_color_base;
++	// Which vertices of shape_data are one stroke or one fill, and the path each
++	// was made from: the renderer scans these (render_webgpu.c scan_tables_init
++	// joins them, with this movie's shape_vert_base and path_data_ptr). Rows as
++	// the recompiler writes them (SWFRecomp/include/swf.hpp). The fill and
++	// stroke PATH tables are NULL in a build that does not scan.
++	const u32*   stroke_run_data_ptr;     // u32[stroke_run_count][5]
++	size_t       stroke_run_count;
++	const u32*   stroke_centre_data_ptr;  // u32[stroke_centre_count][2]
++	size_t       stroke_centre_count;
++	const u32*   stroke_run_flags_ptr;    // u32[stroke_run_count]
++	const u8*    stroke_snap_data_ptr;    // u8[stroke_centre_count]
++	const u32*   fill_run_data_ptr;       // u32[fill_run_count][6]
++	size_t       fill_run_count;
++	const u32*   stroke_path_data_ptr;    // u32[stroke_run_count][5]
++	// The same for glyphs at quality=LOW (tag.c lowq_glyph_tables).
++	const u32*   glyph_low_data_ptr;      // u32[glyph_low_count][1 + 2 * tiers]
++	size_t       glyph_low_count;
++	const u32*   glyph_path_index_ptr;    // u32[glyph_low_count][2], NULL unless LOW
++	const float* glyph_path_data_ptr;     // float[][3], NULL unless LOW
+ } MovieEntry;
+ 
+ // Find a pre-compiled movie entry by filename (defined in movie_registry.c when HAS_CHILD_MOVIES)
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index 9ede4ff7..875d4672 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -64,6 +64,35 @@ static inline void tag_text_glyph_compose(float* out, const float* parent, const
+ extern u32 __attribute__((weak)) glyph_low_count;
+ extern u32 __attribute__((weak)) glyph_path_index[][2];
+ extern float __attribute__((weak)) glyph_path_data[][3];
++extern u32 __attribute__((weak)) glyph_low_data[];
++// The LOW tables of the movie that defines glyph *idx of the joined glyph table
++// (ng_buildMovieRenderTables); *idx becomes its number in that movie. NULL if
++// that movie has no such table.
++typedef struct { const u32* low; const u32 (*index)[2]; const float (*path)[3]; u32 vert_base; } LowqGlyphTables;
++static const LowqGlyphTables* lowq_glyph_tables(size_t* idx)
++{
++	static LowqGlyphTables t;
++	if (&glyph_low_count != NULL && *idx < glyph_low_count) {
++		t.low = glyph_low_data;
++		t.index = glyph_path_index != NULL ? (const u32 (*)[2]) glyph_path_index : NULL;
++		t.path = (const float (*)[3]) glyph_path_data;
++		t.vert_base = 0;
++		return &t;
++	}
++	if (!ng_movieRenderTablesActive()) return NULL;
++	for (int i = 0; ; i++) {
++		const MovieEntry* e = getMovieEntryAt(i);
++		if (e == NULL) return NULL;
++		if (e->movie_id == 0 || e->glyph_low_data_ptr == NULL
++		    || *idx < e->glyph_base || *idx - e->glyph_base >= e->glyph_low_count) continue;
++		*idx -= e->glyph_base;
++		t.low = e->glyph_low_data_ptr;
++		t.index = (const u32 (*)[2]) e->glyph_path_index_ptr;
++		t.path = (const float (*)[3]) e->glyph_path_data_ptr;
++		t.vert_base = e->shape_vert_base;
++		return &t;
++	}
++}
+ // quality=LOW: hands glyph `global_idx`'s raw outline, mapped by m (a b c d tx
+ // ty), to the scan rasteriser for the draw that follows. pen (path space): the
+ // outline rounds relative to it, and it rounds relative to the text object's
+@@ -78,11 +107,13 @@ static void lowq_glyph_path(size_t global_idx, const float m[6], const float* pe
+ 		const char* e = getenv("SWF_LOWQ_SCAN_GLYPH");
+ 		on = !(e != NULL && e[0] == '0');
+ 	}
+-	if (!on || glyph_path_index == NULL || &glyph_low_count == NULL || global_idx >= glyph_low_count) return;
++	size_t own_idx = global_idx;
++	const LowqGlyphTables* tab = on ? lowq_glyph_tables(&own_idx) : NULL;
++	if (tab == NULL || tab->index == NULL) return;
+ 	static float (*buf)[3] = NULL;
+ 	static u32 cap = 0;
+-	const u32 n = glyph_path_index[global_idx][1];
+-	const float (*src)[3] = (const float (*)[3]) glyph_path_data + glyph_path_index[global_idx][0];
++	const u32 n = tab->index[own_idx][1];
++	const float (*src)[3] = tab->path + tab->index[own_idx][0];
+ 	if (n == 0) return;
+ 	if (n + 4 > cap) {
+ 		float (*p)[3] = (float (*)[3]) realloc(buf, (n + 4) * sizeof(*p));
+@@ -9515,8 +9546,6 @@ static int g_tf_low_pen_run_em = 1024;
+ // The recompiler's glyph_low_data holds coarser tessellations per glyph
+ // (swf.hpp); weak, so older generated code links. SWF_TF_LOW_GLYPH_TOL = the
+ // 0.5 (0 = off).
+-extern u32 __attribute__((weak)) glyph_low_data[];
+-extern u32 __attribute__((weak)) glyph_low_count;
+ extern u32 __attribute__((weak)) glyph_low_tiers;
+ extern float __attribute__((weak)) glyph_low_tier[];
+ static void tf_low_glyph_soup(size_t global_idx, float px_per_em, size_t* off, size_t* size)
+@@ -9526,13 +9555,14 @@ static void tf_low_glyph_soup(size_t global_idx, float px_per_em, size_t* off, s
+ 		const char* e = getenv("SWF_TF_LOW_GLYPH_TOL");
+ 		tol = (e != NULL) ? (float) atof(e) : 0.5f;
+ 	}
+-	if (tol <= 0.0f || &glyph_low_count == NULL || global_idx >= glyph_low_count) return;
+-	const u32* row = (const u32*) glyph_low_data + global_idx * (1 + 2 * glyph_low_tiers);
++	const LowqGlyphTables* tab = tol > 0.0f ? lowq_glyph_tables(&global_idx) : NULL;
++	if (tab == NULL) return;
++	const u32* row = tab->low + global_idx * (1 + 2 * glyph_low_tiers);
+ 	union { u32 u; float f; } dev;
+ 	dev.u = row[0];
+ 	for (u32 k = 0; k < glyph_low_tiers; k++) {
+ 		if (row[2 * k + 2] == 0 || dev.f * px_per_em > 1.001f * tol * glyph_low_tier[k]) continue;
+-		*off = row[2 * k + 1];
++		*off = row[2 * k + 1] + tab->vert_base;
+ 		*size = row[2 * k + 2];
+ 		return;
+ 	}
+@@ -11136,6 +11166,17 @@ static int offscreen_attached_pass_member(MovieClip* mc)
+ 	if (p->display_obj != NULL
+ 	    && ((DisplayObject*)p->display_obj)->sprite_display_list != NULL)
+ 		return 0;                                  // aliased: drawn by the parent
++	// A clip or button of a movie loaded into an empty clip stands in the list
++	// of the holder's shell (loaded_dl_shell), which this pass draws with the
++	// holder. A second draw composed its children from slots already rewritten:
++	// a button's state lost its record matrix.
++	if (p->display_obj == NULL && p->loaded_dl_shell != NULL && mc->display_obj != NULL)
++	{
++		const DisplayObject* sh = (const DisplayObject*)p->loaded_dl_shell;
++		uintptr_t lo = (uintptr_t)sh->sprite_display_list, e = (uintptr_t)mc->display_obj;
++		if (lo != 0 && e >= lo && e < lo + (uintptr_t)sh->sprite_dl_capacity * sizeof(DisplayObject))
++			return 0;
++	}
+ 	for (MovieClip* a = p; a != &root_movieclip; a = a->parent) {
+ 		if (a == NULL || a->depth == INT_MIN) return 0;
+ 	}
+@@ -11746,7 +11787,7 @@ static void render_attached_child(SWFAppContext* app_context, MovieClip* mc)
+ 	// ng_attachMovie gives them a STANDALONE display_obj that lives in no
+ 	// sprite_display_list, so this never matches them (e.g. Tetris board cells).
+ 	for (MovieClip* anc = mc->parent; anc != NULL && anc != &root_movieclip; anc = anc->parent) {
+-		DisplayObject* ad = (DisplayObject*)anc->display_obj;
++		DisplayObject* ad = (DisplayObject*)(anc->display_obj != NULL ? anc->display_obj : anc->loaded_dl_shell);
+ 		if (ad == NULL || ad->sprite_display_list == NULL) continue;
+ 		uintptr_t alo = (uintptr_t)ad->sprite_display_list;
+ 		uintptr_t ahi = alo + (uintptr_t)ad->sprite_dl_capacity * sizeof(DisplayObject);
+diff --git a/SWFModernRuntime/src/rendering/render_webgpu.c b/SWFModernRuntime/src/rendering/render_webgpu.c
+index b67f2483..81b3f0e5 100644
+--- a/SWFModernRuntime/src/rendering/render_webgpu.c
++++ b/SWFModernRuntime/src/rendering/render_webgpu.c
+@@ -2652,7 +2652,18 @@ extern u32 __attribute__((weak)) stroke_centre_data[][2];
+ // them: no snapping, the historical min-1px pass only.
+ extern u32 __attribute__((weak)) stroke_run_flags[];
+ extern unsigned char __attribute__((weak)) stroke_snap_data[];
++// The paths of the fill and stroke runs, in builds that scan (lowq_scan, hqs_*).
++extern u32 __attribute__((weak)) fill_run_count;
++extern u32 __attribute__((weak)) fill_run_data[][6];
++extern float __attribute__((weak)) path_data[][3];
++extern u32 __attribute__((weak)) stroke_path_data[][5];
+ #endif
++// What the scans read: the tables above, or their joined copy when loaded movies
++// have shapes too (scan_tables_init). NULL = this build has none.
++static u32 scan_fill_n = 0;
++static const u32 (*scan_fills)[6] = NULL;
++static const float (*scan_paths)[3] = NULL;
++static const u32 (*scan_stroke_paths)[5] = NULL;
+ 
+ static u32 hairline_run_n = 0;
+ static const u32 (*hairline_runs)[5] = NULL;
+@@ -2925,9 +2936,177 @@ static inline double stroke_noscale_axis(double v)
+ 
+ static void stroke_snap_cache_clear(void);
+ 
++#ifndef DYNAMIC_HOST
++// One movie's run tables, as the recompiler numbers them, and where its
++// vertices start in the joined vertex table.
++typedef struct {
++	const u32 (*runs)[5]; u32 run_n;
++	const u32 (*centres)[2];
++	const u32* flags;
++	const unsigned char* snap;
++	const u32 (*fills)[6]; u32 fill_n;
++	const u32 (*stroke_paths)[5];
++	const float (*paths)[3];
++	u32 vert_base;
++} ScanMovie;
++
++static size_t scan_centre_rows(const ScanMovie* m)
++{
++	size_t n = 0;
++	for (u32 i = 0; i < m->run_n; i++)
++		if ((size_t) m->runs[i][2] + m->runs[i][1] > n) n = (size_t) m->runs[i][2] + m->runs[i][1];
++	return n;
++}
++
++static size_t scan_path_rows(const ScanMovie* m)
++{
++	size_t n = 0;
++	for (u32 i = 0; i < m->fill_n; i++)
++		if ((size_t) m->fills[i][2] + m->fills[i][3] > n) n = (size_t) m->fills[i][2] + m->fills[i][3];
++	for (u32 i = 0; m->stroke_paths != NULL && i < m->run_n; i++)
++		if ((size_t) m->stroke_paths[i][0] + m->stroke_paths[i][1] > n) n = (size_t) m->stroke_paths[i][0] + m->stroke_paths[i][1];
++	return n;
++}
++
++// Joins the run tables of the root and of every linked movie, in the vertex
++// numbering of ng_buildMovieRenderTables, so that a loaded movie's shapes find
++// their paths and stroke centres as the root's do. Movies come in the order of
++// their vertices there, so the joined runs stay sorted. The tables last as long
++// as the program: a movie that is loaded twice, unloaded or replaced keeps its
++// rows. 0 = no memory; the caller then keeps the root's tables.
++static int scan_tables_join(const ScanMovie* m, int movies)
++{
++	size_t rn = 0, cn = 0, fn = 0, pn = 0;
++	for (int i = 0; i < movies; i++)
++	{
++		rn += m[i].run_n; cn += scan_centre_rows(&m[i]);
++		fn += m[i].fill_n; pn += scan_path_rows(&m[i]);
++	}
++	u32 (*runs)[5] = (u32 (*)[5]) calloc(rn + 1, sizeof(*runs));
++	u32 (*centres)[2] = (u32 (*)[2]) calloc(cn + 1, sizeof(*centres));
++	u32* flags = (u32*) calloc(rn + 1, sizeof(*flags));
++	unsigned char* snap = (unsigned char*) calloc(cn + 1, 1);
++	u32 (*fills)[6] = (u32 (*)[6]) calloc(fn + 1, sizeof(*fills));
++	u32 (*stroke_paths)[5] = (u32 (*)[5]) calloc(rn + 1, sizeof(*stroke_paths));
++	float (*paths)[3] = (float (*)[3]) calloc(pn + 1, sizeof(*paths));
++	if (!runs || !centres || !flags || !snap || !fills || !stroke_paths || !paths)
++	{
++		free(runs); free(centres); free(flags); free(snap); free(fills); free(stroke_paths); free(paths);
++		return 0;
++	}
++	size_t r = 0, c = 0, f = 0, p = 0;
++	int have_paths = 0;
++	for (int i = 0; i < movies; i++)
++	{
++		const ScanMovie* e = &m[i];
++		const size_t ec = scan_centre_rows(e), ep = scan_path_rows(e);
++		for (u32 k = 0; k < e->run_n; k++)
++		{
++			memcpy(runs[r + k], e->runs[k], sizeof(*runs));
++			runs[r + k][0] += e->vert_base;
++			runs[r + k][2] += (u32) c;
++			if (e->flags != NULL) flags[r + k] = e->flags[k];
++			if (e->stroke_paths == NULL) continue;
++			memcpy(stroke_paths[r + k], e->stroke_paths[k], sizeof(*stroke_paths));
++			stroke_paths[r + k][0] += (u32) p;
++		}
++		for (u32 k = 0; k < e->fill_n; k++)
++		{
++			memcpy(fills[f + k], e->fills[k], sizeof(*fills));
++			fills[f + k][0] += e->vert_base;
++			fills[f + k][2] += (u32) p;
++		}
++		if (ec != 0) memcpy(centres + c, e->centres, ec * sizeof(*centres));
++		if (ec != 0 && e->snap != NULL) memcpy(snap + c, e->snap, ec);
++		if (ep != 0) { memcpy(paths + p, e->paths, ep * sizeof(*paths)); have_paths = 1; }
++		r += e->run_n; c += ec; f += e->fill_n; p += ep;
++	}
++	hairline_run_n = (u32) rn;
++	hairline_runs = (const u32 (*)[5]) runs;
++	hairline_centres = (const u32 (*)[2]) centres;
++	hairline_run_flags = flags;
++	hairline_snap = snap;
++	if (have_paths)
++	{
++		scan_fill_n = (u32) fn;
++		scan_fills = (const u32 (*)[6]) fills;
++		scan_stroke_paths = (const u32 (*)[5]) stroke_paths;
++		scan_paths = (const float (*)[3]) paths;
++	}
++	else { free(fills); free(stroke_paths); free(paths); }
++	return 1;
++}
++
++// Sets hairline_runs etc. and scan_*. Without a loaded movie that has shapes
++// they are the generated tables themselves.
++extern int ng_movieRenderTablesActive(void);
++static void scan_tables_init(void)
++{
++	static int done = 0;
++	enum { SCAN_MOVIES = 32 };   // NG_MAX_RENDER_MOVIES (ng_shared.c), root included
++	ScanMovie m[SCAN_MOVIES];
++	if (done) return;
++	done = 1;
++	memset(m, 0, sizeof(m));
++	if (&stroke_run_count != NULL && stroke_run_data != NULL && stroke_centre_data != NULL)
++	{
++		m[0].run_n = stroke_run_count;
++		m[0].runs = (const u32 (*)[5]) stroke_run_data;
++		m[0].centres = (const u32 (*)[2]) stroke_centre_data;
++		m[0].flags = (&stroke_run_flags[0] != NULL) ? stroke_run_flags : NULL;
++		m[0].snap = (&stroke_snap_data[0] != NULL) ? stroke_snap_data : NULL;
++	}
++	if (&fill_run_count != NULL && fill_run_data != NULL && path_data != NULL)
++	{
++		m[0].fill_n = fill_run_count;
++		m[0].fills = (const u32 (*)[6]) fill_run_data;
++		m[0].stroke_paths = stroke_path_data != NULL ? (const u32 (*)[5]) stroke_path_data : NULL;
++		m[0].paths = (const float (*)[3]) path_data;
++	}
++	hairline_run_n = m[0].run_n;
++	hairline_runs = m[0].runs;
++	hairline_centres = m[0].centres;
++	hairline_run_flags = m[0].flags;
++	hairline_snap = m[0].snap;
++	scan_fill_n = m[0].fill_n;
++	scan_fills = m[0].fills;
++	scan_stroke_paths = m[0].stroke_paths;
++	scan_paths = m[0].paths;
++
++	if (!ng_movieRenderTablesActive()) return;
++	int n = 1;
++	for (int i = 0; n < SCAN_MOVIES; i++)
++	{
++		const MovieEntry* e = getMovieEntryAt(i);
++		if (e == NULL) break;
++		// Movie 0 is the root loading itself: it draws with the root's rows.
++		if (e->movie_id == 0 || e->movie_id >= SCAN_MOVIES) continue;
++		ScanMovie* q = &m[n];
++		q->vert_base = e->shape_vert_base;
++		if (e->stroke_run_data_ptr != NULL && e->stroke_centre_data_ptr != NULL)
++		{
++			q->run_n = (u32) e->stroke_run_count;
++			q->runs = (const u32 (*)[5]) e->stroke_run_data_ptr;
++			q->centres = (const u32 (*)[2]) e->stroke_centre_data_ptr;
++			q->flags = e->stroke_run_flags_ptr;
++			q->snap = e->stroke_snap_data_ptr;
++		}
++		if (e->fill_run_data_ptr != NULL && e->path_data_ptr != NULL)
++		{
++			q->fill_n = (u32) e->fill_run_count;
++			q->fills = (const u32 (*)[6]) e->fill_run_data_ptr;
++			q->stroke_paths = (const u32 (*)[5]) e->stroke_path_data_ptr;
++			q->paths = (const float (*)[3]) e->path_data_ptr;
++		}
++		if (q->run_n != 0 || q->fill_n != 0) n++;
++		else memset(q, 0, sizeof(*q));
++	}
++	if (n > 1) scan_tables_join(m, n);
++}
++#endif
++
+ static void hairline_init(WebGPURenderContext* ctx)
+ {
+-	hairline_run_n = 0;
+ 	stroke_snap_cache_clear();
+ 	free(hairline_xform);
+ 	hairline_xform = NULL;
+@@ -2976,21 +3155,13 @@ static void hairline_init(WebGPURenderContext* ctx)
+ 	if (ctx->stage_to_ndc)
+ 		memcpy(hairline_stage, ctx->stage_to_ndc, sizeof(hairline_stage));
+ #ifndef DYNAMIC_HOST
+-	if (&stroke_run_count == NULL || stroke_run_data == NULL || stroke_centre_data == NULL)
+-		return;
+-	if (stroke_run_count == 0)
+-		return;
+-	hairline_runs = (const u32 (*)[5]) stroke_run_data;
+-	hairline_centres = (const u32 (*)[2]) stroke_centre_data;
+-	hairline_run_flags = (&stroke_run_flags[0] != NULL) ? stroke_run_flags : NULL;
+-	hairline_snap = (&stroke_snap_data[0] != NULL) ? stroke_snap_data : NULL;
++	scan_tables_init();
+ 	{
+ 		const char* e = getenv("SWF_STROKE_SNAP");
+ 		if (e != NULL && e[0] == '0') { hairline_run_flags = NULL; hairline_snap = NULL; }
+ 		const char* fw = getenv("SWF_STROKE_FLASH_WIDTH");
+ 		hairline_flash_width = !(fw != NULL && fw[0] == '0');
+ 	}
+-	hairline_run_n = stroke_run_count;
+ #else
+ 	(void) ctx;
+ #endif
+@@ -5212,13 +5383,6 @@ const float* render_webgpu_stroke_snap(WebGPURenderContext* ctx, const StrokeSna
+ // A fill the scan cannot take (open outline, far-off or singular placement,
+ // dynamic region full) keeps its triangles. Kill switch SWF_LOWQ_SCAN=0.
+ // ---------------------------------------------------------------------------
+-#ifndef DYNAMIC_HOST
+-extern u32 __attribute__((weak)) fill_run_count;
+-extern u32 __attribute__((weak)) fill_run_data[][6];
+-extern float __attribute__((weak)) path_data[][3];
+-extern u32 __attribute__((weak)) stroke_path_data[][5];
+-#endif
+-
+ #define LQS_PI 3.14159265358979323846
+ typedef struct { int r, x, w; } LowqCross;
+ typedef struct { int x0, y0, x1, y1, lost; } LowqSpan;   // lost: 255 - the pixel's level (lowq_scan_advanced), else 0
+@@ -6257,18 +6421,18 @@ static void lowq_scan_restage(WebGPURenderContext* ctx, size_t offset, size_t* s
+                               size_t* num_verts, u32 transform_id)
+ {
+ #ifndef DYNAMIC_HOST
+-	if (!lowq_scan_on() || &fill_run_count == NULL || fill_run_data == NULL || path_data == NULL) return;
++	if (!lowq_scan_on() || scan_fills == NULL) return;
+ 	const size_t nv = *num_verts, end = offset + nv;
+-	u32 f0 = 0, hi = fill_run_count;
++	u32 f0 = 0, hi = scan_fill_n;
+ 	while (f0 < hi)
+ 	{
+ 		const u32 mid = f0 + (hi - f0) / 2;
+-		if (fill_run_data[mid][0] < offset) f0 = mid + 1;
++		if (scan_fills[mid][0] < offset) f0 = mid + 1;
+ 		else hi = mid;
+ 	}
+ 	u32 f1 = f0;
+-	while (f1 < fill_run_count && fill_run_data[f1][0] + fill_run_data[f1][1] <= end) f1++;
+-	const int strokes = lowq_scan_stroke_on() && hairline_run_n != 0 && stroke_path_data != NULL;
++	while (f1 < scan_fill_n && scan_fills[f1][0] + scan_fills[f1][1] <= end) f1++;
++	const int strokes = lowq_scan_stroke_on() && hairline_run_n != 0 && scan_stroke_paths != NULL;
+ 	u32 s0 = 0, s1 = 0;
+ 	if (strokes)
+ 	{
+@@ -6302,16 +6466,16 @@ static void lowq_scan_restage(WebGPURenderContext* ctx, size_t offset, size_t* s
+ 		LowqItem e;
+ 		e.a = lqs_span_n;
+ 		int ok;
+-		if (f < f1 && (s >= s1 || fill_run_data[f][0] < hairline_runs[s][0]))
++		if (f < f1 && (s >= s1 || scan_fills[f][0] < hairline_runs[s][0]))
+ 		{
+-			const u32* d = fill_run_data[f++];
++			const u32* d = scan_fills[f++];
+ 			e.vs = d[0]; e.vn = d[1];
+-			ok = lowq_scan_fill(ctx, (const float (*)[3]) path_data + d[2], d[3], (int) (d[4] >> 16),
++			ok = lowq_scan_fill(ctx, scan_paths + d[2], d[3], (int) (d[4] >> 16),
+ 			                    d[4] & 0xFFFFu, (int) d[5], k);
+ 		}
+ 		else
+ 		{
+-			const u32* d = stroke_path_data[s];
++			const u32* d = scan_stroke_paths[s];
+ 			e.vs = hairline_runs[s][0]; e.vn = hairline_runs[s][1];
+ 			const double w_px = lowq_scan_run_width(s, k, scale);
+ 			int W = ((int) floor(4.0 * w_px + 0.5) + 2) / 4;
+@@ -6319,7 +6483,7 @@ static void lowq_scan_restage(WebGPURenderContext* ctx, size_t offset, size_t* s
+ 			union { float f; u32 u; } x, y;
+ 			x.u = d[2]; y.u = d[3];
+ 			lowq_scan_begin(ctx);
+-			ok = lqs_stroke((const float (*)[3]) path_data + d[0], d[1], x.f, y.f, W, d[4], k) && lqs_fill(1);
++			ok = lqs_stroke(scan_paths + d[0], d[1], x.f, y.f, W, d[4], k) && lqs_fill(1);
+ 			s++;
+ 		}
+ 		if (!ok) continue;
+@@ -6698,29 +6862,29 @@ int render_webgpu_lowq_draw_path(const float (*path)[3], u32 n, int nonzero, dou
+ }
+ 
+ // The same for the timeline fill or stroke run that starts at vertex `vert` of
+-// the root movie's shape table; *run_n = its vertex count. -1 = no such run.
++// the joined shape table; *run_n = its vertex count. -1 = no such run.
+ int render_webgpu_lowq_draw_run(u32 vert, u32* run_n, const double w[6], int W, int H, const int (**rects)[5])
+ {
+ #ifndef DYNAMIC_HOST
+ 	double k[7], scale;
+-	if (!lowq_scan_on() || &fill_run_count == NULL || fill_run_data == NULL || path_data == NULL) return -1;
++	if (!lowq_scan_on() || scan_fills == NULL) return -1;
+ 	lowq_draw_begin(w, W, H, k, &scale);
+ 	if (!(fabs(k[0] * k[4] - k[1] * k[3]) > 1e-12)) return -1;
+ 	int ok = 0;
+-	u32 lo = 0, hi = fill_run_count;
++	u32 lo = 0, hi = scan_fill_n;
+ 	while (lo < hi)
+ 	{
+ 		const u32 mid = lo + (hi - lo) / 2;
+-		if (fill_run_data[mid][0] < vert) lo = mid + 1;
++		if (scan_fills[mid][0] < vert) lo = mid + 1;
+ 		else hi = mid;
+ 	}
+-	if (lo < fill_run_count && fill_run_data[lo][0] == vert)
++	if (lo < scan_fill_n && scan_fills[lo][0] == vert)
+ 	{
+-		const u32* d = fill_run_data[lo];
++		const u32* d = scan_fills[lo];
+ 		*run_n = d[1];
+-		ok = lqs_path((const float (*)[3]) path_data + d[2], d[3], (int) (d[4] >> 16), d[4] & 0xFFFFu, k) && lqs_fill((int) d[5]);
++		ok = lqs_path(scan_paths + d[2], d[3], (int) (d[4] >> 16), d[4] & 0xFFFFu, k) && lqs_fill((int) d[5]);
+ 	}
+-	else if (lowq_scan_stroke_on() && hairline_run_n != 0 && stroke_path_data != NULL)
++	else if (lowq_scan_stroke_on() && hairline_run_n != 0 && scan_stroke_paths != NULL)
+ 	{
+ 		lo = 0; hi = hairline_run_n;
+ 		while (lo < hi)
+@@ -6730,11 +6894,11 @@ int render_webgpu_lowq_draw_run(u32 vert, u32* run_n, const double w[6], int W,
+ 			else hi = mid;
+ 		}
+ 		if (lo >= hairline_run_n || hairline_runs[lo][0] != vert) return -1;
+-		const u32* d = stroke_path_data[lo];
++		const u32* d = scan_stroke_paths[lo];
+ 		*run_n = hairline_runs[lo][1];
+ 		union { float f; u32 u; } x, y;
+ 		x.u = d[2]; y.u = d[3];
+-		ok = lqs_stroke((const float (*)[3]) path_data + d[0], d[1], x.f, y.f,
++		ok = lqs_stroke(scan_paths + d[0], d[1], x.f, y.f,
+ 		                lowq_draw_pen(lowq_scan_run_width(lo, k, scale)), d[4], k) && lqs_fill(1);
+ 	}
+ 	if (!ok) return -1;
+@@ -7265,19 +7429,19 @@ static void hqs_restage(WebGPURenderContext* ctx, size_t offset, size_t* num_ver
+ {
+ 	*src = offset;
+ #if !defined(DYNAMIC_HOST) && HIGH_SCAN
+-	if (&fill_run_count == NULL || fill_run_data == NULL || path_data == NULL) return;
++	if (scan_fills == NULL) return;
+ 	const size_t nv = *num_verts, end = offset + nv;
+-	u32 f0 = 0, hi = fill_run_count;
++	u32 f0 = 0, hi = scan_fill_n;
+ 	while (f0 < hi)
+ 	{
+ 		const u32 mid = f0 + (hi - f0) / 2;
+-		if (fill_run_data[mid][0] < offset) f0 = mid + 1;
++		if (scan_fills[mid][0] < offset) f0 = mid + 1;
+ 		else hi = mid;
+ 	}
+ 	u32 f1 = f0;
+-	while (f1 < fill_run_count && fill_run_data[f1][0] + fill_run_data[f1][1] <= end) f1++;
++	while (f1 < scan_fill_n && scan_fills[f1][0] + scan_fills[f1][1] <= end) f1++;
+ 	u32 s0 = 0, s1 = 0;
+-	if (hairline_run_n != 0 && stroke_path_data != NULL)
++	if (hairline_run_n != 0 && scan_stroke_paths != NULL)
+ 	{
+ 		hi = hairline_run_n;
+ 		while (s0 < hi)
+@@ -7319,22 +7483,22 @@ static void hqs_restage(WebGPURenderContext* ctx, size_t offset, size_t* num_ver
+ 		size_t vs = nv, vn = 0;
+ 		int ok = 0, over = 0;   // over = may cover earlier items
+ 		const size_t a = lqs_span_n;
+-		if (f < f1 && (s >= s1 || fill_run_data[f][0] < hairline_runs[s][0]))
++		if (f < f1 && (s >= s1 || scan_fills[f][0] < hairline_runs[s][0]))
+ 		{
+-			const u32* d = fill_run_data[f++];
++			const u32* d = scan_fills[f++];
+ 			over = m != 0 && d[4] >> 16 != layer;
+ 			layer = d[4] >> 16;
+ 			vs = d[0] - offset; vn = d[1];
+ 			hqs_begin(ctx);
+-			ok = lqs_path((const float (*)[3]) path_data + d[2], d[3], (int) (d[4] >> 16), d[4] & 0xFFFFu, k) && lqs_fill((int) d[5]);
++			ok = lqs_path(scan_paths + d[2], d[3], (int) (d[4] >> 16), d[4] & 0xFFFFu, k) && lqs_fill((int) d[5]);
+ 		}
+ 		else if (s < s1)
+ 		{
+-			const u32* d = stroke_path_data[s];
++			const u32* d = scan_stroke_paths[s];
+ 			vs = hairline_runs[s][0] - offset; vn = hairline_runs[s][1];
+ 			union { float f; u32 u; } x, y;
+ 			x.u = d[2]; y.u = d[3];
+-			ok = hqs_stroke(ctx, (const float (*)[3]) path_data + d[0], d[1], x.f, y.f, lowq_scan_run_width(s, kd, scale),
++			ok = hqs_stroke(ctx, scan_paths + d[0], d[1], x.f, y.f, lowq_scan_run_width(s, kd, scale),
+ 			                hairline_run_flags != NULL && (hairline_run_flags[s] & 1u), d[4], k);
+ 			over = 1;
+ 			s++;
+diff --git a/ruffle-tests/render_canary_tests.txt b/ruffle-tests/render_canary_tests.txt
+index 26bf9d32..3047d50c 100644
+--- a/ruffle-tests/render_canary_tests.txt
++++ b/ruffle-tests/render_canary_tests.txt
+@@ -1020,3 +1020,10 @@ avm2/graphics_draw_triangles                        # hqs_fill
+ # s32 w2-filters: column ties in a filtered object's own bitmap, LOW (render_webgpu.c g_filter_surface).
+ # tier=1
+ from_shumway/acid/acid-filter                       # exact against Flash Player 32  1 cmp
++# s33 w1-high-loaded-fills: shapes, text and a button of a loaded movie at HIGH and LOW (render_webgpu.c scan_tables_join).
++# tier=1
++import_assets/avm1_imports_avm1                     # an imported shape, HIGH       1 cmp
++regression/avm1_child_shapes_high                   # equal halves                  1 cmp
++regression/avm1_child_shapes_low                    # equal halves                  1 cmp
++regression/avm2_child_shapes_high                   # equal halves                  1 cmp
++regression/avm2_child_shapes_low                    # equal halves                  1 cmp
+diff --git a/ruffle-tests/tests/swfs/regression/README.md b/ruffle-tests/tests/swfs/regression/README.md
+index 17a8dbeb..5ec59cfe 100644
+--- a/ruffle-tests/tests/swfs/regression/README.md
++++ b/ruffle-tests/tests/swfs/regression/README.md
+@@ -341,3 +341,4 @@ arms cannot be reached any other way.
+ | `avm1_string_targets_swf6`, `_swf8` | **Which clip a string names for `setMask`, `Selection.setFocus` and `startDrag`** (s32 `w3-avm1-small`; `action.c` `resolveStringTarget`): 26 dot, slash and colon paths. A drag that starts and stops in one script moves nothing. **Goldens = FP32 LNX** (same directory, `string_targets_swf*.lnx.txt`) |
+ | `avm1_blur_edges_q1`, `_q2` | **`applyFilter` of a blur whose rim has no room in the target** (s32 `w3-avm1-small`; `avm1_filter_kernels.c` `fk_blur_in_target`): nine placements at quality 1 and 2, every pixel. The blur stays inside the target, repeats the outermost pixels and is at most half as wide and high as the target. **Goldens = FP32 LNX** (same directory, `blur_edges_q*.lnx.txt`) |
+ | `avm1_product_launch` | **`System.Product` for a product that is not installed** (s32 `w3-avm1-small`): `launch()` is false, `validate()` true. **Golden = FP32 LNX** (same directory, `launch.lnx.txt`) |
++| `avm1_child_shapes_high`, `avm1_child_shapes_low`, `avm2_child_shapes_high`, `avm2_child_shapes_low` | **The shapes of a loaded movie are drawn as the parent's are** (s33 `w1-high-loaded-fills`; `_lib/child_shapes.py`). Left half: a triangle with a hole, a disc, thick and hair strokes, a gradient, a morph, a button and static text of the parent; right half: the same in a loaded movie. The halves must be equal by pixel (`python3 _lib/child_shapes.py --halves output.actual.png` prints 0). Before, 979 to 4,828 channels differed: the child's paths were in no table the scan reads, and an AVM1 child's button was drawn twice. AVM2 LOW also compares the halves of `draw()`. **No golden picture yet:** the Flash captures are asked for |
+diff --git a/ruffle-tests/tests/swfs/regression/_lib/child_shapes.py b/ruffle-tests/tests/swfs/regression/_lib/child_shapes.py
+new file mode 100644
+index 00000000..a3b749a6
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/_lib/child_shapes.py
+@@ -0,0 +1,308 @@
++#!/usr/bin/env python3
++"""Writes regression/avm{1,2}_child_shapes_{high,low}: test.swf and child.swf.
++
++usage: python3 _lib/child_shapes.py                   writes the fixtures
++       python3 _lib/child_shapes.py --halves PNG...   compares the halves of pictures
++
++The left half of the 400 x 200 stage holds shapes of the parent, the right half the
++same shapes at the same places in a movie it loads and moves 200 px right. In Flash
++the two halves are equal by pixel. The child defines three shapes more, which it
++never places, so none of its table rows has the number of the parent's.
++
++Shapes: a triangle with a hole (even-odd), a disc of quadratics, a thick stroke with
++a curve, hairlines (one axis-aligned, at a fraction of a px), a stroke at half size, a
++gradient, a morph half way, a button, a line of static text (the font of
++lowq_avm2_text), a turned and translucent copy of the triangle.
++"""
++import math
++import struct
++import sys
++import zlib
++from pathlib import Path
++
++LIB = Path(__file__).resolve().parent
++sys.path.insert(0, str(LIB))
++import abcasm  # noqa: E402
++import avm1asm as a1  # noqa: E402
++
++DIR = LIB.parent
++W, H = 400, 200
++
++
++def tag(code, data):
++    return struct.pack('<HI', code << 6 | 63, len(data)) + data
++
++
++def nb(*v):
++    return max(1, max((x if x >= 0 else ~x).bit_length() + 1 for x in v))
++
++
++def rect(x0, x1, y0, y1):
++    n = nb(x0, x1, y0, y1)
++    b = a1.Bits().u(n, 5)
++    for v in (x0, x1, y0, y1):
++        b.s(v, n)
++    return b.bytes()
++
++
++def matrix(a, b, c, d, tx, ty):
++    def f(v):
++        return int(round(v * 65536))
++    o = a1.Bits()
++    for p, q in ((a, d), (b, c)):
++        n = nb(f(p), f(q))
++        o.u(1, 1).u(n, 5).s(f(p), n).s(f(q), n)
++    n = nb(tx, ty)
++    return o.u(n, 5).s(tx, n).s(ty, n).bytes()
++
++
++def records(paths, fill_bits, line_bits):
++    """paths: (fill1, line, [(x, y) or (cx, cy, x, y), ...]) in twips."""
++    b = a1.Bits().u(fill_bits, 4).u(line_bits, 4)
++    for fill, line, pts in paths:
++        x, y = pts[0]
++        n = nb(x, y)
++        b.u(0, 1).u(0, 1).u(1 if line_bits else 0, 1).u(1 if fill_bits else 0, 1).u(0, 1).u(1, 1)
++        b.u(n, 5).s(x, n).s(y, n)
++        if fill_bits:
++            b.u(fill, fill_bits)
++        if line_bits:
++            b.u(line, line_bits)
++        for p in pts[1:]:
++            d = []
++            px, py = x, y
++            for i in range(0, len(p), 2):
++                d += [p[i] - px, p[i + 1] - py]
++                px, py = p[i], p[i + 1]
++            n = max(2, nb(*d))
++            b.u(1, 1).u(1 if len(p) == 2 else 0, 1).u(n - 2, 4)
++            if len(p) == 2:
++                b.u(1, 1)
++            for v in d:
++                b.s(v, n)
++            x, y = px, py
++    return b.u(0, 6).bytes()
++
++
++def bounds(paths, pad=0):
++    c = [p[i:i + 2] for _, _, pts in paths for p in pts for i in range(0, len(p), 2)]
++    return rect(min(p[0] for p in c) - pad, max(p[0] for p in c) + pad,
++                min(p[1] for p in c) - pad, max(p[1] for p in c) + pad)
++
++
++def shape(cid, paths, fills=(), lines=()):
++    d = struct.pack('<H', cid) + bounds(paths, max([w for w, _ in lines] or [0]))
++    d += bytes([len(fills)]) + b''.join(fills)
++    d += bytes([len(lines)]) + b''.join(struct.pack('<H', w) + bytes(c) for w, c in lines)
++    return tag(2, d + records(paths, 1 if fills else 0, 1 if lines else 0))
++
++
++def solid(r, g, b):
++    return bytes([0, r, g, b])
++
++
++def disc(cx, cy, r, n=8):
++    k = r / math.cos(math.pi / n)
++    p = [(round(cx + r), round(cy))]
++    for i in range(n):
++        m, e = (2 * i + 1) * math.pi / n, (2 * i + 2) * math.pi / n
++        p.append((round(cx + k * math.cos(m)), round(cy + k * math.sin(m)),
++                  round(cx + r * math.cos(e)), round(cy + r * math.sin(e))))
++    p[-1] = p[-1][:2] + p[0]
++    return p
++
++
++TRIANGLE = [(1, 0, [(0, 0), (1010, 230), (310, 790), (0, 0)]),
++            (1, 0, [(300, 230), (610, 310), (390, 490), (300, 230)])]
++CURVE = [(0, 1, [(0, 0), (520, -190, 760, 330), (1070, 90)])]
++HAIR = [(0, 1, [(0, 0), (830, 0)]), (0, 1, [(0, 90), (830, 407)])]
++
++
++def morph(cid):
++    def quad(x0, y0, x1, y1, s):
++        return [(0, 0, [(x0, y0), (x1, y0 + s), (x1 - s, y1), (x0 + s, y1 - s), (x0, y0)])]
++    a, b = quad(0, 0, 500, 700, 90), quad(100, 60, 900, 480, 170)
++    fs = bytes([1, 0, 0, 130, 60, 255, 200, 90, 0, 255])
++    start = records([(1, 0, a[0][2])], 1, 0)
++    end = records([(0, 0, b[0][2])], 0, 0)
++    return tag(46, struct.pack('<H', cid) + bounds(a) + bounds(b)
++               + struct.pack('<I', len(fs) + 1 + len(start)) + fs + b'\0' + start + end)
++
++
++def font_tag():
++    src = (DIR / 'lowq_avm2_text' / 'test.swf').read_bytes()
++    body = zlib.decompress(src[8:]) if src[:3] == b'CWS' else src[8:]
++    p = (5 + 4 * (body[0] >> 3) + 7) // 8 + 4
++    while True:
++        h, = struct.unpack_from('<H', body, p)
++        p += 2
++        c, n = h >> 6, h & 63
++        if n == 63:
++            n, = struct.unpack_from('<I', body, p)
++            p += 4
++        if c == 75:
++            return body[p:p + n]
++        p += n
++
++
++def text(cid, fid, font, s, px):
++    q = 5 + font[4]
++    ng, = struct.unpack_from('<H', font, q)
++    q += 2
++    wide = font[2] & 8
++    off, = struct.unpack_from('<I' if wide else '<H', font, q + ng * (4 if wide else 2))
++    codes = struct.unpack_from('<%dH' % ng, font, q + off)
++    adv = struct.unpack_from('<%dH' % ng, font, q + off + 2 * ng + 6)
++    gi = [codes.index(ord(c)) for c in s]
++    ad = [round(adv[g] * px / 1024) for g in gi]
++    gb, ab = max(1, max(gi).bit_length()), nb(*ad)
++    d = struct.pack('<H', cid) + rect(0, sum(ad) + 40, 0, px * 30) + b'\0' + bytes([gb, ab])
++    d += bytes([0x8F]) + struct.pack('<H', fid) + b'\0\0\0' + struct.pack('<hhH', 40, px * 20, px * 20)
++    b = a1.Bits()
++    for g, a in zip(gi, ad):
++        b.u(g, gb).s(a, ab)
++    return tag(11, d + bytes([len(gi)]) + b.bytes() + b'\0')
++
++
++def place(depth, cid, m, ratio=None, alpha=None):
++    f = 6 | (16 if ratio is not None else 0) | (8 if alpha is not None else 0)
++    d = bytes([f]) + struct.pack('<HH', depth, cid) + m
++    if alpha is not None:
++        n = nb(256, alpha)
++        o = a1.Bits().u(0, 1).u(1, 1).u(n, 4)
++        for v in (256, 256, 256, alpha):
++            o.s(v, n)
++        d += o.bytes()
++    return tag(26, d + (struct.pack('<H', ratio) if ratio is not None else b''))
++
++
++def scene(first_id, decoys):
++    """The definitions and placements of one half, in frame 1."""
++    ids = iter(range(first_id, first_id + 40))
++    out = b''
++    for i in range(decoys):
++        out += shape(next(ids), [(1, 0, disc(0, 0, 300 + 90 * i))], [solid(9, 9, 9)])
++        out += shape(next(ids), [(0, 1, disc(0, 0, 500))], lines=[(140, (9, 9, 9))])
++    tri, dsc, crv, hair, grad, mor, btn, txt, fnt = (next(ids) for _ in range(9))
++    font = font_tag()
++    ramp = (bytes([0x10]) + matrix(.021, .011, -.011, .021, 560, 420)
++            + bytes([3, 0, 255, 240, 0, 120, 200, 0, 90, 255, 0, 30, 160]))
++    out += shape(tri, TRIANGLE, [solid(200, 0, 40)])
++    out += shape(dsc, [(1, 0, disc(0, 0, 547))], [solid(0, 60, 220)])
++    out += shape(crv, CURVE, lines=[(187, (0, 120, 60))])
++    out += shape(hair, HAIR, lines=[(20, (0, 0, 0))])
++    out += shape(grad, [(1, 0, [(0, 210), (560, 0), (1130, 470), (410, 830), (0, 210)])], [ramp])
++    out += morph(mor)
++    # up, over, down and hit test: the triangle, half as big
++    out += tag(7, struct.pack('<H', btn) + bytes([15]) + struct.pack('<HH', tri, 1)
++               + matrix(.5, 0, 0, .5, 7, 3) + b'\0' + b'\0')
++    out += tag(75, struct.pack('<H', fnt) + font[2:]) + text(txt, fnt, font, 'Flash dog', 21)
++    co, si = math.cos(math.radians(33)), math.sin(math.radians(33))
++    for i, (cid, m, kw) in enumerate((
++            (tri, matrix(1, 0, 0, 1, 107, 113), {}),
++            (dsc, matrix(1, 0, 0, 1, 1911, 747), {}),
++            (crv, matrix(1, 0, 0, 1, 2670, 290), {}),
++            (hair, matrix(1, 0, 0, 1, 2707, 868), {}),
++            (crv, matrix(.5, 0, 0, .5, 2707, 1530), {}),
++            (grad, matrix(1, 0, 0, 1, 133, 1213), {}),
++            (mor, matrix(1, 0, 0, 1, 1450, 1507), {'ratio': 32768}),
++            (btn, matrix(1, 0, 0, 1, 3210, 1507), {}),
++            (txt, matrix(1, 0, 0, 1, 107, 2707), {}),
++            (hair, matrix(.4, .2, -.2, .4, 3010, 2210), {}),
++            (tri, matrix(co, si, -si, co, 2907, 2310), {'alpha': 128}))):
++        out += place(i + 1, cid, m, **kw)
++    return out
++
++
++def header(version, frames, tags):
++    b = a1.stage_rect(W, H) + struct.pack('<HH', 24 << 8, frames) + tag(9, b'\xff\xff\xff') + tags
++    return b'FWS' + bytes([version]) + struct.pack('<I', len(b) + 8) + b
++
++
++def avm1(d):
++    # An mcl is not needed: the child itself says when it is there.
++    script = (a1.call_method(a1.get_var('_root'), 'createEmptyMovieClip', 'holder', 100)
++              + a1.set_member(a1.get_path('_root', 'holder'), '_x', 200)
++              + a1.call_method(a1.get_path('_root', 'holder'), 'loadMovie', 'child.swf'))
++    stop = a1.STOP + b'\0'
++    (d / 'test.swf').write_bytes(header(8, 1, scene(1, 0) + tag(12, script + stop) + tag(1, b'') + tag(0, b'')))
++    (d / 'child.swf').write_bytes(header(8, 1, scene(1, 3) + tag(12, a1.trace_str('child is there') + stop)
++                                         + tag(1, b'') + tag(0, b'')))
++
++
++def avm2(d, quality):
++    attrs = tag(69, struct.pack('<I', 8))
++    m = abcasm.Movie(version=15, base='flash.display.MovieClip', name='Test')
++    for s in ('loader', 'ticks'):
++        m.slot(s)
++    c = m.iinit
++    if quality == 'low':
++        c.get(0).op('getproperty', 'stage').push('low').op('setproperty', 'quality')
++    c.get(0).op('findpropstrict', 'flash.display.Loader').op('constructprop', 'flash.display.Loader', 0)
++    c.op('setproperty', 'loader')
++    c.get(0).push(0).op('setproperty', 'ticks')
++    c.get(0).op('getproperty', 'loader').push(200).op('setproperty', 'x')
++    c.get(0).get(0).op('getproperty', 'loader').op('callpropvoid', 'addChild', 1)
++    c.get(0).op('getproperty', 'loader').op('findpropstrict', 'flash.net.URLRequest').push('child.swf')
++    c.op('constructprop', 'flash.net.URLRequest', 1).op('callpropvoid', 'load', 1)
++    c.get(0).push('enterFrame').get(0).op('getproperty', 'tick').op('callpropvoid', 'addEventListener', 2)
++
++    t = m.method('tick', params=1)    # locals: 1 event, 2 all, 3 left, 4 right
++    t.get(0).op('getproperty', 'loader').op('getproperty', 'content').push(None).op('ifeq', 'end')
++    t.get(0).get(0).op('getproperty', 'ticks').push(1).op('add').op('setproperty', 'ticks')
++    t.get(0).op('getproperty', 'ticks').push(3).op('ifne', 'end')
++
++    def bitmap(w, reg):
++        t.op('findpropstrict', 'flash.display.BitmapData').push(w).push(H).push(False).push(0xFFFFFF)
++        t.op('constructprop', 'flash.display.BitmapData', 4).set(reg)
++
++    def new(name, *args):
++        t.op('findpropstrict', name)
++        for v in args:
++            t.push(v)
++        t.op('constructprop', name, len(args))
++    t.trace('child is there')
++    # At HIGH draw() of one shape at two places 200 px apart is not equal either
++    # (a float in the CPU rasteriser, no matter of loading): LOW alone asks.
++    if quality == 'low':
++        bitmap(W, 2)
++        t.get(2).get(0).op('callpropvoid', 'draw', 1)
++        for reg, x in ((3, 0), (4, 200)):
++            bitmap(200, reg)
++            t.get(reg).get(2)
++            new('flash.geom.Rectangle', x, 0, 200, H)
++            new('flash.geom.Point', 0, 0)
++            t.op('callpropvoid', 'copyPixels', 3)
++        t.trace('halves of draw() differ:', lambda: t.get(3).get(4).op('callproperty', 'compare', 1))
++    t.at('end').op('returnvoid')
++    tags = attrs + scene(1, 0) + tag(82, struct.pack('<I', 1) + b'\0' + m.abc())
++    tags += tag(76, struct.pack('<HH', 1, 0) + b'Test\0') + tag(1, b'') + tag(0, b'')
++    (d / 'test.swf').write_bytes(header(15, 1, tags))
++    child = abcasm.Movie(version=15, base='flash.display.MovieClip', name='Child')
++    tags = attrs + scene(1, 3) + tag(82, struct.pack('<I', 1) + b'\0' + child.abc())
++    tags += tag(76, struct.pack('<HH', 1, 0) + b'Child\0') + tag(1, b'') + tag(0, b'')
++    (d / 'child.swf').write_bytes(header(15, 1, tags))
++
++
++def halves(path):
++    """The channels in which the right half differs from the left one."""
++    from PIL import Image
++    im = Image.open(path).convert('RGB')
++    left, right = (im.crop((x, 0, x + 200, H)).tobytes() for x in (0, 200))
++    return sum(a != b for a, b in zip(left, right))
++
++
++if sys.argv[1:2] == ['--halves']:
++    counts = [halves(p) for p in sys.argv[2:]]
++    for p, n in zip(sys.argv[2:], counts):
++        print(p, n)
++    sys.exit(any(counts))
++
++for quality in ('high', 'low'):
++    for vm in (1, 2):
++        out = DIR / f'avm{vm}_child_shapes_{quality}'
++        out.mkdir(exist_ok=True)
++        if vm == 1:
++            avm1(out)
++        else:
++            avm2(out, quality)
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_child_shapes_high/child.swf b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_high/child.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..de8f0e8c23cee02558f940c980aa35a5e875239d
+GIT binary patch
+literal 6152
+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
+LT7kK-Fu?x+d(KfY
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_child_shapes_high/output.txt b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_high/output.txt
+new file mode 100644
+index 00000000..c1d4ae74
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_high/output.txt
+@@ -0,0 +1 @@
++child is there
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_child_shapes_high/test.swf b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_high/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b19cbea671595db48c9a6969cc48196b8998865
+GIT binary patch
+literal 5887
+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
+Cu=D)@
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_child_shapes_high/test.toml b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_high/test.toml
+new file mode 100644
+index 00000000..9b8da9ed
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_high/test.toml
+@@ -0,0 +1,8 @@
++num_ticks = 12
++
++[image_comparisons.output]
++tolerance = 0
++max_outliers = 0
++
++[player_options]
++with_renderer = { optional = false, quality = "high" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_child_shapes_low/child.swf b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_low/child.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..de8f0e8c23cee02558f940c980aa35a5e875239d
+GIT binary patch
+literal 6152
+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
+LT7kK-Fu?x+d(KfY
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_child_shapes_low/output.txt b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_low/output.txt
+new file mode 100644
+index 00000000..c1d4ae74
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_low/output.txt
+@@ -0,0 +1 @@
++child is there
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_child_shapes_low/test.swf b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_low/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b19cbea671595db48c9a6969cc48196b8998865
+GIT binary patch
+literal 5887
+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
+Cu=D)@
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_child_shapes_low/test.toml b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_low/test.toml
+new file mode 100644
+index 00000000..da62dccf
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_low/test.toml
+@@ -0,0 +1,8 @@
++num_ticks = 12
++
++[image_comparisons.output]
++tolerance = 0
++max_outliers = 0
++
++[player_options]
++with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_child_shapes_high/child.swf b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_high/child.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..970fa08358f240c60caa794d2c26e9f16672be13
+GIT binary patch
+literal 6438
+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
+M{5m)7y1CE)0xKno-2eap
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_child_shapes_high/output.txt b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_high/output.txt
+new file mode 100644
+index 00000000..c1d4ae74
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_high/output.txt
+@@ -0,0 +1 @@
++child is there
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_child_shapes_high/test.swf b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_high/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..9dfa0c1ce5981c07e74ce11948f4f811796c8d4e
+GIT binary patch
+literal 6319
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_child_shapes_high/test.toml b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_high/test.toml
+new file mode 100644
+index 00000000..9b8da9ed
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_high/test.toml
+@@ -0,0 +1,8 @@
++num_ticks = 12
++
++[image_comparisons.output]
++tolerance = 0
++max_outliers = 0
++
++[player_options]
++with_renderer = { optional = false, quality = "high" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_child_shapes_low/child.swf b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_low/child.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..970fa08358f240c60caa794d2c26e9f16672be13
+GIT binary patch
+literal 6438
+zcmcgxc|6qX_dlN*X0wf$$<i_*vL;EQ(PS588-ppbH1?znp}KckES18Iq9jDwE^=uR
+zQYhKl5EWS}OB6->_x5{6-QWHGUiYux>-&5CaArQA^PF>@_c_mb&gc0YmafiHs`3C~
+zAe9ZU4?qrsUvYQ<`2PL-uhJsuf`sS>7@<!LTnbKd4|`!iCX<0mv+=^xv3EH>L9q!e
+zat>%{s1_8!p>&+IPcH9Bd_DOb(CMmfZm<{WvyeUxJOmDO3|(T0LKE0h`)n)|?p;wC
+zxtw=_L4L&$+g`mVq7qw?iLJ2N>~HflV}RT{AaZ&G|2I3hhpd<&D|lefG}zne{)GZv
+zWkT+q1sCruD6S{Jt{0Cq+8b$zd1hjsYkV)R@l9osJ6ZUYmhhBj$o+{#<o^VTD6m;m
+z=29pwKjL8z2+5sm=hdo}{TbvDhFE^bp0oF{HJR8N%RV*BEj<I|o&gab1AdS$-1&)w
+z@E;@5LNOtN8~nn;jv^?{unefOYG>Xpcs8!2J5q7cp~zNphis3-a~1B+v9fwJ?>eMG
+z0*^lP-4W6P3}Eduw3q>j;17lq6!HXxG>VHF#ohGEy6FX0{$RzXlRN1|IoxhJjFo+s
+zl?{gVH((JmLI(fbi}q&8%K*C$5VaOlQB9S;AAf)}bjC-RG>ef81-4EEZ7uH-049rW
+z0aH;sV*(=CSaAC}nfpk{5HZET3zQu|ehQ;ra-$unI&a&ZD8azP_bG^K2JUxQl#L)V
+z2&Yc#zI^uJLHCHAnAO^L9^4Q!N7~}ZdlLcX32xiM1XEM6P&f_1fwkY8x$s>WjiaO5
+z;WKxS9^3yYe5N}JKvX<Fvloh<bN1~#wrcxqfG&K;q>+{cND+~06Mz5?DW{`dFz=KM
+zfD{}8yg3JqAqrxk6fCe?m;%le$HPtFWbvwacYG}VEdCz;1Ae#20}+4GSE5;j>jZJ4
+z4l#gume@cXBN9jpNNY%3QV3~3NsatFc`2osq9+z5wo*J!yg+<hoG!6U;+llG<Y7rk
+zsZ^<csU+%Ss=BnT^daeM(*KfHp2q;js#o2r)g}>ke8rot%Z+j@X2e=|S(Hv#ovOIA
+zDfRmDjOQF_%GAlHbtMZYdt=`6Qj{JeojcF1?LHON_Ou+yhyrmd*Ps;(J%I9C0ca>2
+z&t{dp?T*d`$-5=E>5q>nHIAth9uc<5AX;2qMK2u}h~8$yeC_-_Ih?dNu?v96lieS+
+zub`@*BFjnk0-1y;nws<g;3L>TsVXP9aO&k<QVABedCLg9ewmfO`&EGZ#0IGx4k^~N
+zgcR$`fGEzA*Yv9h*2G{womt>ijIGdk9#vGlZ>VSjC=)3DZgP>eZgPAOOD+MiIF0@B
+z!HC!>i&7n6p45>dYZHxiZ5t-n&$?da((ANo+)tI9dT`ZZfcKGaRf9*qWkXVz7bNW;
+zDQk5fDQkH&0PKqbNL9My<Zx7hMAt==55K)YGb!d=myzBqA^`VVa}FZF#ia>whZT68
+z+hcg0AzuYpufM=^agg@z1BC7+qX7SEi0l4kI8J~K&;-~}I>|6CQ$%uUG{B<yFJqcY
+zk=?-$xsOc_8yay>+|sp|bzG}>do0MFELr2CG!@y9U&z!p_&2!(Z=sx@l&sy_`3xjS
+zF<iU($>{!jZdLWj)a#M!kD2A1iS!Y>TT$wPL(MLnXa1evR;_ZL>g)h;UCIJ)HHa8g
+zL;L2~ETWvrDWd!26yZrdurCWB&*y<t%288I+DMRmQMLGnOPd%)O@;^Z1i0!8fM+lL
+zQicd{v&DdWPpR8l)Ka%Kp9{D=9l%@9#Bi;woO?%qdc>5vJ9NY9U|N>GIDeg5alTH%
+zg6ZVfw^rHHr>hy^-P&P)%Z-oO<`S7c!n_m40%?x-Qp!PN<*zRq%Me|o!Wy-YcBQ-2
+zf>Nh|bjG|$Y5P1Nh0LDV`?tza)9RB))wmOmR_P6Abl-hae&Lap`F`=tK2IGnK5L|e
+zJMg#cc*pgdw?j|n&0N|3Bd_MBJ$mbd@nL5CrT%VN<N2{dP%^cCygh>x+4x+M+Nlra
+z*m&F1T>8HOJ(B&we`lO)$@|dwf?0lkFGni+u-ciJ@|Mxqq#p}1GMIm8RbMtJOs}+v
+znO?~P`a(CLlN{dba}X(c0WH@HL`B=0c%p6fp#Iqn)L)j>w7DYk$OfqSroVyGlK}V<
+z#;ZR{7%xDgvjiksnoK2w5&1^}Wn>$OJ3iN|aeS@|^R!A38BI>VM%0su>eA1o)tHS`
+ztH?h9c-+IFL@^ryuCxd!jrS&1i`P}2J}1Ce+!EB7baLN{@HIDu0fl1urG;WS1xiNc
+zpmcQWwxBXZmy*F)OMU2iyt(9$bo>upt7Tt&t24fh`;nJr+!xcu=G0%v6}5L1bpu*Q
+zGsvB<V@92?GX$0GZlK~8@pQNw(IrEmU7`ZfZGF4H+xliuEOY}|$GShxy6g*$AjJt+
+zcyyqGtzVFHHKRM$yn`#!bN1|gk?)eN4Z9oJrbQ20R64Wh#ZFP&PQX`8F4A(I%M794
+z4(O@WV>*7f$8-Re+{y+w?VUy%RgI%1QCuwQ>sYL(23HuvO2CbEJvn;Om4&;CVmS0*
+zpMSB%Y}N^6?v?;eKVGTa#$3*Gxf$Ax+nuH>6K$T2vF`wZl`86vLvx%+6%cDu@3os>
+zSf}+#wa=MqQf!$WoZx5nB)MIRh27Bv+@i`{OUewQgMcf324XJLl;2$&weUx-@3`sY
+zPy1~XW!A<}vw0L~22@z+SHg}sT@G}02k^L1I+4%4UUA}cuSZC0qvkdLq^k=XDdomg
+zz_E*fWbSI5SW>zt(JmP@)@Oq`qppy8;PXP!DTMp`w9;dfM3-t*TPp8yBKoLHU$3ye
+zRoRiT1q}|?Dxpo;H-4<T9F__~8W$JzChr>&;4Y>D-mgyKc6%KaxCgsmoHF|ulNW#r
+zaKOV}eleoLPe2(%Nvl0tU8_BM6=c(AuLvt?>n?z=kD}?<FA@9iGFK>k*f4MRY99&a
+z*lo0l!i38>P$ZmkdcsFp_MWfgMQ)_>o}NZa^{m?qH&srs=GSSWN0*lR+q0?NQhQ&@
+zJ4CuUKc`#ImB2w$R6!DA-i5!b>fiKRq3tCp&+V)*u@-^UvPe(G_V+Rw(Y0fVZ(8f3
+zoi|9lHF#~4Ep-0_nhq)L_xYaXAek+Ll!CotRyNgyCd@-st38BTEsVorRH%>gtKDS!
+zDnzS15AQ_bdU$ZY-Jg4GZrW^qII!AouAE<8l4(M+=9gUI6)-(zBbOe`=hZ9^`+T)T
+zXrfT*@j44x>W=EA;cq=+-_193LfluhoXmC0#<S*M<v()uajEs5h~ySuI9)?cMuTG<
+zv@|XTu41|5n!cPvr_NMLg^nKBp>c-2@BS<xfpI-T9#d0$%)Q~l=~~%l#2HS@#xc7|
+zV;x5bZ}qJ!_)MXl_RDOM$NX&AmAtNt$M_C7e<xU!8*4QytG+n59N0Hl5Pl`zv7=uO
+ztnP@nKTu@VZlZ^k(V5lCW*1!5FWJA-Sj4^L5FJzx8mR)P&onN^g-w8JMK&CMG2KYH
+zJKQKT0{Ba&XDV9+xLXw;oq}5XY;v;U0s}}d))XE$JH2HAN~rwL{uj633ygd=dkZKJ
+zzX8rorlP`4rW~F4gx=Ov(N=*7nKxP2b?Wk08v*8`3Ixx*h3+xv?C`HHz<*RwSl<~C
+zNVqJ(oSp!d^K{ZOen&QjW7UMumTquTkqf;VdOl*XvI8jR20&&qO;fEm4IrOV5BU-Y
+zGMtJ<dDbMLlr)3h^0={-sL=lP$4@4YChl<aUnm(dRO=-~akJ<nQ+ub~OpEi4)JMjj
+z?FN8mO$G0Hs~_J|S}i~?G>FXlmG@cI9Gm<GvK0W0(Hpg_Qp?-&A9kkR8+x#!DSzbx
+zuEhZ65ih`UCtkWD0$eFND-^~KcFghyJKiM$X6ppv1+EWUVq-pO)(hvQY40-8*Wj;-
+zFK#=YaDVI+W&7}GivP)yql-2#14_0vXwic;dvt;U+f1p)Hskias>u6#`pz4mobW;q
+zhv>l2i)l(Gf-Rm^7B2q?Ro>=F%M@X#T!aB`LII}#BfvrwubGt^YfEJwe#~c0O(x*>
+zMli_J*K~n>NC12HeYPEbp5*k6f0^fIu77GkF>R|L)H4}e-2~vD#H5WRF#$?mdO?wN
+zc(|{7c(~750dS77KsK>zHZ`$o05&m}+a60FDx1hDxpSxGkHw2MP(q!nhubUtisjnR
+z^vV6vs=xRvf-w@ZB$KH*`#?qZ76Uui7Q5w7J#;u<P`2k%OrNH9uW1>($wT_sYyZu;
+z)<%KFIak;C=d&=nWqaBxMFaMAD)0@w=0d7}4<(eGAM=Sz`o}<vddy`35PWla?#B-c
+z;0q1#!}2YvZ2x8H*8p=GL$6|e`Ih040*uJ2-J({Az*V%z(mHApT@}CuMIhTe9ZNl1
+z7rcE_1};BMF-}Xr(5J!XG*B|FK~hF$+|bS*NJm~CXFv0=U6SPDF3#jQ0PXpGP?YVM
+z-6PvE1)5E6pjp1D?JWlpLl<bO^`Llv)~P?q$!JfX-nIL$78Rxn(8m6v*Jh%v&$o<E
+ztWE=wmmwD-Tq-iUc!0Ug2ZGbWDtGJ1dT3vy<-xaHU9$3cywUVlr!;l^nLot~o_|`Q
+zf-3Y8!1r&czEiWI98_2+8iPYc45p;_co{xdpBco!O-(y=7%gb1QudI}c^WE=*IyD9
+zO69O5{Iqg?vA#XdSb+a6mw(R+-{m9$P#4x``nkaiWA#_|V^L8BXy150NhwXZKRH+3
+z2OpqylZ+ToI@40hNr_as-Y$P+ZM4@l{_$3a=!*(P%W1CF%8K3c!c-d^%0aT;<L{Lb
+z9`8)V8TTu7UPVhwT}0?*M=5U06=2RN+n=g#^u4TV4bp`}kF3mnqgo3cVB_Us|NPCz
+zvQ9n&nzIA=Nk4T-w+aFA2SZJd{}S;V_HW;O?3_U*5}86GeO>8Rksw|>Clb@i8VxT!
+z*;a72Z1kBS_k7skwraGIs35WBjK->6A@X^1fc`hD@VmKWywO-l3p-D8$0xn>zYaA1
+z29&I2AQi3gdeJmWrW8OvzFJ(8zsj*5cuMQLQV$bAs>%UO9u(&-v@A^y&I6kE6ezr`
+zVF#a_0;;zItnYT(eAeA2lz#}F2peWsYCNn5-0yNe6~D`Q0j0SFD0N*c;)4-wX8~nW
+z3nW}dj@P=3Bm&K}1ZajDr7@a_=5@}U2upuyJvemjqPcHOL#ELEynLngaj)aXS9>a=
+zGFSK~U?#mz75g$AfZ~8mJM^fhX_Rx=0s$1Y3GhmvLNn&aO}>y56;^6CP?w@A&GCFX
+zsS2X(bdZlpj^K^27vMjlH@Ig3fkelgJcTD9Y8wEA_#IUW3+n_TWE6p>*KBs@KO|C+
+zgoRLI&My5cXUpb)*u~8p$=afRB`Mb;i(8=;9g+<i`x#K~UQ*_Dtpr3vG!c<Mo^Cnu
+zCV25x(AX$|)s8RotFzb%UyOL+Ic-c&J+z^Y$qNvQ(KXt8_1(EVwXO#?v%6Rrdj>sf
+z&egid{4xNOS(<TZTm7}5PAVdNH_P+6gET!LKdvY0`W;M{x5VpY%TBO_mYx<hF|{-7
+zW;*5#XFBVwY1|7m7hMQSf9T9^XF#B=Konw*Za3@HE>2e8@~AwqaGa3bVf*3yn&tPw
+zrAUCqX;lsv_XZ4?F@WMb0C7yqk`=Rx&Eq=hsri2{QL8Zx+|#)9<=p!$<$dy)Ylb*%
+z3}T7StN(nflsH0m8hsOquX54wSdpW!oO3APD!B4km{G#b)U=d?sR`mBx_k-@*K6Az
+zn%6pT5&<4AJU`AX37Lr8y`eSIytQdBMSyW)pLrL}-x+5$0HcvQCq+gNkH6gllEL98
+z>w?2mVSd|m4nDWE8r53I>;CHZM}&?y_<2NqY9*tRrLD*Y@sN#is~rvGo`j$!&jUik
+zVHZWor6AH4)xkp|MN>xTEa9YHV*kz}>q~{!o=LPq@m_HAs6*L7MF$YA6QHACIx108
+z%!%zjwn@Ih+Ijr7A8X%Jri`_s-|lTP7jB<{#~Q*SHeofSWbd=K^iAZF*F8y%=2?x=
+z9?wR@rS>VO4WOgm^T6OkSzj%cpH0-Pu1o2nBE|798Vr*#9T&|O*`vltq$A)|Ky<sb
+z40=C^Hv5ut&(Mft(-U9%`t;r_5$)@XFG&eKY<o^(bY&&woIljWIW9v>1){|g{=E^?
+z1x|H<<vpTFsM$%)`h=@H4fnqo&pJDYTp1zPc_BoeAvS|-3@Q{cOcD+oan0J!NnMLF
+zkbZcj|CC`huc6hOY87Ss@{u)~3D$!tn1MN1fF)RgHQ2xgumwBV2%Eqj9KaErz!})!
+z0vvEfy(@R%!e-b49^eUE(Hp%t_<%2L10MLHo?HL~LJ$N)2yBN?*nwKLJ7E`u10NzF
+z5_Y4OR5WTznQrKxCqfOCuQnJmc((d9Gf_`O=TGLcwdwQI=SS-QrbV#mG5%y?qWj6@
+z<mzU<e%<3n)dmXo9R~fn9R>!AXA}$;lgv=(a2a7mv)(t&W<A3d8Vj2BD)o%$Ms&80
+z5&g}^O1*cw&3esxFBqljo{KB>+?I!~cU$hZ{7-cf>L&jG|Dxs`P8(H1NfaTf3Sh<n
+z1WJ+=;vhfrusn<`_pUr57HfN&LxH#yv0Ch`7~CL8qHzL-I;M94HKmtOyN7NNgh~V)
+z^5F+h?#;{Y8w9G5iAO!oA54V{11U&-jw^!BxIejtD=H9o&VVSA{n0rL%4?nZ$t0lO
+z=1;5C!k8NbVV99kL@mpo%qrX4AoyvPg!+#^%{J#w|HUOE4}WqARW^t#BLqf45N>8<
+zWSsus7rv5PqvD8A$fE&CG2~j)?|$8XG|`{(PXu*86b}Rz6$dwD6|lLsC;%07kR-xD
+zu=fe#`SQj6LcGHRba;`xP=2_Sh49NfFg(ng?;F6|CGlf$8)AfbM@t9?(Dx5TY4j}P
+z?eg~J2S)OKaOnSI+-yfE-#ajrw~OE$wkwd&BX8Uh8OSpW2@Df83kVF^CPK&Pcshz3
+z5yKI2B1Alah$j;9BqE+n#8Zfv7+#3;zke_i5d-7|U^t8<f}#HeEJGP9;sd%?h$p-z
+zp=%$s-_Siyc)twY^S}$!^}^|T;dQ-4biG7%y$HHqMD*td3xE6skdXX38T8&VXMGMD
+M{5m)7y1CE)0xKno-2eap
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_child_shapes_low/output.txt b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_low/output.txt
+new file mode 100644
+index 00000000..c23d0610
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_low/output.txt
+@@ -0,0 +1,2 @@
++child is there
++halves of draw() differ: 0
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_child_shapes_low/test.swf b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_low/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f164f39c57d700edb63b0835d84bd7c41b627d4
+GIT binary patch
+literal 6586
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_child_shapes_low/test.toml b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_low/test.toml
+new file mode 100644
+index 00000000..da62dccf
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_low/test.toml
+@@ -0,0 +1,8 @@
++num_ticks = 12
++
++[image_comparisons.output]
++tolerance = 0
++max_outliers = 0
++
++[player_options]
++with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_parent_child_render/README.md b/ruffle-tests/tests/swfs/regression/avm2_parent_child_render/README.md
+index 683f0a86..e4879366 100644
+--- a/ruffle-tests/tests/swfs/regression/avm2_parent_child_render/README.md
++++ b/ruffle-tests/tests/swfs/regression/avm2_parent_child_render/README.md
+@@ -77,9 +77,9 @@ and not the bounding box.
+ ## Image tolerance
+ 
+ The picture is Flash Player 32's (Linux, HIGH), so the row uses `tolerance = 2` and
+-`max_outliers = 1000`. About 900 channels are off, most of them on the child's circle: the
+-fills of a loaded movie are not scanned as Flash does at HIGH. A missing child circle
+-costs far more (about 34000).
++`max_outliers = 800`. 744 channels are off, 372 on each circle: the child's fills are
++scanned as the parent's are (s33), and what is left is how a curve is stepped at HIGH. A
++missing child circle costs far more (about 34000).
+ 
+ ## Regenerate
+ 
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_parent_child_render/test.toml b/ruffle-tests/tests/swfs/regression/avm2_parent_child_render/test.toml
+index 41fc6119..98c017dd 100644
+--- a/ruffle-tests/tests/swfs/regression/avm2_parent_child_render/test.toml
++++ b/ruffle-tests/tests/swfs/regression/avm2_parent_child_render/test.toml
+@@ -1,9 +1,8 @@
+ num_frames = 6
+ 
+-# Flash Player 32's picture (Linux, HIGH, tools/flash-oracle/direct_shot.py). The child's
+-# circle is off by more than 2 levels in about 900 channels: the fills of a loaded movie
+-# are not scanned as Flash does at HIGH. A MISSING child circle costs about 34000, which
+-# is what this comparison is for.
++# Flash Player 32's picture (Linux, HIGH, tools/flash-oracle/direct_shot.py). 744 channels
++# are off by more than 2 levels, 372 on each circle. A MISSING child circle costs about
++# 34000, which is what this comparison is for; a child that is not scanned costs 914.
+ [image_comparisons.output]
+ tolerance = 2
+-max_outliers = 1000
++max_outliers = 800
+diff --git a/ruffle-tests/verify_output.py b/ruffle-tests/verify_output.py
+index 81c701df..5cb9fda2 100644
+--- a/ruffle-tests/verify_output.py
++++ b/ruffle-tests/verify_output.py
+@@ -2115,6 +2115,19 @@ def generate_image_movie_file(child_swf_name, build_dir, image_width, image_heig
+     return prefix
+ 
+ 
++# Arrays of draws.c that only some builds have: the condition SWF::finishTags
++# (SWFRecomp/src/swf.cpp) puts around each.
++_SCAN_GUARD = ("(defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1) || defined(OFFSCREEN_RENDER)"
++               " || (HIGH_SCAN + 0)")
++_LOW_GUARD = "defined(MSAA_SAMPLES) && MSAA_SAMPLES == 1"
++CHILD_ARRAY_GUARDS = {
++    "fill_run_data": _SCAN_GUARD,
++    "stroke_path_data": _SCAN_GUARD,
++    "glyph_path_index": _LOW_GUARD,
++    "glyph_path_data": _LOW_GUARD,
++}
++
++
+ def generate_child_movie_file(child_swf_name, child_recomp_dir, build_dir, swf_file_size=0, movie_id=1, string_id_offset=0, is_prelude=False, avm2_tables_symbol=None, swf_bytes=None, raw_bytes=None):
+     """Generate a self-contained C file for a child SWF movie.
+ 
+@@ -2467,7 +2480,24 @@ def generate_child_movie_file(child_swf_name, child_recomp_dir, build_dir, swf_f
+             (r'u8\s+sound_data\s*\[\s*\d+\s*\]', 'sound_data'),
+             (r'float\s+path_data\s*\[\s*\d+\s*\]\s*\[\s*3\s*\]', 'path_data'),
+             (r'u32\s+bitmap_descs\s*\[\s*\d+\s*\]\s*\[\s*4\s*\]', 'bitmap_descs'),
++            # Fill and stroke runs with their paths, and glyph outlines: what
++            # the renderer scans at LOW and at HIGH.
++            (r'u32\s+stroke_run_data\s*\[\s*\d+\s*\]\s*\[\s*5\s*\]', 'stroke_run_data'),
++            (r'u32\s+stroke_centre_data\s*\[\s*\d+\s*\]\s*\[\s*2\s*\]', 'stroke_centre_data'),
++            (r'u32\s+stroke_run_flags\s*\[\s*\d+\s*\]', 'stroke_run_flags'),
++            (r'unsigned\s+char\s+stroke_snap_data\s*\[\s*\d+\s*\]', 'stroke_snap_data'),
++            (r'u32\s+fill_run_data\s*\[\s*\d+\s*\]\s*\[\s*6\s*\]', 'fill_run_data'),
++            (r'u32\s+stroke_path_data\s*\[\s*\d+\s*\]\s*\[\s*5\s*\]', 'stroke_path_data'),
++            (r'u32\s+glyph_low_data\s*\[\s*\d+\s*\]\s*\[\s*\d+\s*\]', 'glyph_low_data'),
++            (r'u32\s+glyph_path_index\s*\[\s*\d+\s*\]\s*\[\s*2\s*\]', 'glyph_path_index'),
++            (r'float\s+glyph_path_data\s*\[\s*\d+\s*\]\s*\[\s*3\s*\]', 'glyph_path_data'),
+         ]
++        # An array with no rows still has one placeholder row, so the row counts
++        # of the run tables come from the generated counters.
++        for name in ('stroke_run_count', 'fill_run_count', 'glyph_low_count'):
++            m = re.search(rf'u32\s+{name}\s*=\s*(\d+)\s*;', draws_text)
++            if m:
++                draws_array_counts[name] = int(m.group(1))
+         for sig_re, name in draws_arrays:
+             m = re.search(rf'({sig_re}\s*=\s*\{{.*?\}};)', draws_text, re.DOTALL)
+             if m:
+@@ -2488,7 +2518,12 @@ def generate_child_movie_file(child_swf_name, child_recomp_dir, build_dir, swf_f
+                 # Rename only the first occurrence of `name` (the declaration);
+                 # don't touch any inline references inside the initializer.
+                 arr_def = re.sub(rf'\b{name}\b', f'{prefix}_{name}', arr_def, count=1)
++                guard = CHILD_ARRAY_GUARDS.get(name)
++                if guard:
++                    lines.append(f"#if {guard}")
+                 lines.append(arr_def)
++                if guard:
++                    lines.append("#endif")
+                 lines.append("")
+                 extracted_array_names.add(name)
+                 if name == 'transform_data':
+@@ -2593,6 +2628,20 @@ def generate_child_movie_file(child_swf_name, child_recomp_dir, build_dir, swf_f
+     lines.append(f"    .morph_end_vert_count = {_count('morph_end_shape_data')},")
+     lines.append(f"    .morph_end_color_data_ptr = (const float*){_tbl('morph_end_color_data')},")
+     lines.append(f"    .morph_end_color_count = {_count('morph_end_color_data')},")
++    lines.append(f"    .stroke_run_data_ptr = (const u32*){_tbl('stroke_run_data')},")
++    lines.append(f"    .stroke_run_count = {_count('stroke_run_count')},")
++    lines.append(f"    .stroke_centre_data_ptr = (const u32*){_tbl('stroke_centre_data')},")
++    lines.append(f"    .stroke_centre_count = {_count('stroke_centre_data')},")
++    lines.append(f"    .stroke_run_flags_ptr = (const u32*){_tbl('stroke_run_flags')},")
++    lines.append(f"    .stroke_snap_data_ptr = (const u8*){_tbl('stroke_snap_data')},")
++    lines.append(f"    .fill_run_count = {_count('fill_run_count')},")
++    lines.append(f"    .glyph_low_data_ptr = (const u32*){_tbl('glyph_low_data')},")
++    lines.append(f"    .glyph_low_count = {_count('glyph_low_count')},")
++    for name, guard in CHILD_ARRAY_GUARDS.items():
++        ctype = "float" if name == "glyph_path_data" else "u32"
++        lines.append(f"#if {guard}")
++        lines.append(f"    .{name}_ptr = (const {ctype}*){_tbl(name)},")
++        lines.append("#endif")
+     lines.append(f"}};")
+     lines.append("")
+ 
