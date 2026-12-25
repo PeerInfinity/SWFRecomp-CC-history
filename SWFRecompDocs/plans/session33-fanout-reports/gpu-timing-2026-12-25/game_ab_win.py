@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """game_ab_win.py <outdir> <rounds> <arm,arm> <game,...> : games on the real GPU, one arm against the other, interleaved.
 
+An arm "sw-fast" is the folder sw with &edges=fast.
+
 Pages: http://localhost:8010/demo.html?test=wasm_probes/scangames/<arm>/<game>&perfhud=1, in normal speed (not perfbench).
 Each game is started, driven into play (STEPS: seconds since Run, action, place as a part of the canvas), and
 measured in its window. Prints CPU ms per frame, the longest frames, frames delivered per second and the share of late
@@ -20,7 +22,7 @@ with sync_playwright() as p:
             for a in (arms if r % 2 == 0 else arms[::-1]):
                 S = STEPS[g]; pg = b.new_page(viewport={'width': 1000, 'height': 1000}); errs = []
                 pg.on('pageerror', lambda e: errs.append(str(e)[:160]))
-                pg.goto(f'http://localhost:8010/demo.html?test=wasm_probes/scangames/{a}/{g}&perfhud=1', wait_until='load', timeout=60000)
+                pg.goto(f'http://localhost:8010/demo.html?test=wasm_probes/scangames/{a.split("-")[0]}/{g}&perfhud=1' + ('&edges=' + a.split('-')[1] if '-' in a else ''), wait_until='load', timeout=60000)
                 if r == 0 and g == games[0] and a == arms[0]:
                     print('ADAPTER', pg.evaluate("async()=>{const a=await navigator.gpu.requestAdapter();return a?a.info.vendor+' / '+a.info.architecture:'none'}"), flush=True)
                 pg.wait_for_selector('#btn-run:not([disabled])', timeout=120000); pg.click('#btn-run'); pg.evaluate(ACC); pg.bring_to_front()

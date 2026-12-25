@@ -65,6 +65,7 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 58 | w5-version-edges | `3f66c6930`, `2d8a37495` | none | three new rows pass (`avm{1,2}_root_edges_*`, exact); no other flips | edges by the version of the ROOT movie. Flash's captures of every version put the border at 13, the slot had 12. 27 regression rows get the picture of the movie as the player's root (`wave-6-captures/root_goldens/`): 20 are exact. Eleven keep the wrapper's picture (`wrapper_goldens.txt`), `scene_edges_high` among them: as a root it is 500 off, limit 50. `Video-EmbedSquareTest` 87 to 30; limits lowered in 27 rows |
 | 59 | w5-text-runtime | `39b361707` | seven new rows pass | the seven, new, pass; no other flips | "Before and after" and "Prices" in its report: `avm2_text_high` 3,687 to 1,974, `acid-text-x` and `acid-text-6` nearer; farther from Flash: `acid-text-4`, `duplicate_font`, `acid-text`, `acid-textfield`, `acid-textfield-scroll`, `acid`; `away3d` 2,547 to 3,458 (golden is Ruffle's) |
 | 60 | w2-enterframe-goto, third delivery | `874af0674` | **`regression/avm1_loaded_clips_order` fail to pass**; new `avm1_load_ticks`, `avm1_loaded_goto_unloads`, `avm1_loaded_goto_from_loaded` pass, both modes | none | 244 load and goto rows in graphics, 120 in no-graphics, on the tree with 58 to 60: only the known reds `avm1_loads_avm2` and `avm1_root_place_after_loaded_movie`. `graphics/three_boxes` links in a browser build |
+| 61 | w6-edge-switch, default set to accurate (⚖ the maintainer 2026-12-25; three games timed) | `d457425b5` | none | none | browser builds hold both ways of drawing edges. On the tree with 58 to 60 "fast" equals a build without the scan in 39 of 39 text and mask pictures; graded builds draw as before. Accurate costs 28 MB more GPU memory and 61 MB more heap |
 
 **Merged by hand:** 42 and 36 both changed `morph_matrix`: neither rule fitted all pictures, "only the place of a bitmap is rounded" does (`0dfb5f230`). 41 and 45 both added a queue field `held`; the second is `wait_load` now.
 
@@ -121,6 +122,11 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
   Trace: graphics 5,356 pass / 82 ruffle_matched / 78 output_mismatch of 5,516 (5,341 of 5,497 before), no-graphics 5,354 / 82 / 80. 17 of the 19 new rows pass; the red ones are the two predicted (`avm1_loaded_clips_order`, `avm1_root_place_after_loaded_movie`).
   **Lost: `avm2/mouse_pick_loader_avm1` (3 of 42 lines) and `from_shumway/avm1movie` (3 of 13).** Both are AVM2 movies that load an AVM1 movie. A sprite now keeps the matrix table that is active when it is defined, and the start-up of an AVM1 child under an AVM2 host did not make the child's table the active one (`action.c`, the boot of `Avm1UnderAvm2Child`). Fixed by `68ca0b420` (landing 55); both rows pass again in both modes.
   Pictures: 832 pass / 41 fail / 9 ignored of 882 (815 / 44 / 9 of 868). Fail to pass: both `edittext_placed_cxform`, `avm1_morph_shapes_high`. None lost.
+
+- #11: graphics (full, images) 51851584261 and no-graphics (full) 51851593952, both on `0d31a7b94`: landings 53 to 57 (results `762396f14`, `f06c8488e`; baselines `f706dd8b9`, `c1fa19022`). **Ledger-exact, 0 regressions in either mode.** The job "WASM link-smoke" is green in both.
+  Trace: graphics 5,377 pass / 81 ruffle_matched / 77 output_mismatch of 5,535 (5,356 of 5,516 before), no-graphics 5,375 / 81 / 79. `avm2/mouse_pick_loader_avm1` and `from_shumway/avm1movie`, lost in #10, pass again; all 19 new rows pass.
+  Pictures: 844 pass / 41 fail / 9 ignored of 894 (832 / 41 / 9 of 882). The twelve new ones pass, none lost.
+- #12: running since 14:36 PT on `e9ecbed1f`: 51858307825 and 51858310602, landings 58 to 61.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 
