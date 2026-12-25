@@ -1,0 +1,1162 @@
+diff --git a/SWFModernRuntime/src/rendering/render_webgpu.c b/SWFModernRuntime/src/rendering/render_webgpu.c
+index 36cc5417..8b99eedb 100644
+--- a/SWFModernRuntime/src/rendering/render_webgpu.c
++++ b/SWFModernRuntime/src/rendering/render_webgpu.c
+@@ -591,6 +591,53 @@ static void rp_copy(WGPUCommandEncoder e, const WGPUTexelCopyTextureInfo* from,
+ #define HQS_VS "  if (out.v_style_type == 0x01u) { out.v_args = unpack4x8unorm(in.style.y); out.v_style_type = 0u; }\n" \
+ "  out.v_cxform_id = cxform_id | (((in.style.x >> 20u) & 0xFFFu) << 16u) | ((in.style.x & 0x80000u) << 9u);\n"
+ #define HQS_CXFORM_ID "(in.v_cxform_id & 0xFFFFu)"
++// Bands (style bits 0x80000 and 0x20000; hqs_band): one quad for many pixel rows
++// of a shape. The shader counts the sub-pixels itself, from the span ends of the
++// 4 sub-rows. These lie in the vertex buffer (hqd), behind the vertices:
++//   header  x = the style word y of the paint
++//           y = slots a row | bit 31: a slot table follows
++//           z = width | height << 16, px
++//           w = left edge in the spans' unit | (from here to the rows) << 17
++//   table   per slot: 0, R, G, B
++//   rows    per pixel row and slot: left | right << 16 of sub-rows 0 to 3
++// style.y of the 6 vertices = the header's place; bits 0x2000 and 0x4000 = the
++// right and lower corners.
++#define HQS_BUFFER_USAGE WGPUBufferUsage_Storage
++#define HQS_BINDINGS 1
++#define HQS_DATA "@group(0) @binding(5) var<storage, read> hqd: array<vec4u>;\n"
++#define HQS_FS_DATA HQS_DATA
++#define HQS_IO "  @location(7) @interpolate(flat) v_band: vec4i,\n"
++#define HQS_STYLE_Y "hq_sy"
++#define HQS_VS_HEAD "  let hq_is_band = (in.style.x & 0xA0000u) == 0xA0000u;\n" \
++"  var hq_sy = in.style.y;\n" \
++"  if (hq_is_band) { hq_sy = hqd[in.style.y].x; }\n"
++#define HQS_VS_BAND "  out.v_band = vec4i(0);\n" \
++"  if (hq_is_band) {\n" \
++"    let h = hqd[in.style.y]; let p = out.position;\n" \
++"    let c = vec2i(select(0, i32(h.z & 0xFFFFu), (in.style.x & 0x2000u) != 0u), select(0, i32(h.z >> 16u), (in.style.x & 0x4000u) != 0u));\n" \
++"    let o = vec2i(floor(vec2f((p.x / p.w * 0.5 + 0.5) * hq_wh.x, (0.5 - p.y / p.w * 0.5) * hq_wh.y) + 0.5)) - c;\n" \
++"    let k = i32(h.y & 0xFFu); let at = i32(in.style.y);\n" \
++"    out.v_band = vec4i(at + i32(h.w >> 17u) - o.y * k, i32(h.w & 0x1FFFFu) - 4 * o.x, i32(h.y & 0x7FFFFFFFu), select(0, at + 1, (h.y >> 31u) != 0u));\n" \
++"  }\n"
++#define HQS_FS_BAND "  var hq_cov = (in.v_cxform_id >> 16u) & 0x7FFu;\n" \
++"  var hq_flat = in.v_args;\n" \
++"  if (in.v_band.z != 0) {\n" \
++"    let px = vec2i(floor(in.position.xy)); let x = 4 * px.x + in.v_band.y;\n" \
++"    let k = in.v_band.z; let row = in.v_band.x + px.y * k;\n" \
++"    var all = 0u; var sum = vec3u(0u);\n" \
++"    for (var s = 0; s < k; s++) {\n" \
++"      let r = hqd[row + s];\n" \
++"      let c = clamp(vec4i(r >> vec4u(16u)) - x, vec4i(0), vec4i(4)) - clamp(vec4i(r & vec4u(0xFFFFu)) - x, vec4i(0), vec4i(4));\n" \
++"      let n = u32(c.x + c.y + c.z + c.w);\n" \
++"      if (n == 0u) { continue; }\n" \
++"      all += n;\n" \
++"      if (in.v_band.w != 0) { sum += n * hqd[in.v_band.w + s].yzw; }\n" \
++"    }\n" \
++"    if (all == 0u) { discard; }\n" \
++"    if (in.v_band.w != 0) { let m = sum / max(all, 1u); hq_flat = unpack4x8unorm(m.x | (m.y << 8u) | (m.z << 16u) | 0xFF000000u); }\n" \
++"    hq_cov = select(all * 64u, hq_cov, all >= 16u);\n" \
++"  }\n"
++#define HQS_FS_SOLID "hq_flat"
+ // Flash cuts the average of paint and ground to a whole level; the blend unit cuts
+ // neither, and rounds. So the alpha goes up to a whole level, and the paint's share
+ // is what is missing over the colour of the stage (stage matrix [2].z, RGB8;
+@@ -598,7 +645,7 @@ static void rp_copy(WGPUCommandEncoder e, const WGPUTexelCopyTextureInfo* from,
+ // Style bit 31 = the target is a transparent layer: there both are cut.
+ // A dynamic bitmap (pools 8 and up) is premultiplied: all of it is scaled.
+ #define HQS_FS_STAGE "@group(1) @binding(0) var<uniform> hq_stage: mat4x4f;\n"
+-#define HQS_FS "  let hq_cov = (in.v_cxform_id >> 16u) & 0x7FFu;\n" \
++#define HQS_FS \
+ "  if (hq_cov != 0u && color.a > 0.0) {\n" \
+ "    let cov = f32(hq_cov) / 1024.0;\n" \
+ "    if ((in.v_style_type & 0xF0u) == 0x40u && (in.v_style_id >> 16u) >= 8u) { return color * cov; }\n" \
+@@ -615,6 +662,16 @@ static void rp_copy(WGPUCommandEncoder e, const WGPUTexelCopyTextureInfo* from,
+ #define HQS_VS "  out.v_cxform_id = cxform_id;\n"
+ #define HQS_CXFORM_ID "in.v_cxform_id"
+ #define HQS_FS ""
++#define HQS_DATA ""
++#define HQS_BUFFER_USAGE 0
++#define HQS_BINDINGS 0
++#define HQS_FS_DATA ""
++#define HQS_IO ""
++#define HQS_STYLE_Y "in.style.y"
++#define HQS_VS_HEAD ""
++#define HQS_VS_BAND ""
++#define HQS_FS_BAND ""
++#define HQS_FS_SOLID "in.v_args"
+ #define HQS_FS_STAGE ""
+ #endif
+ // Masks at HIGH (hqm_*): the open mask's coverage, 0 to 16 per pixel; a 1 x 1
+@@ -1028,6 +1085,7 @@ static const char* vertex_wgsl =
+ // movie and so is generally LARGER. Tiling on `padded` is what left transparent
+ // gaps in from_shumway/acid/acid-bitmap-fill.
+ "@group(0) @binding(3) var<storage, read> bitmap_sizes: array<vec4u>;\n"
++HQS_DATA
+ "\n"
+ "struct StageTransform { matrix: mat4x4f };\n"
+ "@group(1) @binding(0) var<uniform> stage_transform: StageTransform;\n"
+@@ -1048,6 +1106,7 @@ static const char* vertex_wgsl =
+ "  @location(4) @interpolate(flat) v_mip_step: vec4i,\n"
+ "  @location(5) @interpolate(flat) v_mip_base: vec4i,\n"
+ "  @location(6) @interpolate(flat) v_mip_size: vec2u,\n"
++HQS_IO
+ "};\n"
+ "\n"
+ BITMAP_MIP_SNAP_FN
+@@ -1060,10 +1119,11 @@ GRAD_WALK_VS_FN
+ "  let cxform_id = instance_id >> 16u;\n"
+ "  let transform = transforms[transform_id];\n"
+ "  var pos = vec4f(in.position, 0.0, 1.0);\n"
++HQS_VS_HEAD
+ "  let spread_mode = (in.style.x >> 8u) & 0x3u;\n"
+ "  out.v_style_type = in.style.x & 0xFFu;\n"
+-"  out.v_style_id = in.style.y & 0xFFFFu;\n"
+-"  let style_upper = (in.style.y >> 16u) & 0xFFFFu;\n"
++"  out.v_style_id = " HQS_STYLE_Y " & 0xFFFFu;\n"
++"  let style_upper = (" HQS_STYLE_Y " >> 16u) & 0xFFFFu;\n"
+ LOWQ_VS_POSITION
+ "  if (out.v_style_type == 0x00u) {\n"
+ "    out.v_args = colors[out.v_style_id];\n"
+@@ -1118,6 +1178,7 @@ BITMAP_OBJ_VS
+ "    out.v_args = vec4f(0.0);\n"
+ "  }\n"
+ HQS_VS
++HQS_VS_BAND
+ "  return out;\n"
+ "}\n";
+ 
+@@ -1165,6 +1226,7 @@ HQS_VS
+ static const char* fragment_wgsl =
+ HQM_WGSL("3")
+ "@group(0) @binding(4) var<storage, read> cxforms: array<vec4f>;\n"
++HQS_FS_DATA
+ HQS_FS_STAGE
+ "\n"
+ "@group(2) @binding(0) var gradient_tex: texture_2d<f32>;\n"
+@@ -1205,6 +1267,7 @@ HQS_FS_STAGE
+ "  @location(4) @interpolate(flat) v_mip_step: vec4i,\n"
+ "  @location(5) @interpolate(flat) v_mip_base: vec4i,\n"
+ "  @location(6) @interpolate(flat) v_mip_size: vec2u,\n"
++HQS_IO
+ "};\n"
+ "\n"
+ GRADIENT_INDEX_FNS
+@@ -1398,10 +1461,11 @@ BITMAP_MIP_FNS
+ // Low byte = SWF fill type; bit 8 = clamp-to-content flag (bitmap fills only).
+ "  let ftype = in.v_style_type & 0xFFu;\n"
+ "  var color: vec4f;\n"
++HQS_FS_BAND
+ BITMAP_OBJ_FS
+ BITMAP_MIP_FS
+ "  if (ftype == 0x00u) {\n"
+-"    color = in.v_args;\n"
++"    color = " HQS_FS_SOLID ";\n"
+ "  } else if (ftype == 0x10u) {\n"
+ "    if (in.v_mip_size.y == 1u) { color = sample_gradient(walk_t(in.v_mip_step, vec2i(floor(in.position.xy)), in.v_args.w), i32(in.v_style_id)); }\n"
+ "    else { color = sample_gradient(linear_t(in.v_args), i32(in.v_style_id)); }\n"
+@@ -3662,8 +3726,8 @@ static void create_buffers_and_upload(WebGPURenderContext* ctx)
+ 	// blanked every field below it). Cost: the dynamic vertex staging mirror and
+ 	// its GPU region grow 0.5 MB -> 4 MB, the colour region 16 KB -> 64 KB.
+ 	#define MAX_DYNAMIC_RECTS 4096      // max color slots for dynamic rendering
+-	// The HIGH scan (hqs_*) draws one rect per edge pixel: from_shumway/acid/
+-	// acid-shapes needs 1.1 M vertices.
++	// The HIGH scan (hqs_*) keeps the span ends of its bands here too, and where
++	// bands cannot be used it draws one rect per run of pixels.
+ #if MSAA_SAMPLES != 1 && HIGH_SCAN
+ 	#define MAX_DYNAMIC_VERTICES 2097152
+ #else
+@@ -3680,7 +3744,7 @@ static void create_buffers_and_upload(WebGPURenderContext* ctx)
+ 		up_diff = getenv("SWF_PARTIAL_UPLOAD") != NULL && getenv("SWF_PARTIAL_UPLOAD")[0] == '1';
+ #endif
+ 		ctx->vertex_buffer = create_buffer(ctx->device, ctx->queue,
+-			WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst,
++			WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst | HQS_BUFFER_USAGE,
+ 			NULL, total_size, "vertex_buffer");
+ 		if (ctx->shape_data && ctx->shape_data_size > 0)
+ 			wgpuQueueWriteBuffer(ctx->queue, ctx->vertex_buffer, 0,
+@@ -4106,7 +4170,7 @@ static void create_pipelines(WebGPURenderContext* ctx)
+ 	// --- Bind group layouts ---
+ 
+ 	// Group 0: storage buffers (vertex + fragment)
+-	WGPUBindGroupLayoutEntry bg0_entries[5] = {0};
++	WGPUBindGroupLayoutEntry bg0_entries[5 + HQS_BINDINGS] = {0};
+ 	for (int i = 0; i < 4; i++)
+ 	{
+ 		bg0_entries[i].binding = i;
+@@ -4117,10 +4181,16 @@ static void create_pipelines(WebGPURenderContext* ctx)
+ 	bg0_entries[4].binding = 4;
+ 	bg0_entries[4].visibility = WGPUShaderStage_Fragment;
+ 	bg0_entries[4].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
++#if HQS_BINDINGS
++	// The bands of the HIGH scan (HQS_FS_BAND).
++	bg0_entries[5].binding = 5;
++	bg0_entries[5].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
++	bg0_entries[5].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
++#endif
+ 
+ 	WGPUBindGroupLayoutDescriptor bg0_desc = {0};
+ 	bg0_desc.label = WGPU_LABEL("storage_bgl");
+-	bg0_desc.entryCount = 5;
++	bg0_desc.entryCount = 5 + HQS_BINDINGS;
+ 	bg0_desc.entries = bg0_entries;
+ 	ctx->vertex_storage_bgl = wgpuDeviceCreateBindGroupLayout(ctx->device, &bg0_desc);
+ 
+@@ -4625,7 +4695,7 @@ static void rebuild_fragment_sampler_bg(WebGPURenderContext* ctx)
+ static void create_bind_groups(WebGPURenderContext* ctx)
+ {
+ 	// --- Group 0: storage buffers ---
+-	WGPUBindGroupEntry bg0_entries[5] = {0};
++	WGPUBindGroupEntry bg0_entries[5 + HQS_BINDINGS] = {0};
+ 	bg0_entries[0].binding = 0;
+ 	bg0_entries[0].buffer = ctx->xform_buffer;
+ 	bg0_entries[0].size = wgpuBufferGetSize(ctx->xform_buffer);
+@@ -4641,11 +4711,16 @@ static void create_bind_groups(WebGPURenderContext* ctx)
+ 	bg0_entries[4].binding = 4;
+ 	bg0_entries[4].buffer = ctx->cxform_buffer;
+ 	bg0_entries[4].size = wgpuBufferGetSize(ctx->cxform_buffer);
++#if HQS_BINDINGS
++	bg0_entries[5].binding = 5;
++	bg0_entries[5].buffer = ctx->vertex_buffer;
++	bg0_entries[5].size = wgpuBufferGetSize(ctx->vertex_buffer);
++#endif
+ 
+ 	WGPUBindGroupDescriptor bg0_desc = {0};
+ 	bg0_desc.label = WGPU_LABEL("storage_bg");
+ 	bg0_desc.layout = ctx->vertex_storage_bgl;
+-	bg0_desc.entryCount = 5;
++	bg0_desc.entryCount = 5 + HQS_BINDINGS;
+ 	bg0_desc.entries = bg0_entries;
+ 	ctx->vertex_storage_bg = wgpuDeviceCreateBindGroup(ctx->device, &bg0_desc);
+ 
+@@ -6148,12 +6223,18 @@ static void lqs_add(int r, double x, int w)
+ 	// place_object_test (SWF 5) and morph_test1 (SWF 6) hold the same text line,
+ 	// and Flash draws 9 of its pixels differently.
+ 	extern int g_swf_version;
+-	const double f = floor(x), d = x - f;
+-	double q = (fabs(d - 0.5) < 1e-7) ? (g_swf_version > 5 && fmod(f, 2.0) == 0.0 ? f : f + 1.0) : floor(x + 0.5);
++	// In whole numbers: this runs once per edge and row.
++	if (!(x > -1.0e9)) x = -1.0e9;
++	else if (x > 1.0e9) x = 1.0e9;
++	int q = (int) x;
++	if (x < q) q--;
++	const double d = x - q;
++	if (fabs(d - 0.5) < 1e-7) q += g_swf_version > 5 ? q & 1 : 1;
++	else q += d > 0.5;
+ 	if (q < lqs_x0) q = lqs_x0;
+ 	if (q > lqs_x1) q = lqs_x1;
+ 	LowqCross* c = &lqs_cross[lqs_cross_n++];
+-	c->r = r; c->x = (int) q; c->w = w;
++	c->r = r; c->x = q; c->w = w;
+ }
+ 
+ static void lqs_line(double x0, double y0, double x1, double y1, int w)
+@@ -7844,8 +7925,10 @@ int render_webgpu_draw_scan_run(u32 vert, u32* run_n, int* layer, const double w
+ // Inside one shape every sub-pixel belongs to ONE fill or stroke, the topmost,
+ // and the colours are averaged. Blending the coverages one after another lets
+ // the background through a shared edge (the same golden: 163 channels off).
+-// hqs_compose therefore takes the spans of all items of a shape together. It
+-// emits one pixel-aligned rect per run of pixels of the same mixture:
++// The spans of all items of a shape are therefore taken together. hqs_bands
++// draws them as few pixel-aligned quads and leaves the counting to the shader.
++// What it refuses (a gradient or bitmap, translucent items that share pixels,
++// shapes wider than 16383 px) goes to hqs_compose: one rect per run of pixels of the same mixture:
+ //   - one item only: its own paint x coverage / 16;
+ //   - opaque solid items: the averaged colour itself (fill type 1);
+ //   - else one rect per item, its alpha set so that the later ones leave it
+@@ -7863,7 +7946,11 @@ int render_webgpu_draw_scan_run(u32 vert, u32* run_n, int* layer, const double w
+ // stage's, so its vertices also survive a move by whole px. That loses one
+ // detail of lqs_bent: the float ties at absolute positions.
+ // ---------------------------------------------------------------------------
+-typedef struct { size_t a, b; u32 sx, sy; float A; u8 solid, breaks; } HqsItem;   // spans [a, b)
++// The spans of an item: those of sub-row y0 + r are hqs_sub[a .. b) with
++// {a, b} = hqs_row[at + r].
++typedef struct { int x0, x1; } HqsSub;
++typedef struct { u32 a, b; } HqsRow;
++typedef struct { int y0, rows; size_t at; u32 sx, sy; float A; u8 solid, breaks; } HqsItem;
+ typedef struct { int x0, y0, x1, y1; u32 item; } HqsSpan;       // y in sub-rows
+ typedef struct { int x0, x1, y0; uint64_t pat[4]; } HqsRun;     // px
+ 
+@@ -7896,6 +7983,9 @@ static void* hqs_grow(void* p, size_t* cap, size_t need, size_t size)
+ 
+ static u32* hqs_v = NULL;              // the shape's new vertices
+ static size_t hqs_vn = 0, hqs_vcap = 0;
++static u32* hqs_r = NULL;              // and its band data, words of 4
++static size_t hqs_rn = 0, hqs_rcap = 0;
++#define HQS_BAND 0xA0000u              // style bits of a band's vertices
+ static float* hqs_cx_alpha = NULL;     // per cxform slot: alpha of an opaque colour
+ static size_t hqs_cx_cap = 0;
+ 
+@@ -7930,7 +8020,6 @@ static const float* hqs_color(const WebGPURenderContext* ctx, u32 id)
+ 	       ? (const float*) ctx->color_data + (size_t) id * 4 : NULL;
+ }
+ 
+-// Describes spans [a, b) painted with style (sx, sy).
+ static u8 hqs_grad_clear[MAX_DYNAMIC_GRADIENTS];   // dynamic gradients that are not opaque
+ 
+ static int hqs_ramp_clear(const u8* ramp)
+@@ -7952,9 +8041,93 @@ static int hqs_see_through(const WebGPURenderContext* ctx, u32 sx, u32 sy)
+ 	return known[id] == 2;
+ }
+ 
+-static HqsItem hqs_item(const WebGPURenderContext* ctx, size_t a, size_t b, u32 sx, u32 sy, u32 cxform_id, int over)
++static HqsSub* hqs_sub = NULL; static size_t hqs_sub_n = 0, hqs_sub_cap = 0;
++static HqsRow* hqs_row = NULL; static size_t hqs_row_n = 0, hqs_row_cap = 0;
++static struct { int y0, rows; size_t at; } hqs_last;   // what hqs_fill made
++
++#define HQS_GROW(p, cap, need) do { void* q_ = hqs_grow(p, &cap, need, sizeof(*p)); if (q_ == NULL) return 0; p = q_; } while (0)
++
++// Crossings -> spans, sub-row by sub-row (as lqs_fill, which makes rects of
++// them). 0 = the outline is open (or out of memory).
++static int hqs_fill(int nonzero)
++{
++	typedef struct { int x, w; } Cut;
++	static Cut* cut = NULL; static size_t cut_cap = 0;
++	static u32* end = NULL; static size_t end_cap = 0;
++	const size_t n = lqs_cross_n;
++	const LowqCross* c = lqs_cross;
++	hqs_last.y0 = hqs_last.rows = 0;
++	hqs_last.at = hqs_row_n;
++	if (lqs_fail) return 0;
++	if (n == 0) return 1;
++	int lo = c[0].r, hi = lo;
++	for (size_t i = 1; i < n; i++)
++	{
++		if (c[i].r < lo) lo = c[i].r;
++		if (c[i].r > hi) hi = c[i].r;
++	}
++	const size_t rows = (size_t) (hi - lo) + 1;
++	HQS_GROW(cut, cut_cap, n);
++	HQS_GROW(end, end_cap, rows + 1);
++	HQS_GROW(hqs_row, hqs_row_cap, hqs_row_n + rows);
++	HQS_GROW(hqs_sub, hqs_sub_cap, hqs_sub_n + n);
++	HqsRow* row = hqs_row + hqs_row_n;
++	memset(end, 0, (rows + 1) * sizeof(u32));
++	for (size_t i = 0; i < n; i++) end[c[i].r - lo + 1]++;
++	for (size_t r = 0; r < rows; r++) { end[r + 1] += end[r]; row[r].a = end[r]; }
++	// Sorted by x as they arrive; equal ones keep their order.
++	for (size_t i = 0; i < n; i++)
++	{
++		const size_t r = (size_t) (c[i].r - lo);
++		const u32 b = row[r].a;
++		const int x = c[i].x;
++		u32 j = end[r]++;
++		for (; j > b && cut[j - 1].x > x; j--) cut[j] = cut[j - 1];
++		cut[j].x = x; cut[j].w = c[i].w;
++	}
++	size_t m = hqs_sub_n;
++	int bad = 0;
++	for (size_t r = 0; r < rows; r++)
++	{
++		const size_t from = m;
++		int wind = 0, sum = 0, in = 0, x0 = 0;
++		for (u32 i = row[r].a; i < end[r]; i++)
++		{
++			sum += cut[i].w;
++			wind = nonzero ? sum : wind ^ 1;
++			const int now = wind != 0, x = cut[i].x;
++			if (now && !in) x0 = x;
++			else if (!now && in && x > x0)
++			{
++				if (m > from && hqs_sub[m - 1].x1 == x0) hqs_sub[m - 1].x1 = x;   // abutting spans are one
++				else { hqs_sub[m].x0 = x0; hqs_sub[m++].x1 = x; }
++			}
++			in = now;
++		}
++		if (!nonzero && lqs_open_x != INT_MIN)
++		{
++			// Still inside: the row is filled up to the end of the picture (lqs_fill).
++			if (in && lqs_open_x > x0)
++			{
++				if (m > from && hqs_sub[m - 1].x1 == x0) hqs_sub[m - 1].x1 = lqs_open_x;
++				else { hqs_sub[m].x0 = x0; hqs_sub[m++].x1 = lqs_open_x; }
++			}
++			in = sum = 0;
++		}
++		bad |= sum | in;
++		row[r].a = (u32) from; row[r].b = (u32) m;
++	}
++	if (bad != 0) return 0;
++	hqs_last.y0 = lo; hqs_last.rows = (int) rows;
++	hqs_row_n += rows;
++	hqs_sub_n = m;
++	return 1;
++}
++
++// Describes the spans hqs_fill has made, painted with style (sx, sy).
++static HqsItem hqs_item(const WebGPURenderContext* ctx, u32 sx, u32 sy, u32 cxform_id, int over)
+ {
+-	HqsItem e = { a, b, sx, sy, 1.0f, 0, 0 };
++	HqsItem e = { hqs_last.y0, hqs_last.rows, hqs_last.at, sx, sy, 1.0f, 0, 0 };
+ 	if ((sx & 0xFFu) == 0)
+ 	{
+ 		const float* c = hqs_color(ctx, sy & 0xFFFFu);
+@@ -8051,8 +8224,228 @@ static int hqs_span_cmp(const void* a, const void* b)
+ 	return p->item < q->item ? -1 : p->item > q->item;
+ }
+ 
+-// Composes items [0, m), whose spans are in lqs_span (sub-pixel units), and
+-// appends the rects to hqs_v. 0 = out of memory.
++// --- Bands: the usual way to paint a shape. One quad covers many pixel rows, and
++// the fragment stage counts the sub-pixels (HQS_FS_BAND). A band has a number of
++// slots, and each item as many of them as it has spans in the band's fullest
++// sub-row. Bands do not overlap, so no pixel is painted twice.
++#define HQS_SLOTS 8       // more: the band is cut in two
++#define HQS_SLOTS_MAX 16  // one pixel row of one pixel never needs more
++#define HQS_BAND_WASTE 1500   // what 6 more vertices are worth, px x (4 + slots)
++typedef struct { int x0, x1; u32 k; } HqsPx;   // a pixel row: extent in px, slots
++
++// Takes from the spans of each item what a later item covers. The items' rows
++// then point to what is left.
++static int hqs_visible(const HqsItem* it, u32 m)
++{
++	static HqsSub* cov[2] = { NULL, NULL }; static size_t cov_cap[2] = { 0, 0 };
++	int y0 = 0x7FFFFFFF, y1 = -0x7FFFFFFF;
++	for (u32 i = 0; i < m; i++)
++	{
++		if (it[i].rows == 0) continue;
++		if (it[i].y0 < y0) y0 = it[i].y0;
++		if (it[i].y0 + it[i].rows > y1) y1 = it[i].y0 + it[i].rows;
++	}
++	for (int y = y0; y < y1; y++)
++	{
++		size_t cn = 0;   // what is covered so far: cov[w][0 .. cn), sorted, apart
++		int w = 0;
++		for (u32 i = m; i-- > 0;)
++		{
++			if (y < it[i].y0 || y >= it[i].y0 + it[i].rows) continue;
++			HqsRow* row = &hqs_row[it[i].at + (size_t) (y - it[i].y0)];
++			const size_t n = row->b - row->a;
++			if (n == 0) continue;
++			if (cn != 0)
++			{
++				HQS_GROW(hqs_sub, hqs_sub_cap, hqs_sub_n + n + cn);
++				const size_t from = hqs_sub_n;
++				size_t c = 0;
++				for (u32 s = row->a; s < row->b; s++)
++				{
++					int x = hqs_sub[s].x0;
++					const int e = hqs_sub[s].x1;
++					while (c < cn && cov[w][c].x1 <= x) c++;
++					for (size_t d = c; x < e; d++)
++					{
++						const int stop = d < cn && cov[w][d].x0 < e ? cov[w][d].x0 : e;
++						if (stop > x) { hqs_sub[hqs_sub_n].x0 = x; hqs_sub[hqs_sub_n++].x1 = stop; }
++						x = d < cn && stop < e ? cov[w][d].x1 : e;
++					}
++				}
++				if (i != 0)
++				{
++					HQS_GROW(cov[w ^ 1], cov_cap[w ^ 1], n + cn);
++					HqsSub* o = cov[w ^ 1];
++					size_t on = 0, p = 0;
++					u32 s = row->a;
++					while (p < cn || s < row->b)
++					{
++						const HqsSub v = s >= row->b || (p < cn && cov[w][p].x0 <= hqs_sub[s].x0) ? cov[w][p++] : hqs_sub[s++];
++						if (on != 0 && v.x0 <= o[on - 1].x1) { if (v.x1 > o[on - 1].x1) o[on - 1].x1 = v.x1; }
++						else o[on++] = v;
++					}
++					w ^= 1; cn = on;
++				}
++				row->a = (u32) from; row->b = (u32) hqs_sub_n;
++			}
++			else if (i != 0)
++			{
++				HQS_GROW(cov[w], cov_cap[w], n);
++				memcpy(cov[w], hqs_sub + row->a, n * sizeof(HqsSub));
++				cn = n;
++			}
++		}
++	}
++	return 1;
++}
++
++// The spans of sub-row y that touch the sub-columns [x0, x1).
++static inline HqsRow hqs_cut(const HqsItem* e, int y, int x0, int x1)
++{
++	HqsRow w = { 0, 0 };
++	if (y < e->y0 || y >= e->y0 + e->rows) return w;
++	w = hqs_row[e->at + (size_t) (y - e->y0)];
++	while (w.a < w.b && hqs_sub[w.a].x1 <= x0) w.a++;
++	while (w.a < w.b && hqs_sub[w.b - 1].x0 >= x1) w.b--;
++	return w;
++}
++
++// Makes the band of the pixels [x0, x1) x [y0, y1); the spans are stored from
++// sub-column `zero`. 0 = out of memory.
++static int hqs_band(const WebGPURenderContext* ctx, const HqsItem* it, u32 m, int x0, int x1, int y0, int y1, int zero)
++{
++	u32 who[HQS_SLOTS_MAX + 1], cnt[HQS_SLOTS_MAX + 1], g = 0, k = 0;   // items with slots
++	for (u32 i = 0; i < m && k <= HQS_SLOTS_MAX; i++)
++	{
++		u32 c = 0;
++		const int a = it[i].y0 > 4 * y0 ? it[i].y0 : 4 * y0, b = it[i].y0 + it[i].rows < 4 * y1 ? it[i].y0 + it[i].rows : 4 * y1;
++		for (int y = a; y < b; y++)
++		{
++			const HqsRow w = hqs_cut(&it[i], y, 4 * x0, 4 * x1);
++			if (w.b - w.a > c) c = w.b - w.a;
++		}
++		if (c == 0) continue;
++		if (g <= HQS_SLOTS_MAX) { who[g] = i; cnt[g++] = c; }
++		k += c;
++	}
++	if (k == 0) return 1;
++	if (k > HQS_SLOTS && (x1 - x0 > 1 || y1 - y0 > 1))
++	{
++		const int xm = x0 + (x1 - x0) / 2, ym = y0 + (y1 - y0) / 2;
++		if (y1 - y0 > 8 || x1 - x0 < 2)
++			return hqs_band(ctx, it, m, x0, x1, y0, ym, zero) && hqs_band(ctx, it, m, x0, x1, ym, y1, zero);
++		return hqs_band(ctx, it, m, x0, xm, y0, y1, zero) && hqs_band(ctx, it, m, xm, x1, y0, y1, zero);
++	}
++	const int table = g > 1;   // a single item keeps its own colour, alpha included
++	const u32 step = 1 + (table ? k : 0);
++	const int h = y1 - y0;
++	const HqsItem* e = &it[who[0]];
++	HQS_GROW(hqs_r, hqs_rcap, 4 * (hqs_rn + step + (size_t) h * k));
++	u32* d = hqs_r + 4 * hqs_rn;
++	d[0] = e->sy;
++	d[1] = k | (table ? 0x80000000u : 0u);
++	d[2] = (u32) (x1 - x0) | (u32) h << 16;
++	d[3] = (u32) (4 * x0 - zero) | step << 17;
++	d += 4;
++	for (u32 j = 0; table && j < g; j++)
++	{
++		const float* rgb = hqs_color(ctx, it[who[j]].sy & 0xFFFFu);
++		for (u32 c = 0; c < cnt[j]; c++, d += 4)
++		{
++			d[0] = 0;
++			for (int p = 0; p < 3; p++) d[1 + p] = (u32) (rgb[p] * 255.0f + 0.5f);
++		}
++	}
++	if (!hqs_rect(x0, y0, x1, y1, (e->sx & 0xFFFFFu & ~0x26000u) | HQS_BAND | hqs_layer, (u32) hqs_rn)) return 0;
++	u32* v = hqs_v + (hqs_vn - 6) * 4;   // corners 0, 1, 3, 0, 3, 2
++	v[1 * 4 + 2] |= 0x2000u; v[2 * 4 + 2] |= 0x6000u; v[4 * 4 + 2] |= 0x6000u; v[5 * 4 + 2] |= 0x4000u;
++	memset(d, 0, (size_t) h * k * 16);
++	for (u32 j = 0, s = 0; j < g; s += cnt[j++])
++	{
++		const HqsItem* e = &it[who[j]];
++		const int a = e->y0 > 4 * y0 ? e->y0 : 4 * y0, z = e->y0 + e->rows < 4 * y1 ? e->y0 + e->rows : 4 * y1;
++		for (int y = a; y < z; y++)
++		{
++			const HqsRow w = hqs_cut(e, y, 4 * x0, 4 * x1);
++			u32* o = d + 4 * ((size_t) ((y - 4 * y0) >> 2) * k + s) + ((y - 4 * y0) & 3);
++			for (u32 u = w.a; u < w.b; u++, o += 4) *o = (u32) (hqs_sub[u].x0 - zero) | (u32) (hqs_sub[u].x1 - zero) << 16;
++		}
++	}
++	hqs_rn += step + (size_t) h * k;
++	return 1;
++}
++
++// Paints the items [0, m) as bands. 0 = hqs_compose has to: translucent items
++// that share pixels, or a shape too wide.
++static int hqs_bands(const WebGPURenderContext* ctx, const HqsItem* it, u32 m)
++{
++	static HqsPx* px = NULL; static size_t px_cap = 0;
++	// A gradient or bitmap over one large quad is interpolated one level apart
++	// from the rects' here and there, so those shapes keep the rects.
++	for (u32 i = 0; i < m; i++) if (!it[i].solid || (m > 1 && it[i].A <= 0.999f)) return 0;
++	int y0 = 0x7FFFFFFF, y1 = -0x7FFFFFFF, xl = 0x7FFFFFFF, xr = -0x7FFFFFFF;
++	for (u32 i = 0; i < m; i++)
++	{
++		if (it[i].rows == 0) continue;
++		if (it[i].y0 >> 2 < y0) y0 = it[i].y0 >> 2;
++		if ((it[i].y0 + it[i].rows + 3) >> 2 > y1) y1 = (it[i].y0 + it[i].rows + 3) >> 2;
++	}
++	if (y1 <= y0) return 1;
++	if (m > 1 && !hqs_visible(it, m)) return 0;
++	HQS_GROW(px, px_cap, (size_t) (y1 - y0));
++	for (int y = y0; y < y1; y++) { px[y - y0].x0 = 0x7FFFFFFF; px[y - y0].x1 = -0x7FFFFFFF; px[y - y0].k = 0; }
++	for (u32 i = 0; i < m; i++)
++	{
++		const HqsRow* w = hqs_row + it[i].at;
++		for (int r = 0; r < it[i].rows;)
++		{
++			const int y = (it[i].y0 + r) >> 2;
++			HqsPx* p = &px[y - y0];
++			u32 c = 0;
++			for (; r < it[i].rows && (it[i].y0 + r) >> 2 == y; r++)
++			{
++				if (w[r].b == w[r].a) continue;
++				const int a = hqs_sub[w[r].a].x0, b = hqs_sub[w[r].b - 1].x1;
++				if (w[r].b - w[r].a > c) c = w[r].b - w[r].a;
++				if (a < p->x0) p->x0 = a;
++				if (b > p->x1) p->x1 = b;
++			}
++			p->k += c;
++		}
++	}
++	for (int y = 0; y < y1 - y0; y++)
++	{
++		if (px[y].k == 0) continue;
++		if (px[y].x0 < xl) xl = px[y].x0;
++		if (px[y].x1 > xr) xr = px[y].x1;
++		px[y].x0 >>= 2; px[y].x1 = (px[y].x1 + 3) >> 2;
++	}
++	xl &= ~3;
++	if (xr >= xl && xr - xl > 0xFFFF) return 0;
++	// A row joins the band above while that costs less than another quad.
++	const size_t vn = hqs_vn, rn = hqs_rn;
++	for (int a = 0; a < y1 - y0;)
++	{
++		if (px[a].k == 0) { a++; continue; }
++		int x0 = px[a].x0, x1 = px[a].x1, b = a + 1;
++		u32 k = px[a].k;
++		double used = (double) (x1 - x0) * (4 + k);
++		for (; b < y1 - y0 && px[b].k != 0; b++)
++		{
++			const int n0 = px[b].x0 < x0 ? px[b].x0 : x0, n1 = px[b].x1 > x1 ? px[b].x1 : x1;
++			const u32 nk = px[b].k > k ? px[b].k : k;
++			const double u = used + (double) (px[b].x1 - px[b].x0) * (4 + px[b].k);
++			if ((double) (n1 - n0) * (4 + nk) * (b + 1 - a) - u > HQS_BAND_WASTE) break;
++			x0 = n0; x1 = n1; k = nk; used = u;
++		}
++		if (!hqs_band(ctx, it, m, x0, x1, y0 + a, y0 + b, xl)) { hqs_vn = vn; hqs_rn = rn; return 0; }
++		a = b;
++	}
++	return 1;
++}
++
++// Composes items [0, m) into rects, one per run of equal pixels, appended to
++// hqs_v: for what hqs_bands does not take. 0 = out of memory.
+ static int hqs_compose(const WebGPURenderContext* ctx, const HqsItem* it, u32 m)
+ {
+ 	static HqsSpan* sp = NULL; static size_t sp_cap = 0;
+@@ -8064,21 +8457,44 @@ static int hqs_compose(const WebGPURenderContext* ctx, const HqsItem* it, u32 m)
+ 	static HqsRun* run = NULL; static size_t run_cap = 0;
+ 	size_t n = 0;
+ 	int xl = 0x7FFFFFFF, xr = -0x7FFFFFFF;
+-	for (u32 i = 0; i < m; i++) n += it[i].b - it[i].a;
++	for (u32 i = 0; i < m; i++)
++		for (int r = 0; r < it[i].rows; r++) n += hqs_row[it[i].at + r].b - hqs_row[it[i].at + r].a;
+ 	if (n == 0) return 1;
+ 	if (m > 0xFFFE) return 0;
+-	#define HQS_GROW(p, cap, need) do { void* q_ = hqs_grow(p, &cap, need, sizeof(*p)); if (q_ == NULL) return 0; p = q_; } while (0)
+ 	HQS_GROW(sp, sp_cap, n);
+ 	HQS_GROW(act, act_cap, n);
+ 	n = 0;
+ 	for (u32 i = 0; i < m; i++)
+-		for (size_t s = it[i].a; s < it[i].b; s++)
++	{
++		// A span equal to one of the sub-row above extends that rect.
++		size_t pa = 0, pb = 0;   // act[pa .. pb): the rects of the sub-row above
++		for (int r = 0; r < it[i].rows; r++)
+ 		{
+-			const HqsSpan v = { lqs_span[s].x0, lqs_span[s].y0, lqs_span[s].x1, lqs_span[s].y1, i };
+-			if (v.x0 < xl) xl = v.x0;
+-			if (v.x1 > xr) xr = v.x1;
+-			sp[n++] = v;
++			const HqsRow w = hqs_row[it[i].at + r];
++			const int y = it[i].y0 + r;
++			size_t p = pa, nb = 0;
++			static u32* cur = NULL; static size_t cur_cap = 0;
++			HQS_GROW(cur, cur_cap, w.b - w.a + 1);
++			for (u32 s = w.a; s < w.b; s++)
++			{
++				const HqsSub* u = &hqs_sub[s];
++				while (p < pb && sp[act[p]].x0 < u->x0) p++;
++				if (p < pb && sp[act[p]].x0 == u->x0 && sp[act[p]].x1 == u->x1)
++				{
++					sp[act[p]].y1 = y + 1;
++					cur[nb++] = act[p];
++					continue;
++				}
++				const HqsSpan v = { u->x0, y, u->x1, y + 1, i };
++				if (v.x0 < xl) xl = v.x0;
++				if (v.x1 > xr) xr = v.x1;
++				cur[nb++] = (u32) n;
++				sp[n++] = v;
++			}
++			memcpy(act, cur, nb * sizeof(u32));
++			pa = 0; pb = nb;
+ 		}
++	}
+ 	xl >>= 2;
+ 	const size_t words = (size_t) ((xr >> 2) + 1 - xl) / 64 + 1;
+ 	HQS_GROW(bit, bit_cap, words);
+@@ -8171,21 +8587,19 @@ static int hqs_compose(const WebGPURenderContext* ctx, const HqsItem* it, u32 m)
+ 		na = left;
+ 	}
+ 	for (size_t i = 0; i < rn; i++) if (!hqs_paint_run(ctx, it, &run[ra + i], y)) return 0;
+-	#undef HQS_GROW
+ 	return 1;
+ }
+ 
+ #if HQM
+-static int hqm_clip(HqsItem* it, u32 m);
++static int hqm_clip(const HqsItem* it, u32 m);
+ static int hqm_is_cut(const WebGPURenderContext* ctx, size_t offset, size_t n);
+ static void hqm_bind_draw(WebGPURenderContext* ctx);
+ #endif
+ 
+ // Composes the items group by group: a translucent stroke starts a new one.
+-static int hqs_compose_all(const WebGPURenderContext* ctx, HqsItem* it, u32 m, const double k[7])
++static int hqs_compose_all(const WebGPURenderContext* ctx, const HqsItem* it, u32 m, const double k[7])
+ {
+ 	u32 a = 0;
+-	const size_t spans = lqs_span_n;
+ #if HQM
+ 	if (hqm_now != NULL && !hqm_clip(it, m)) return 0;
+ #endif
+@@ -8193,10 +8607,9 @@ static int hqs_compose_all(const WebGPURenderContext* ctx, HqsItem* it, u32 m, c
+ 	for (u32 i = 1; i <= m; i++)
+ 		if (i == m || it[i].breaks)
+ 		{
+-			if (!hqs_compose(ctx, it + a, i - a)) return 0;
++			if (!hqs_bands(ctx, it + a, i - a) && !hqs_compose(ctx, it + a, i - a)) return 0;
+ 			a = i;
+ 		}
+-	lqs_span_n = spans;
+ 	return 1;
+ }
+ 
+@@ -8235,7 +8648,7 @@ static void hqs_begin(const WebGPURenderContext* ctx)
+ }
+ 
+ // --- Cache of scanned shapes, by a hash of all that goes into the vertices.
+-typedef struct { uint64_t key[2]; u32* v; size_t n; u8 bad; } HqsKept;   // bad = not scannable
++typedef struct { uint64_t key[2]; u32* v; size_t n, rn; u8 bad; } HqsKept;   // n vertices, then rn words of band data; bad = not scannable
+ #define HQS_KEPT_SLOTS 4096
+ #define HQS_KEPT_MAX (48u << 20)   // bytes; then the cache starts again
+ static HqsKept hqs_kept[HQS_KEPT_SLOTS];
+@@ -8285,9 +8698,10 @@ static HqsKept* hqs_find(const uint64_t h[2])
+ 	return e->key[0] == h[0] && e->key[1] == h[1] ? e : NULL;
+ }
+ 
+-static void hqs_keep(const uint64_t h[2], const u32* v, size_t n, int bad)
++// Keeps hqs_v and hqs_r (n = 0: only the verdict).
++static void hqs_keep(const uint64_t h[2], size_t n, int bad)
+ {
+-	const size_t bytes = n * 16;
++	const size_t rn = n != 0 ? hqs_rn : 0, bytes = (n + rn) * 16;
+ 	if (hqs_kept_bytes + bytes > HQS_KEPT_MAX)
+ 	{
+ 		for (int i = 0; i < HQS_KEPT_SLOTS; i++) free(hqs_kept[i].v);
+@@ -8296,16 +8710,18 @@ static void hqs_keep(const uint64_t h[2], const u32* v, size_t n, int bad)
+ 		if (bytes > HQS_KEPT_MAX) return;
+ 	}
+ 	HqsKept* e = &hqs_kept[(h[0] ^ h[1]) & (HQS_KEPT_SLOTS - 1)];
+-	hqs_kept_bytes -= e->n * 16;
++	hqs_kept_bytes -= (e->n + e->rn) * 16;
+ 	free(e->v);
+ 	memset(e, 0, sizeof(*e));
+ 	if (n != 0)
+ 	{
+ 		e->v = (u32*) malloc(bytes);
+ 		if (e->v == NULL) return;
+-		memcpy(e->v, v, bytes);
++		memcpy(e->v, hqs_v, n * 16);
++		if (rn != 0) memcpy(e->v + n * 4, hqs_r, rn * 16);
+ 	}
+ 	e->n = n;
++	e->rn = rn;
+ 	e->bad = (u8) bad;
+ 	e->key[0] = h[0]; e->key[1] = h[1];
+ 	hqs_kept_bytes += bytes;
+@@ -8326,18 +8742,28 @@ static int hqs_stroke(const WebGPURenderContext* ctx, const float (*path)[3], u3
+ 	hqs_begin(ctx);
+ 	lqs_snap = W;
+ 	lqs_snap_pts = hinted;
+-	const int ok = lqs_stroke(path, n, x0, y0, pen, style & ~LQS_FULL_JOIN, k) && lqs_fill(1);
++	const int ok = lqs_stroke(path, n, x0, y0, pen, style & ~LQS_FULL_JOIN, k) && hqs_fill(1);
+ 	lqs_snap = lqs_snap_pts = 0;
+ 	return ok;
+ }
+ 
+-// Stages n vertices; 0 = no room.
+-static int hqs_stage(WebGPURenderContext* ctx, const u32* v, size_t n, size_t* offset)
++// Stages n vertices and rn words of band data; 0 = no room.
++static int hqs_stage(WebGPURenderContext* ctx, const u32* v, size_t n, const u32* r, size_t rn, size_t* offset)
+ {
+-	if (ctx->dynamic_vertex_used + n > MAX_DYNAMIC_VERTICES) return 0;
++	if (ctx->dynamic_vertex_used + n + rn > MAX_DYNAMIC_VERTICES || (rn != 0 && ctx->dyn_vtx_staging == NULL)) return 0;
+ 	const u32 base = ctx->dynamic_vertex_base + ctx->dynamic_vertex_used;
++	if (rn != 0)
++	{
++		// The place of the rows goes in first: what did not change since the last frame is not sent.
++		static u32* s = NULL; static size_t s_cap = 0;
++		HQS_GROW(s, s_cap, n * 4);
++		memcpy(s, v, n * 4 * sizeof(u32));
++		for (size_t i = 0; i < n; i++) if ((s[i * 4 + 2] & HQS_BAND) == HQS_BAND) s[i * 4 + 3] += base + (u32) n;
++		stage_dyn_verts(ctx, base + (u32) n, r, (u32) rn);
++		v = s;
++	}
+ 	if (n != 0) stage_dyn_verts(ctx, base, v, (u32) n);
+-	ctx->dynamic_vertex_used += (u32) n;
++	ctx->dynamic_vertex_used += (u32) (n + rn);
+ 	*offset = base;
+ 	return 1;
+ }
+@@ -8386,7 +8812,7 @@ static void hqs_restage(WebGPURenderContext* ctx, size_t offset, size_t* num_ver
+ 	const HqsKept* kept = hqs_find(h);
+ 	if (kept != NULL)
+ 	{
+-		if (!kept->bad && hqs_stage(ctx, kept->v, kept->n, src)) *num_verts = kept->n;
++		if (!kept->bad && hqs_stage(ctx, kept->v, kept->n, kept->v + kept->n * 4, kept->rn, src)) *num_verts = kept->n;
+ 		return;
+ 	}
+ 	// Pieces that are not scanned come from the stroke pass's copy.
+@@ -8396,16 +8822,15 @@ static void hqs_restage(WebGPURenderContext* ctx, size_t offset, size_t* num_ver
+ 	HqsItem* q = (HqsItem*) hqs_grow(hqs_items, &hqs_item_cap, (size_t) (f1 - f0) + (s1 - s0), sizeof(HqsItem));
+ 	if (q == NULL) return;
+ 	hqs_items = q;
+-	hqs_vn = 0;
++	hqs_vn = hqs_rn = 0;
+ 	u32 m = 0, layer = 0;
+ 	int scanned = 0, done = 0;
+-	lqs_span_n = 0;
++	hqs_sub_n = hqs_row_n = 0;
+ 	size_t at = 0;   // vertices of the range dealt with
+ 	for (u32 f = f0, s = s0; !done;)
+ 	{
+ 		size_t vs = nv, vn = 0;
+ 		int ok = 0, over = 0;   // over = may cover earlier items
+-		const size_t a = lqs_span_n;
+ 		if (f < f1 && (s >= s1 || scan_fills[f][0] < hairline_runs[s][0]))
+ 		{
+ 			const u32* d = scan_fills[f++];
+@@ -8413,7 +8838,7 @@ static void hqs_restage(WebGPURenderContext* ctx, size_t offset, size_t* num_ver
+ 			layer = d[4] >> 16;
+ 			vs = d[0] - offset; vn = d[1];
+ 			hqs_begin(ctx);
+-			ok = lqs_path(scan_paths + d[2], d[3], (int) (d[4] >> 16), d[4] & 0xFFFFu, k) && lqs_fill((int) d[5]);
++			ok = lqs_path(scan_paths + d[2], d[3], (int) (d[4] >> 16), d[4] & 0xFFFFu, k) && hqs_fill((int) d[5]);
+ 		}
+ 		else if (s < s1)
+ 		{
+@@ -8450,7 +8875,7 @@ static void hqs_restage(WebGPURenderContext* ctx, size_t offset, size_t* num_ver
+ 		}
+ 		if (ok)
+ 		{
+-			hqs_items[m++] = hqs_item(ctx, a, lqs_span_n, from[vs * 4 + 2], from[vs * 4 + 3], cxform_id, over);
++			hqs_items[m++] = hqs_item(ctx, from[vs * 4 + 2], from[vs * 4 + 3], cxform_id, over);
+ 			at = vs + vn;
+ 			scanned = 1;
+ 		}
+@@ -8458,8 +8883,8 @@ static void hqs_restage(WebGPURenderContext* ctx, size_t offset, size_t* num_ver
+ 	}
+ 	ctx->dynamic_vertex_used = used;   // the copy is in hqs_v now
+ 	if (!done) return;
+-	hqs_keep(h, hqs_v, scanned ? hqs_vn : 0, !scanned);
+-	if (scanned && hqs_stage(ctx, hqs_v, hqs_vn, src)) *num_verts = hqs_vn;
++	hqs_keep(h, scanned ? hqs_vn : 0, !scanned);
++	if (scanned && hqs_stage(ctx, hqs_v, hqs_vn, hqs_r, hqs_rn, src)) *num_verts = hqs_vn;
+ #else
+ 	(void) ctx; (void) offset; (void) src; (void) num_verts; (void) transform_id; (void) cxform_id;
+ #endif
+@@ -8478,7 +8903,6 @@ static size_t hqs_path_cap = 0;
+ static int hqs_scan_path(const WebGPURenderContext* ctx, u32 i)
+ {
+ 	const HqsPath* p = &hqs_paths[i];
+-	const size_t a = lqs_span_n;
+ 	if (p->stroke)
+ 	{
+ 		if (!hqs_stroke(ctx, p->path, p->n, p->path[0][1], p->path[0][2], p->w_px, p->hinted, p->style, g_hqs.k)) return 0;
+@@ -8486,18 +8910,18 @@ static int hqs_scan_path(const WebGPURenderContext* ctx, u32 i)
+ 	else
+ 	{
+ 		hqs_begin(ctx);
+-		if (!lqs_path(p->path, p->n, -1, 0, g_hqs.k) || !lqs_fill(p->nonzero)) return 0;
++		if (!lqs_path(p->path, p->n, -1, 0, g_hqs.k) || !hqs_fill(p->nonzero)) return 0;
+ 	}
+-	hqs_items[i] = hqs_item(ctx, a, lqs_span_n, p->sx, p->sy, g_hqs.cxform_id, 1);
++	hqs_items[i] = hqs_item(ctx, p->sx, p->sy, g_hqs.cxform_id, 1);
+ 	hqs_paths[i].done = 1;
+ 	return 1;
+ }
+ 
+ static void filter_ext_note_draw(const WebGPURenderContext* ctx, size_t offset, size_t n, u32 transform_id);
+-static void hqs_draw(WebGPURenderContext* ctx, const u32* v, size_t n, u32 transform_id, u32 cxform_id)
++static void hqs_draw(WebGPURenderContext* ctx, const u32* v, size_t n, const u32* r, size_t rn, u32 transform_id, u32 cxform_id)
+ {
+ 	size_t offset = 0;
+-	if (n == 0 || !hqs_stage(ctx, v, n, &offset)) return;
++	if (n == 0 || !hqs_stage(ctx, v, n, r, rn, &offset)) return;
+ 	filter_ext_note_draw(ctx, offset, n, transform_id);   // a filter crops to what is noted
+ #if HQM
+ 	if (!hqm_is_cut(ctx, offset, n)) hqm_bind_draw(ctx);   // "advanced" text
+@@ -8517,21 +8941,22 @@ static void hqs_flush(WebGPURenderContext* ctx)
+ #endif
+ 	if (g_hqs.m == 0) return;
+ 	const u32 m = g_hqs.m;
+-	const u32* v = NULL;
+-	size_t n = 0;
++	const u32 *v = NULL, *r = NULL;
++	size_t n = 0, rn = 0;
+ 	g_hqs.m = 0;
+ 	const HqsKept* kept = hqs_find(g_hqs.h);
+-	if (kept != NULL) { v = kept->v; n = kept->n; }
++	if (kept != NULL) { v = kept->v; n = kept->n; r = v + n * 4; rn = kept->rn; }
+ 	else
+ 	{
+ 		for (u32 i = 0; i < m; i++)
+ 			if (!hqs_paths[i].done && !hqs_scan_path(ctx, i)) return;
+-		hqs_vn = 0;
++		hqs_vn = hqs_rn = 0;
+ 		if (!hqs_compose_all(ctx, hqs_items, m, g_hqs.kd)) return;
+-		hqs_keep(g_hqs.h, hqs_v, hqs_vn, 0);
++		hqs_keep(g_hqs.h, hqs_vn, 0);
+ 		v = hqs_v; n = hqs_vn;
++		r = hqs_r; rn = hqs_rn;
+ 	}
+-	hqs_draw(ctx, v, n, g_hqs.transform_id, g_hqs.cxform_id);
++	hqs_draw(ctx, v, n, r, rn, g_hqs.transform_id, g_hqs.cxform_id);
+ }
+ 
+ // Text at HIGH. A run of glyphs comes in lowq_scan_glyphs' format; the runs of one
+@@ -8551,7 +8976,76 @@ static size_t hqt_run_cap = 0;
+ static float (*hqt_points)[3] = NULL;
+ static size_t hqt_point_cap = 0;
+ 
+-// kd = the drawn affine in px. Appends the spans of the run to lqs_span, and the
++// The rows of the glyphs scanned so far, one entry each.
++typedef struct { int y0, rows; size_t at; } HqtPart;
++static HqtPart* hqt_part = NULL;
++static size_t hqt_part_n = 0, hqt_part_cap = 0;
++
++// Joins the glyphs into one item for hqs_item: a sub-pixel that two letters share
++// counts once.
++static int hqt_join(void)
++{
++	static HqsSub* s = NULL; static size_t s_cap = 0;
++	static u32* at = NULL; static size_t at_cap = 0;
++	int lo = 0x7FFFFFFF, hi = -0x7FFFFFFF;
++	hqs_last.y0 = hqs_last.rows = 0;
++	hqs_last.at = hqs_row_n;
++	for (size_t i = 0; i < hqt_part_n; i++)
++	{
++		const HqtPart* p = &hqt_part[i];
++		if (p->rows == 0) continue;
++		if (p->y0 < lo) lo = p->y0;
++		if (p->y0 + p->rows > hi) hi = p->y0 + p->rows;
++	}
++	if (hi <= lo) return 1;
++	const size_t rows = (size_t) (hi - lo);
++	HQS_GROW(at, at_cap, rows + 2);
++	memset(at, 0, (rows + 2) * sizeof(u32));
++	for (size_t i = 0; i < hqt_part_n; i++)
++		for (int r = 0; r < hqt_part[i].rows; r++)
++			at[hqt_part[i].y0 + r - lo + 2] += hqs_row[hqt_part[i].at + (size_t) r].b - hqs_row[hqt_part[i].at + (size_t) r].a;
++	for (size_t r = 1; r < rows + 2; r++) at[r] += at[r - 1];
++	const size_t n = at[rows + 1];
++	HQS_GROW(s, s_cap, n + 1);
++	HQS_GROW(hqs_row, hqs_row_cap, hqs_row_n + rows);
++	HQS_GROW(hqs_sub, hqs_sub_cap, hqs_sub_n + n);
++	// at[r + 1] = where row r's next span goes; at the end, where row r ends.
++	for (size_t i = 0; i < hqt_part_n; i++)
++		for (int r = 0; r < hqt_part[i].rows; r++)
++		{
++			const HqsRow w = hqs_row[hqt_part[i].at + (size_t) r];
++			const size_t y = (size_t) (hqt_part[i].y0 + r - lo);
++			for (u32 q = w.a; q < w.b; q++) s[at[y + 1]++] = hqs_sub[q];
++		}
++	for (size_t r = 0; r < rows; r++)
++	{
++		const size_t from = hqs_sub_n;
++		const u32 a = at[r], b = at[r + 1];
++		for (u32 i = a + 1; i < b; i++)
++		{
++			const HqsSub v = s[i];
++			u32 j = i;
++			for (; j > a && s[j - 1].x0 > v.x0; j--) s[j] = s[j - 1];
++			s[j] = v;
++		}
++		for (u32 i = a; i < b; i++)
++		{
++			if (hqs_sub_n > from && s[i].x0 <= hqs_sub[hqs_sub_n - 1].x1)
++			{
++				if (s[i].x1 > hqs_sub[hqs_sub_n - 1].x1) hqs_sub[hqs_sub_n - 1].x1 = s[i].x1;
++			}
++			else hqs_sub[hqs_sub_n++] = s[i];
++		}
++		hqs_row[hqs_row_n + r].a = (u32) from;
++		hqs_row[hqs_row_n + r].b = (u32) hqs_sub_n;
++	}
++	hqs_last.y0 = lo;
++	hqs_last.rows = (int) rows;
++	hqs_row_n += rows;
++	return 1;
++}
++
++// kd = the drawn affine in px. Appends the glyphs of the run to hqt_part, and the
+ // rects of its "advanced" glyphs to hqs_v. 0 = keep the triangles.
+ static int hqs_glyph_run(WebGPURenderContext* ctx, const float (*path)[3], u32 n, const double kd[7], u32 sx, u32 sy)
+ {
+@@ -8627,22 +9121,18 @@ static int hqs_glyph_run(WebGPURenderContext* ctx, const float (*path)[3], u32 n
+ 		lqs_glyph_px[1] = lqs_rhe(k[3] * lx + k[4] * ly) + lqs_rhe(ty);
+ 		lqs_glyph_on = 1;
+ 		lqs_glyph_units = units;
+-		const int ok = lqs_path(outline, m, -1, 0, k) && lqs_fill(1);
++		const int ok = lqs_path(outline, m, -1, 0, k) && hqs_fill(1);
+ 		lqs_glyph_on = 0;
+ 		lqs_glyph_units = NULL;
+ 		lqs_tie = 1.0 / 1024.0;
+ 		if (!ok) return 0;
++		HQS_GROW(hqt_part, hqt_part_cap, hqt_part_n + 1);
++		const HqtPart part = { hqs_last.y0, hqs_last.rows, hqs_last.at };
++		hqt_part[hqt_part_n++] = part;
+ 	}
+ 	return 1;
+ }
+ 
+-static int hqt_span_cmp(const void* a, const void* b)
+-{
+-	const LowqSpan* p = (const LowqSpan*) a;
+-	const LowqSpan* q = (const LowqSpan*) b;
+-	return p->y0 != q->y0 ? (p->y0 < q->y0 ? -1 : 1) : (p->x0 > q->x0) - (p->x0 < q->x0);
+-}
+-
+ // Paints the waiting text. 0 = it cannot be scanned (one run only: draw the soup).
+ static int hqs_text_flush(WebGPURenderContext* ctx)
+ {
+@@ -8653,35 +9143,35 @@ static int hqs_text_flush(WebGPURenderContext* ctx)
+ 	const HqsKept* kept = hqs_find(g_hqt.h);
+ 	if (kept != NULL)
+ 	{
+-		if (!kept->bad) hqs_draw(ctx, kept->v, kept->n, transform_id, cxform_id);
++		if (!kept->bad) hqs_draw(ctx, kept->v, kept->n, kept->v + kept->n * 4, kept->rn, transform_id, cxform_id);
+ 		return !kept->bad;
+ 	}
+ 	// All runs in the frame of the first.
+ 	const int frame[2] = { hqs_frame[0], hqs_frame[1] };   // the caller's
+ 	memcpy(hqs_frame, hqt_runs[0].frame, sizeof(hqs_frame));
+ 	int ok = 1;
+-	hqs_vn = 0;
+-	lqs_span_n = 0;
++	hqs_vn = hqs_rn = 0;
++	hqs_sub_n = hqs_row_n = hqt_part_n = 0;
++	lqs_span_n = 0;   // "advanced" glyphs
+ 	hqs_set_inverse(hqt_runs[0].kd);
+ 	HqsItem* q = (HqsItem*) hqs_grow(hqs_items, &hqs_item_cap, runs, sizeof(HqsItem));
+ 	if (q != NULL) hqs_items = q; else ok = 0;
+ 	u32 m = 0;   // items: neighbouring runs of one colour are one
+-	size_t a = 0;
+ 	for (size_t r = 0; ok && r < runs; r++)
+ 	{
+-		const size_t from = lqs_span_n;
++		const size_t from = hqt_part_n;
+ 		HqsTextRun* t = &hqt_runs[r];
+ 		t->kd[2] += t->frame[0] - hqs_frame[0];
+ 		t->kd[5] += t->frame[1] - hqs_frame[1];
+ 		if (!hqs_glyph_run(ctx, (const float (*)[3]) hqt_points + t->at, t->n, t->kd, t->sx, t->sy))
+ 		{
+-			lqs_span_n = from;
++			hqt_part_n = from;
+ 			if (runs == 1) ok = 0;
+ 		}
+ 		if (r + 1 < runs && t[1].sx == t->sx && t[1].sy == t->sy) continue;
+-		if (lqs_span_n > a + 1) qsort(lqs_span + a, lqs_span_n - a, sizeof(LowqSpan), hqt_span_cmp);   // hqs_compose wants rows
+-		hqs_items[m++] = hqs_item(ctx, a, lqs_span_n, t->sx, t->sy, cxform_id, 0);
+-		a = lqs_span_n;
++		ok = ok && hqt_join();
++		if (ok) hqs_items[m++] = hqs_item(ctx, t->sx, t->sy, cxform_id, 0);
++		hqt_part_n = 0;
+ 	}
+ #if HQM
+ 	if (ok && hqm_now != NULL) ok = hqm_clip(hqs_items, m);
+@@ -8692,16 +9182,16 @@ static int hqs_text_flush(WebGPURenderContext* ctx)
+ 		const int clear = hqs_items[i].A < 0.999f;
+ 		for (e = i + 1; !clear && e < m && hqs_items[e].A >= 0.999f; e++) {}
+ 		const size_t v0 = hqs_vn;
+-		ok = hqs_compose(ctx, hqs_items + i, e - i);
++		ok = hqs_bands(ctx, hqs_items + i, e - i) || hqs_compose(ctx, hqs_items + i, e - i);
+ 		// A translucent letter: also its full pixels take the shader's whole-level
+-		// alpha (alpha .5 is 127, not 127.5).
++		// alpha (alpha .5 is 127, not 127.5). A band takes it for its full pixels.
+ 		for (size_t v = v0; ok && clear && v < hqs_vn; v++)
+ 			if ((hqs_v[4 * v + 2] >> 20 & 0x7FFu) == 0) hqs_v[4 * v + 2] |= 1024u << 20;
+ 	}
+ 	lqs_span_n = 0;
+ 	memcpy(hqs_frame, frame, sizeof(hqs_frame));
+-	hqs_keep(g_hqt.h, hqs_v, ok ? hqs_vn : 0, !ok);
+-	if (ok) hqs_draw(ctx, hqs_v, hqs_vn, transform_id, cxform_id);
++	hqs_keep(g_hqt.h, ok ? hqs_vn : 0, !ok);
++	if (ok) hqs_draw(ctx, hqs_v, hqs_vn, hqs_r, hqs_rn, transform_id, cxform_id);
+ 	return ok;
+ }
+ #endif
+@@ -8808,7 +9298,7 @@ static int hqs_dynamic(WebGPURenderContext* ctx, size_t offset, size_t num_verts
+ 	hqs_paths[m] = p;
+ 	if (m == 0)
+ 	{
+-		lqs_span_n = 0;
++		hqs_sub_n = hqs_row_n = 0;
+ 		g_hqs.h[0] = 3; g_hqs.h[1] = 4;
+ 		g_hqs.transform_id = transform_id;
+ 		g_hqs.cxform_id = cxform_id;
+@@ -8826,7 +9316,7 @@ static int hqs_dynamic(WebGPURenderContext* ctx, size_t offset, size_t num_verts
+ 	if (kept == NULL)
+ 	{
+ 		const int ok = hqs_scan_path(ctx, m);
+-		hqs_keep(h, NULL, 0, !ok);
++		hqs_keep(h, 0, !ok);
+ 		if (!ok) return 0;
+ 	}
+ 	const float* c = (p.sx & 0xFFu) == 0 ? hqs_color(ctx, p.sy & 0xFFFFu) : NULL;
+@@ -9348,7 +9838,7 @@ static int hqm_stencil(WebGPURenderContext* ctx, const HqmMask* m)
+ 		memmove(run, r, n * sizeof(*r));
+ 		p0 = 0; pn = n; top = y;
+ 	}
+-	if (!hqs_stage(ctx, hqs_v, hqs_vn, &offset)) return 0;
++	if (!hqs_stage(ctx, hqs_v, hqs_vn, NULL, 0, &offset)) return 0;
+ 	wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, ctx->vertex_buffer, (uint64_t) offset * 16, (uint64_t) hqs_vn * 16);
+ 	wgpuRenderPassEncoderDraw(ctx->render_pass, (u32) hqs_vn, 1, 0, g_hqm.transform_id);
+ 	return 1;
+@@ -9369,48 +9859,30 @@ static void hqm_end(WebGPURenderContext* ctx)
+ }
+ 
+ // Cuts the spans of items [0, m) by the open mask. The cut copies go to the end
+-// of lqs_span. 0 = out of memory.
+-static int hqm_clip(HqsItem* it, u32 m)
++// of hqs_sub. 0 = out of memory.
++static int hqm_clip(const HqsItem* it, u32 m)
+ {
+ 	const HqmMask* w = hqm_now;
+ 	for (u32 i = 0; i < m; i++)
+-	{
+-		const size_t first = lqs_span_n;
+-		for (size_t s = it[i].a; s < it[i].b; s++)
++		for (int r = 0; r < it[i].rows; r++)
+ 		{
+-			const LowqSpan c = lqs_span[s];
+-			const int one[1][2] = { { c.x0, c.x1 } };
+-			size_t pa = 0, pn = 0;   // the pieces of the row above, which grow
+-			for (int r = c.y0 > w->y0 ? c.y0 : w->y0; r < c.y1 && r < w->y1; r++)
++			HqsRow* row = &hqs_row[it[i].at + (size_t) r];
++			const int y = it[i].y0 + r;
++			if (y < w->y0 || y >= w->y1) { row->b = row->a; continue; }
++			const u32* o = w->row + (y - w->y0);
++			HQS_GROW(hqs_sub, hqs_sub_cap, hqs_sub_n + (row->b - row->a) + (o[1] - o[0]));
++			const size_t from = hqs_sub_n;
++			for (u32 s = row->a; s < row->b; s++)
+ 			{
+-				const u32* o = w->row + (r - w->y0);
+-				const size_t need = lqs_span_n + (o[1] - o[0]);
+-				if (need > lqs_span_cap)
+-				{
+-					LowqSpan* p = (LowqSpan*) realloc(lqs_span, 2 * need * sizeof(LowqSpan));
+-					if (p == NULL) return 0;
+-					lqs_span = p;
+-					lqs_span_cap = 2 * need;
+-				}
+-				size_t n = 0;
+-				int same = 1;
+-				for (u32 q = o[0]; q < o[1]; q++)
++				const HqsSub c = hqs_sub[s];
++				for (u32 q = o[0]; q < o[1] && w->iv[q][0] < c.x1; q++)
+ 				{
+-					int d[1][2];
+-					if (w->iv[q][0] >= c.x1) break;
+-					if (hqm_cut(d, 0, one, one + 1, (const int (*)[2]) w->iv + q, (const int (*)[2]) w->iv + q + 1) == 0) continue;
+-					const LowqSpan e = { d[0][0], r, d[0][1], r + 1, 0 };
+-					same = same && n < pn && lqs_span[pa + n].x0 == e.x0 && lqs_span[pa + n].x1 == e.x1;
+-					lqs_span[lqs_span_n + n++] = e;
++					const int a = w->iv[q][0] > c.x0 ? w->iv[q][0] : c.x0, b = w->iv[q][1] < c.x1 ? w->iv[q][1] : c.x1;
++					if (a < b) { hqs_sub[hqs_sub_n].x0 = a; hqs_sub[hqs_sub_n++].x1 = b; }
+ 				}
+-				if (same && n == pn) { for (size_t q = 0; q < pn; q++) lqs_span[pa + q].y1 = r + 1; continue; }
+-				pa = lqs_span_n; pn = n;
+-				lqs_span_n += n;
+ 			}
++			row->a = (u32) from; row->b = (u32) hqs_sub_n;
+ 		}
+-		it[i].a = first;
+-		it[i].b = lqs_span_n;
+-	}
+ 	return 1;
+ }
+ 
