@@ -12,6 +12,8 @@ goto_unloads  gotos forward and back on a loaded movie while removals of the par
               a goto itself.
 load_ticks    the tick in which a loadMovie and a loadClip of one script run, in both
               orders.
+goto_from_loaded  a clip of one loaded movie removes a clip with an unload handler, then
+              moves another loaded movie, while both movies' frames are due.
 
 Usage: make_variant_probes.py PROBEDIR OUTDIR
 PROBEDIR = session33-fanout-reports/browser-loaded-clicks (make_mouse_probes.py, avm1asm.py)
@@ -114,3 +116,17 @@ k[3] = doaction(both['direct'] + both['clip'] + tr('p4'))
 k[9] = doaction(both['clip'] + both['direct'] + tr('p10'))
 k[16] = doaction(tr('end') + STOP)
 save('load_ticks', swf(8, b'', k[:17]), swf(8, b'', [doaction(trace_this(' c1') + STOP)], w=50, h=50), 18)
+
+inner = sprite(1, [b'', doaction(
+    trace_this(' s') + on_unload('_parent.v') + callm('_parent.v', 'removeMovieClip')
+    + goto('_root.g', 3) + on_unload('_root.w') + callm('_root.w', 'removeMovieClip')
+    + goto('_root.g', 1) + trace_this(' s end') + STOP)])
+mov = swf(8, inner + sprite(2, [b'']), [
+    doaction(trace_this(' c1') + callm('this', 'createEmptyMovieClip', 'v', 9)),
+    doaction(trace_this(' c2')),
+    place(1, 1, 's') + doaction(trace_this(' c3')),
+    doaction(trace_this(' c4')), doaction(trace_this(' c5') + STOP)], w=50, h=50)
+q = [b''] * 14
+q[0] = doaction(empty('h', 5) + empty('g', 6) + empty('w', 7) + load('h') + load('g'))
+q[11] = doaction(tr('end') + STOP)
+save('goto_from_loaded', swf(8, b'', q[:12]), mov, 13)
