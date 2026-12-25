@@ -1,0 +1,12 @@
+**Translucent paint in Flash's integer arithmetic (IMPLEMENTATION).**
+
+Four open items that share one question: which integer formula blends, and where the rounding happens.
+1. **`BitmapData.draw` of translucent gradients**, up to 3 levels off. Capture: `session32-fanout-reports/wave-1-captures/wave-4-prep/draw_grad` (12 cells: linear, radial, focal; opaque and translucent; trace and picture). The opaque ones are exact since s32.
+2. **A translucent `Bitmap` at LOW**: `w4-filter-rows-report.md` §7. The rule `dst (256 - a) >> 8` fits one row and the slot could not decide the second, whose golden was in doubt. The capture exists now: `after-wave-3/colormatrix.{lnx,win}.png` for `avm2/bitmapdata_applyfilter_colormatrix`. At alpha 202 over 238, does Flash give 50 or 49 there?
+3. **A translucent ramp blended by the GPU** on the stage: Flash uses `floor(c (a+1) / 256) + floor(d (256-a) / 256)` (`w2-gradients-report.md`). It is most of what is left in `avm1/movieclip_begin_gradient_fill` (37 channels over, golden = Flash), `avm1/movieclip_line_gradient_style` (21), `acid-gradient` (3) and `acid-gradient-0` (2). Which of these flip with it?
+4. **`visual/filters/color_matrix`**: 16,626 channels off by one: a green of 7.58 is 7 in Flash and 8 in ours. Golden = Flash. Fixed-point matrix, cut or rounded, before or after premultiplying? Its four cousins (`avm1/bitmapdata_applyfilter_colormatrix`, the AVM2 twin, `avm1_runtime_filters_cm_bitmap`, `avm1_dynclip_color_transform`) must stay exact.
+5. `from_shumway/bitmapbuttons` (39 channels, max 9: a translucent shadow in a JPEG with alpha), and `visual/video/colorconversion/h263` (3 channels by 1) only if the same formula explains them.
+
+Find the common formula first, offline, on the captures, with a held-out set named beforehand (translucent solid fills, `alpha` on clips, layers, `colorTransform` alpha at LOW and HIGH). Then implement it where our pictures are blended by the GPU: fixed-function blending rounds before it adds, so a cut needs a shader that reads the target, or a trick such as choosing the source colour so that the fixed function gives the cut result. **Graded builds only if it costs a copy per draw** (same switch style as `HIGH_SCAN`); say what a real-time build would pay.
+Price every picture that moves by name; nearly every translucent row can move by one level, so list the direction against Flash goldens.
+Siblings: `w1-high-masks` (mask coverage in the fragment shader), `w1-gpu-uploads` (uploads), `w1-high-scan-cost` (scan vertices).

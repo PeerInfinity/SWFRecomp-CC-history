@@ -1,0 +1,11 @@
+**AVM2 speed: the most common operators and coercions (IMPLEMENTATION; no change of behaviour).**
+
+Background: `SWFRecompDocs/plans/PROJECT_STATE.md` §4 track 6 and `SWFRecompDocs/reference/performance-optimizations-vs-ruffle.md`. In Seedling's level load (about 9.5 s in one frame), two items are counted and not built: `add` with a Number and an int (about 2.2 s) and `coerce` to a user class (about 2.2 s). Third: fusing a comparison with the branch that follows it. The Seedling SWF is not in the repo, so work with movies you write.
+
+1. Write micro movies with the hand assembler (`ruffle-tests/tests/swfs/regression/_lib/abcasm.py`) or from existing SWFs: loops with `add` over int+int, Number+int, int+Number, Number+Number, String+int; `coerce` to a user class with the exact class, a subclass 1 to 4 levels down, null, and a wrong class; `iflt`, `ifge`, `iftrue` after `lessthan` / `equals` on ints and Numbers; property reads and writes on typed locals. Instructions per iteration (callgrind, the same `ABC_OPT` as real builds: read it from the build scripts).
+2. Improve the largest. Keep the **int+int arm first** (measured before: moving it costs more than it gains). Prefer changes in the emitted code or in `static inline` helpers. For `coerce`: a per-site cache of the last class that passed, or a display-depth table of superclasses; an exact-class test first. State what each costs in code size (KB of the generated C and of the object): the in-browser compiler has to build this code too.
+3. Look once at the whole: the ten most executed generated-code helpers over 30 `avm2` rows with loops. Name any that a cheap inline arm would halve.
+4. Semantics you must not lose: integer overflow to Number, NaN, -0, the order of `valueOf` calls, error numbers #1034 and #1009, atoms at the 2^28 limit (`avm2_sort_int_atoms*`), `Date + int` as a string.
+
+Already ruled out: the allocator, inline slots, quadtree pooling, `-O2/-O3` for ABC (register §1c); do not go there.
+Gate: every row of `from_avmplus` whose name contains `Conversions`, `Operators`, `Expressions` or `add`, 150 other `from_avmplus` rows, 100 `avm2` rows, both modes for 50 of them: no status or trace change. Grade with `categories=full`. Rebuild the recompiler; pass `--recompile`.

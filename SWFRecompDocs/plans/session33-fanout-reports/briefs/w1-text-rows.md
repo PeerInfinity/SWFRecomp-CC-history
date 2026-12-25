@@ -1,0 +1,12 @@
+**Text pictures that still fail (DIAGNOSIS with prototypes; land what is proved).**
+
+The failing rows whose cause is text, from `s33-baseline-pixel-failing.txt`: `acid-text`, `-4`, `-5`, `-6` (two pictures), `-escape`, `-x`, `acid-textfield`, `acid-chars`, `MaskTest-2`, `captions`, `hardwrap`, `stylesheet`, `flash_text_TextField`, `definefont4`, `device-font`, `duplicate_font`, `font_lookup_as3`, `fallback_preferences`, `match_style`, `style_changes_in_html`, `sprite_with_frames`,
+`edittext_scroll` (two), `String_path_variable_button`, `Video-EmbedSquareTest`, `mouse_events_visible_enabled`, and the 8 `edittext_selection_color` pictures of the `air` variant that we never produce.
+
+1. **One table, one line per row:** golden from Flash or from Ruffle (evidence: `flash_fixes`, `session27-fanout-reports/golden-provenance.md`, captures in `session32-fanout-reports/wave-1-captures/after-wave-3/`), quality, font (embedded, device with which face, FlashType), what differs (glyph shape, pen, advance, line position, colour, border, missing text), and the verdict: ours to fix / host font / golden candidate.
+   Read first: `w1-device-text-report.md`, `w2-embedded-text-report.md`, `w1-lowq-scenes-report.md`, `w3-pixel-tail-report.md`, and the register lines on text. Several rows were filed as "device text of the recording host": s32 showed that this was wrong for some (their font was embedded or imported). Test the claim for each row.
+2. **Land the fixes that a Flash golden proves**, cheapest first. Known leads: device text of a declared face is not drawn in an AVM1 field made by `createTextField` without a font name (`regression/avm1_textfield_layout_v8`, 1,995 channels); `flash_text_TextField` needs a face with Arial's metrics (`w3-avm2-media-report.md` has one and the `test.toml`); AVM1 fields still paint a line that only partly fits.
+3. **`edittext_selection_color`, `air` variant:** what does the row need to run as AIR (`SWF_RUNTIME_AIR`, `test.toml` subtests), and are the eight goldens reachable? If it is a harness gap, fix it in `verify_output.py`.
+4. For rows that depend on the host's fonts: which of them could be graded with a font we may ship (Liberation, Noto, both free) against a Flash capture made with the same font? List them with the exact `test.toml` lines, as LOCAL ORACLE REQUESTS; the coordinator can install such a font for the Linux player.
+
+HIGH text on the 4 x 4 grid is another slot's (`w1-high-text`, starts later). LOW text and layout are yours: `tag.c` text functions, `avm2_text.c`, font selection.
