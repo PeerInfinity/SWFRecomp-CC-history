@@ -231,3 +231,12 @@ what you and CI grade against (the original is kept as `<file>.upstream`). Read 
 - State the benchmark movie, its size steps (so that the growth law is visible) and the build flags. Keep the generator of the movie in your report directory, so that the coordinator can time the same movie on a real GPU.
 - **No graded row may move**, trace or picture, unless your brief says so.
 - Browser builds take other `#ifdef` arms (`__EMSCRIPTEN__`, `BROWSER_WASM`, `OFFSCREEN_RENDER` absent). Say which arms you changed and which you could not build; the coordinator builds them locally.
+
+## Wave 2 addendum (2026-12-25)
+
+- **Landed since the baseline:** the table in `LEDGER.md` (session dir). `git log d69e2afb5..origin/master` has the code. Read the reports of the slots that touched your files before you edit them.
+- **`MovieClip` fields are read-only:** `name`, `parent`, `depth` and `display_obj` are written with `mcSetName`, `mcSetParent`, `mcSetDepth`, `mcSetDisplayObj`; a slot of `child_mc_cache` with `clipSlotSet`. A direct write does not compile. Look clips up with `clipNameNext`, `clipNamedChildNext`, `clipChildNext`, `clipEntryNext`, not with a scan.
+- **Renderer slots of wave 1 still to land:** `w1-high-scan-cost` (scan rectangles become bands), `w1-gpu-uploads` (pass state, uploads), `w1-high-text` (glyphs on the 4 x 4 grid), `w1-clip-masks` (`scrollRect`, turned masks). They will move `render_webgpu.c` and `tag.c`. Merge `origin/master` before your final checks.
+- **One final delivery.** Do not push again after the report says final, not even to remake the patch: the coordinator merges three ways and needs no patch against the newest master.
+- **Archiving takes only files whose name starts with your slug.** Put everything beside your report under `<slug>/` or `<slug>-*`.
+- Captures of this session: `wave-1-captures/` and `pre-launch-oracles/`, both in the session dir, plus `wave-2-captures/` as they come.

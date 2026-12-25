@@ -14,12 +14,17 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 8 | browser-loaded-clicks, branch 1 (loaded movies) | `f01e785ea` | new `regression/avm1_loaded_movie_{input,keys,outer_goto}` | none | |
 | 9 | browser-loaded-clicks, branch 2 (bare properties in `tellTarget`) | `d57c4b43f` | new `regression/avm1_clip_state_reads` | none | reaches every AVM1 row that writes a bare property; a moved AVM1 trace row is first suspected here |
 | 10 | w1-text-rows | `62f86f0c2` | none | pass: `text/style_changes_in_html` (new golden); 8 `air` pictures of `visual/edittext/edittext_selection_color`, missing before | `visual/definefont4` 15,975 to 3,474; `from_shumway/captions` 6,528 to 8,820 until its swap |
+| 11 | w1-stage3d | `62c45e3ef` | none | `avm2/stage3d_raytrace` pass | table in its report; `avm2/stage3d_ignore_sampler_override` sits exactly on its limit (1,935) |
+| 12 | w1-pixel-tail, second delivery | the commit after #11 | new `regression/cached_disc_low`, `lowq_twip_round`, `lowq_avm2_twip_round` | the 3 new rows pass; **pass to fail: `visual/filters/displacement_map_scales_with_screen`** (2,609; 0 from Flash LNX, golden swap asked for) | `visual/filters/blur_size_grows` 45 to 27 |
 
 **Not landed yet:** `w1-avm2-ops` (delivered; no status moves expected). Its open point: clang does up to 12 % more work for the generated code. Time the browser build and the frame on a real GPU before deciding on the inline `add`.
 
 **The accident:** the watcher's `git fetch` and a `git pull` ran at once and shared FETCH_HEAD, so the pull merged the slot branch. The code is that slot's final patch; the reports were deleted from main again. The watcher now fetches with `--no-write-fetch-head`, and the coordinator uses `git fetch origin master && git merge origin/master`, never a bare `git pull`.
 
 **Changed while landing #2:** the fixtures crashed the real Flash Player (a morph with only FillStyle1; FileAttributes not first). The generator was corrected and the SWFs regenerated. Flash's two halves: 0 channels apart at HIGH, 12 and 9 at LOW.
+
+**Second deliveries** (seen by `archive_branch.sh -n`, 2026-12-25): `w1-trace-small`, `w1-text-rows` and `w1-high-curves` only remade their patch against newer master; a 3-way merge adds nothing to master. `w1-pixel-tail` brought new code (#12).
+**Archive one slug at a time:** a branch that merged another slot's work carries an old copy of that slot's report. Take only files whose name starts with the slug.
 
 ## Interim gradings
 

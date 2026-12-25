@@ -20,3 +20,14 @@
 | later: w1-turned-gradients | `bd1_gradient_flush` (`action.c`), `grad_linear_t`, linear ramp ties |
 | later: w1-clip-masks | `avm1_scroll_rect_for_entry` and the root loops of `tag.c`; `avm2_turned_layer` mask |
 | local browser ladder | BROWSER arms (`#ifdef`) of loaded-movie input and of the display-list queues in `tag.c` |
+
+## Wave 2
+
+| slot | files / functions |
+|---|---|
+| w2-gradient-spread | `gradient_ramp.h` and its WGSL twin |
+| w2-arc-joins | `render_webgpu.c`: `lqs_join`, `lqs_bent`, caps, stroke widths |
+| w2-loaded-spawn | `action.c` `actionCloneSprite`, attach and duplicate; `tag.c` `ng_cloneSprite` |
+| w2-enterframe-goto | `action_queue.c`, goto drains in `swf.c`, `swf_core.c`, `tag.c` |
+| w2-definefont4 | `SWFRecomp/` DefineFont4, `avm2_text.c` TextLine |
+| w2-clip-tables | `action.c` clip and list index, `tag.c` `ng_freeSpriteDL`, the queue's gap closing |
