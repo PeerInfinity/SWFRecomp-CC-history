@@ -94,5 +94,6 @@ Maintainer's ruling behind it (⚖ the maintainer 2026-12-25, 12:00 PT, through 
 | 1 | w7-field-variables | session_018CoDi5Wmm5NGkMDXFqZHcM |
 | 2 | w7-align-zones | session_018CoDi6ZevV62ucqKEqd2Uf |
 | 3 | w7-event-order | session_018CoDi6eSQaPQ4jWwAjkAGx |
+| 4 | w7-scan-memory | session_018CoDi6yzPQsVnQ9H6Yww2z |
 
-Launched 2026-12-25 about 14:00 PT, base master `0d31a7b94`.
+Launched 2026-12-25 about 13:50 PT, base master `0d31a7b94`; #4 at 14:45 PT on `e9ecbed1f`.
