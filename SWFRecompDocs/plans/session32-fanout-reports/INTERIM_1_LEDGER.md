@@ -119,7 +119,7 @@ Coordinator follow-ups:
 
 Both equal the prediction. Five failing text pictures moved well away from their goldens (`text/auto_size/{width,height,return}`, `fonts/embed_matching/{match_style,fallback_preferences}`), as
 `w1-lowq-scenes-report.md` had announced. The three `auto_size` goldens are Ruffle's, and ours is now 6, 1 and 849 px from the Flash LOW captures: golden candidates, they need a Windows capture. For the two `embed_matching` rows there is no Flash LOW capture.
-The no-graphics run was still going when this was written.
+No-graphics (`interim-4-no-graphics.json`): **5,197** of 5,364 (89 rm, 78 mismatch), was 5,171; no losses. The modes differ only in `audio/aac` and `avm2/audio_computespectrum`, as before.
 
 ### Landed after interim 4 started (graded by interim 5)
 
