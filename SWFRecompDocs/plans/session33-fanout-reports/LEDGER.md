@@ -23,6 +23,8 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 16 | w2-arc-joins | `e89027e44` | new `regression/avm2_arc_joins_high`, `avm2_arc_joins_low`, `avm1_turned_widths_high` | the 3 new rows pass; no other flips | 17 limits lowered, ten to 0; `acid-shapes` 687 to 563, `graphics_direct_commands` 162 to 122 |
 | 17 | w2-gradient-spread, second delivery | `5a43aa968` | new `regression/avm2_gradient_radial_spread`: **output_mismatch in both modes** (30 of 36,864 pixels, focal ramps with reflect and repeat; third delivery asked for) | none | `lowq_gradient_orient_probe` 139 to 4; list in its report. `acid-color-0` +203 and `3_joystick` +9 in summed distance |
 | 18 | w2-definefont4 | `c373b97fa` | none | none | `visual/definefont4` 3,474 to 24 |
+| 19 | w1-gpu-uploads | `241729ad5` | none | none | none: 26 graphics rows and 8 no-graphics rows as before. More than 128 bitmaps in a frame are now all drawn |
+| 20 | coordinator: selection box and letters are one shape at HIGH | `cfe44c85a` | none | **gives back** the 16 pictures of `visual/edittext/edittext_selection_color` that landing 14 lost | none |
 
 **Not landed yet:** `w1-avm2-ops` (delivered; no status moves expected). Its open point: clang does up to 12 % more work for the generated code. Time the browser build and the frame on a real GPU before deciding on the inline `add`.
 
@@ -46,7 +48,10 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
   Trace: graphics 5,264 pass / 85 / 74 of 5,423, no-graphics 5,262 / 85 / 76; no old row moved, 9 new rows pass. Pictures: 741 pass / 55 fail / 9 ignored of 805 old ones, and 5 new ones pass.
   Pictures gained: `stage3d_raytrace`, `text/style_changes_in_html`, the 8 `air` pictures of `edittext_selection_color`. Lost, as predicted: `visual/filters/displacement_map_scales_with_screen` (ours is Flash's; golden swap asked for).
   Failing pictures that moved: `away3d` 1,065,300 to 3,466; `stage3d_fractal` 1,104,060 to 46,338; `acid-mask` 01, 05, 10 to 20, 84, 208; `definefont4` 15,975 to 3,474; `captions` 6,528 to 8,820.
-- #4: graphics (full, images) 51782548875 on `e89027e44`: landings 14 to 16. NOT GRADED YET. Baseline `faeb4005a`. Six new rows.
+- #4: graphics (full, images) 51782548875 on `e89027e44`: landings 14 to 16 (results `799846d9f`, merged; baseline `faeb4005a`).
+  Trace: 5,270 pass / 85 / 75 of 5,430; no old row moved. New: the six predicted rows, and `avm2/xml_property_is_enumerable` (output_mismatch, 23 of 194 lines), a test upstream added on 2026-12-25. Not our regression; a lead.
+  Pictures: **16 regressions, all in `visual/edittext/edittext_selection_color`, from landing 14** (HIGH text). Its headline rows had not included that row. Cause and fix: landing 20. No other picture was lost.
+  Failing pictures that moved: `Video-EmbedSquareTest` 732 to 87; `acid-mask` 01 20 to 32, 10 208 to 192.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 
