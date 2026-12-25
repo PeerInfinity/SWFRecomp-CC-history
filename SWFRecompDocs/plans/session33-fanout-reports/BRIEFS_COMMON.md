@@ -261,3 +261,10 @@ If a removal is really needed, leave it to the end and name it in the report for
 - Everything in the wave 2 and 3 addenda still holds. Landed since: `LEDGER.md` #23 to #33: the HIGH scan runs in the fragment shader, blend modes work in Flash's integers (`EXACT_BLEND`), morphs are scanned from paths, bitmap tables hold premultiplied colours.
 - **Still to land:** `w1-clip-masks`, `w3-draw-text`, `w3-morph-scan` SECOND, `w3-fill-paints` SECOND, `w2-definefont4` THIRD (all in or near the renderer), `w3-delete-property`, `w3-place-memory` (`action.c`, `object.c`, `tag.c`).
 - Captures of this wave appear in `wave-4-captures/`. Slugs start with `w4-`: deliver `<slug>.patch` as well.
+
+## Wave 5 addendum (2026-12-25)
+
+- Everything in the addenda for waves 2 to 4 still holds. Landed since: `LEDGER.md` #34 to #48. At HIGH a pixel is added up once for the whole scene, AVM1 clips made by scripts take `scrollRect`, copies in loaded movies run in Flash's order, enlarged bitmaps are filtered in Flash's integers, gradients of the HIGH scan are drawn as bands.
+- **Still to land when you start:** `w4-scene-subpixels` SECOND (`hqs_*`, field borders), `w4-cached-low` SECOND (cached clips, `CXFORM_OUT`, AVM1 `draw` with a colorTransform), `w2-enterframe-goto` SECOND (`action_queue.c`), `w2-definefont4` FIFTH (`avm2_text.c`, the cff ink). Merge master again before your final report.
+- Captures of this wave appear in `wave-5-captures/<slug>/`. Slugs start with `w5-`: deliver `<slug>.patch` as well.
+- A Flash capture made with the pin stub may differ from the movie run as the projector's root: `w4-scene-subpixels` found 9 of 16 sub-pixels against 10. Say for every capture how it was taken.
