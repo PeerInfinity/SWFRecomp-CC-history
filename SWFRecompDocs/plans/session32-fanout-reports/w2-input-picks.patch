@@ -1,0 +1,1441 @@
+diff --git a/SWFModernRuntime/include/actionmodern/action.h b/SWFModernRuntime/include/actionmodern/action.h
+index 36cf1cae..7b55d797 100644
+--- a/SWFModernRuntime/include/actionmodern/action.h
++++ b/SWFModernRuntime/include/actionmodern/action.h
+@@ -218,6 +218,9 @@ struct MovieClip {
+ 	u8 sr_read, sr_stale;
+ 	double sr_xscale, sr_yscale, sr_rotation, sr_skew;
+ 	u32 mask_seq;          // order of the setMask call that set mask_mc (htMaskSuperseded)
++	u32 pick_epoch;   // action.c mouse pick: last pick that met this clip in a display list
++	u32 pick_child_epoch;    // ... last pick that found a clip with this one as parent
++	u32 pick_script_epoch;   // ... and one that a script made
+ };
+ 
+ static inline int mc_same_number(double a, double b)
+diff --git a/SWFModernRuntime/include/libswf/swf.h b/SWFModernRuntime/include/libswf/swf.h
+index 32052014..e23ff267 100644
+--- a/SWFModernRuntime/include/libswf/swf.h
++++ b/SWFModernRuntime/include/libswf/swf.h
+@@ -21,6 +21,13 @@ typedef struct ButtonAction {
+ 	frame_func action;    // function to call
+ } ButtonAction;
+ 
++// One character of a button's hit area (tagSetButtonHits).
++typedef struct ButtonHitRecord {
++	size_t char_id;
++	u32 transform_id;     // row of the defining movie's transform_data
++	u16 ratio;            // morph ratio
++} ButtonHitRecord;
++
+ // Clip action: event bitmask + function to call on matching event
+ typedef struct ClipAction {
+ 	u32 event_flags;      // bitmask of triggering events
+@@ -149,6 +156,11 @@ typedef struct Character
+ 			u32 button_hit_transform_id;     // transform for hit-test shape
+ 			ButtonAction* button_actions;    // condition→action pairs
+ 			size_t button_action_count;
++			// The whole hit area when it is more than the one character above;
++			// NULL otherwise.
++			const ButtonHitRecord* button_hits;
++			size_t button_hit_count;
++			const float (*button_hit_td)[16];   // the transform table of the defining movie
+ 		};
+ 	};
+ } Character;
+diff --git a/SWFModernRuntime/include/libswf/tag.h b/SWFModernRuntime/include/libswf/tag.h
+index dd4ab036..b0431b8d 100644
+--- a/SWFModernRuntime/include/libswf/tag.h
++++ b/SWFModernRuntime/include/libswf/tag.h
+@@ -197,6 +197,9 @@ void tagSetSpriteNoEndTag(SWFAppContext* app_context, size_t char_id);
+ void tagSetSpriteFrameCounts(SWFAppContext* app_context, size_t char_id,
+                              size_t func_count, size_t loaded_frames);
+ void tagDefineButton(SWFAppContext* app_context, size_t char_id, frame_func* state_funcs, size_t hit_char_id, u32 hit_transform_id, ButtonAction* actions, size_t action_count);
++// The hit area of a button with several HIT records (or a sprite as one): the
++// union of `hits`. Follows the button's tagDefineButton, whose hit character is hits[0].
++void tagSetButtonHits(SWFAppContext* app_context, size_t char_id, const ButtonHitRecord* hits, size_t count);
+ // `data` is the EMITTING movie's own bitmap_data array and `offset` a byte
+ // offset into it. A loaded child SWF has its own array (renamed
+ // <prefix>_bitmap_data by the child-movie wrapper), so the offset alone does
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index 5fe2de29..51638e24 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -11265,11 +11265,9 @@ static void mcFieldsMatrix(const MovieClip* mc, double* a, double* b, double* c,
+ // Get local matrix (in pixels) for a MC.
+ // Uses ng_getMatrixFromEntry as the base (from transform_data), then overlays any
+ // AS-set fields (xscale/yscale/rotation via as_set_flags bits 4/8/16, tx/ty via bits 1/2).
+-static void getLocalMatrixForMC(MovieClip* mc,
++static void getLocalMatrixForEntry(MovieClip* mc, DisplayObject* entry,
+ 	double* a, double* b, double* c, double* d, double* tx, double* ty)
+ {
+-	// Try to get base matrix from the MC's display entry (transform_data)
+-	DisplayObject* entry = resolveMCDisplayEntry(mc);
+ 	double ba = 1.0, bb = 0.0, bc = 0.0, bd = 1.0, btx = 0.0, bty = 0.0;
+ 	int has_base = (entry != NULL) && ng_getMatrixFromObj(entry, &ba, &bb, &bc, &bd, &btx, &bty);
+ 	if (!has_base) {
+@@ -11282,6 +11280,12 @@ static void getLocalMatrixForMC(MovieClip* mc,
+ 	if (mc->as_set_flags & 2) bty = (double)mc->y;
+ 	*a = ba; *b = bb; *c = bc; *d = bd; *tx = btx; *ty = bty;
+ }
++static void getLocalMatrixForMC(MovieClip* mc,
++	double* a, double* b, double* c, double* d, double* tx, double* ty)
++{
++	// Try to get base matrix from the MC's display entry (transform_data)
++	getLocalMatrixForEntry(mc, resolveMCDisplayEntry(mc), a, b, c, d, tx, ty);
++}
+ 
+ // Makes the scale/rotation/skew fields and the exact matrix describe the matrix
+ // the clip has now, before a setter changes one of them.
+@@ -29710,6 +29714,8 @@ void actionTickAvm1ChildrenUnderAvm2(SWFAppContext* app_context,
+ //     their AABB: an L-shaped or ring sprite, or the level root's union box,
+ //     must not claim the empty space inside it (avm2/mouse_pick_loader_avm1).
+ static int mc_is_focusable_by_click(MovieClip* mc);
++int actionMCMouseInsidePick(MovieClip* mc, float mx, float my);
++static int mc_mouse_inside_box_ng(MovieClip* mc, float mx, float my);
+ 
+ static int avm1UnderAvm2IsTimelineClip(MovieClip* mc)
+ {
+@@ -29726,9 +29732,7 @@ int actionAvm1ChildMousePick(SWFAppContext* app_context, float x, float y)
+ 	extern MovieClip* child_mc_cache[];
+ 	extern int child_mc_count;
+ 	extern int actionMCHasButtonHandlers(MovieClip*);
+-	extern int actionMCMouseInsidePick(MovieClip*, float, float);
+-	extern int ng_button_hit_in_dl(SWFAppContext*, DisplayObject*, size_t,
+-	                               const float (*)[16], double, double);
++	extern int ng_button_hit_in_dl(SWFAppContext*, DisplayObject*, size_t, double, double);
+ 	extern int ng_hitTestShapeFromDL(DisplayObject*, size_t, double, double,
+ 	                                 double, double, double, double, double, double);
+ 
+@@ -29745,7 +29749,7 @@ int actionAvm1ChildMousePick(SWFAppContext* app_context, float x, float y)
+ 			for (int j = 0; j < g_avm1u2_count; j++)
+ 				if (g_avm1u2[j].mc == p) { owned = 1; break; }
+ 		if (!owned) continue;
+-		if (!actionMCMouseInsidePick(mc, x, y)) continue;
++		if (!mc_mouse_inside_box_ng(mc, x, y)) continue;
+ 		// Text fields take focus rather than onPress/onRelease, exactly as in
+ 		// actionDispatchMCPress; a selectable one is the pick target itself.
+ 		if (mc->ng_textfield_idx >= 0 || mc->ng_textfield_idx == -2) {
+@@ -29755,7 +29759,7 @@ int actionAvm1ChildMousePick(SWFAppContext* app_context, float x, float y)
+ 		}
+ 		// A timeline clip's box is not its shape: the exact walk below decides.
+ 		if (!avm1UnderAvm2IsTimelineClip(mc)) found = AVM1_CHILD_PICK_CONTENT;
+-		if (actionMCHasButtonHandlers(mc)) return AVM1_CHILD_PICK_BUTTON;
++		if (actionMCHasButtonHandlers(mc) && actionMCMouseInsidePick(mc, x, y)) return AVM1_CHILD_PICK_BUTTON;
+ 	}
+ 	// Timeline DefineButtons (never in child_mc_cache as button-mode clips).
+ 	for (int j = 0; j < g_avm1u2_count; j++) {
+@@ -29763,10 +29767,8 @@ int actionAvm1ChildMousePick(SWFAppContext* app_context, float x, float y)
+ 		if (r == NULL || r->depth == INT_MIN || r->unloaded || !r->visible) continue;
+ 		DisplayObject* d = (DisplayObject*) r->display_obj;
+ 		if (d == NULL || d->sprite_display_list == NULL) continue;
+-		const float (*td)[16] = g_avm1u2[j].entry != NULL
+-			? (const float (*)[16]) g_avm1u2[j].entry->transform_data_ptr : NULL;
+ 		if (ng_button_hit_in_dl(app_context, d->sprite_display_list,
+-		                        d->sprite_max_depth, td, x * 20.0, y * 20.0))
++		                        d->sprite_max_depth, x * 20.0, y * 20.0))
+ 			return AVM1_CHILD_PICK_BUTTON;
+ 	}
+ 	if (found != AVM1_CHILD_PICK_MISS) return found;
+@@ -29817,8 +29819,7 @@ int actionAvm1ChildMousePick(SWFAppContext* app_context, float x, float y)
+ // container above the Loader must not let an AVM1 button fire).
+ static void avm1UnderAvm2ClickCaret(SWFAppContext* app_context, float x, float y);
+ extern int ng_update_button_states_in_level(SWFAppContext* app_context,
+-	DisplayObject* dl, size_t dl_max, MovieClip* level_mc,
+-	const float (*hit_td)[16]);
++	DisplayObject* dl, size_t dl_max, MovieClip* level_mc);
+ 
+ static void avm1UnderAvm2RunButtons(SWFAppContext* app_context, int avm2_pick_is_avm1)
+ {
+@@ -29846,8 +29847,7 @@ static void avm1UnderAvm2RunButtons(SWFAppContext* app_context, int avm2_pick_is
+ 		float (*td)[16] = g_avm1u2[j].entry != NULL
+ 			? g_avm1u2[j].entry->transform_data_ptr : NULL;
+ 		if (td != NULL) g_active_transform_data = td;
+-		ng_update_button_states_in_level(app_context, display_list, max_depth, r,
+-		                                 (const float (*)[16]) td);
++		ng_update_button_states_in_level(app_context, display_list, max_depth, r);
+ 		g_active_transform_data = std;
+ 		d->sprite_display_list = display_list;
+ 		d->sprite_max_depth = max_depth;
+@@ -36281,6 +36281,62 @@ static int drawingCmdStrokeHitTest(const DrawingState* ds, const HtStage* st, do
+ 	return hit;
+ }
+ 
++// Does what was drawn in a clip cover the whole stage pixel (snap_px, snap_py)
++// (htSnapStagePx)? `m` is the clip's world matrix in stage px, `gate` the clip's
++// world bounds in stage px. Used by hitTest(x, y, true) and the mouse pick.
++static int drawingCoversStagePx(const DrawingState* ds, const double m[6],
++	double snap_px, double snap_py, const double gate[4])
++{
++	const double det = m[0]*m[3] - m[1]*m[2];
++	if (ds == NULL || det == 0.0) return 0;
++	const double inv = 1.0 / det;
++	// The snapped stage point in local px, for the fills.
++	const double sdx = snap_px - m[4], sdy = snap_py - m[5];
++	const double slx = (m[3]*sdx - m[2]*sdy) * inv;
++	const double sly = (-m[1]*sdx + m[0]*sdy) * inv;
++	const HtStage st = { m, snap_px, snap_py, { gate[0], gate[1], gate[2], gate[3] } };
++	// Commands without an endFill yet, tested on the command list. Ruffle
++	// Drawing::hit_test order: the pending fill (auto-closes) only when a fill
++	// style is live, then the pending stroke.
++	if (ds->cmd_count > 0) {
++		const int pf = ds->has_fill || ds->has_gradient || ds->has_bitmap_fill;
++		if (pf && drawingCmdWindingHitTestStage(ds, m, snap_px, snap_py)) return 1;
++		if (ds->has_line) {
++			const double sx = sqrt(m[0]*m[0] + m[1]*m[1]), sy = sqrt(m[2]*m[2] + m[3]*m[3]);
++			const double ws = (sx > sy) ? sx : sy;
++			const double minw = (ws > 0.0) ? 1.0 / ws : 1.0;
++			const double w = (ds->line_w > minw) ? ds->line_w : minw;
++			if (drawingCmdStrokeHitTest(ds, &st, slx, sly, 0.5 * w, pf)) return 1;
++		}
++	}
++	for (u32 p = 0; p < ds->path_count; p++) {
++		const DrawPath* path = &ds->paths[p];
++		// FP32 stage-space model (htSnapStagePx): the snapped point, the triangle
++		// quantized to 1/4 stage px, edge ties nudged down then left. A zero-area
++		// triangle (a hairline's width-0 stroke quad, a collapsed cap) never hits
++		// (gnash DrawingApiTest.as:125).
++		for (u32 v = 0; v + 5 < path->fill_vert_count * 2; v += 6)
++			if (drawingTriHitStage(&path->fill_verts[v], m[0], m[1], m[2], m[3], m[4], m[5],
++			                       snap_px, snap_py))
++				return 1;
++		// Wider than what it goes round: its outline, hole included
++		if (path->stroke_outline.pts != NULL) {
++			if (stroke_outline_contains(&path->stroke_outline, slx * 20.0 + STROKE_PICK_DX,
++			                            sly * 20.0 + STROKE_PICK_DY))
++				return 1;
++			continue;
++		}
++		if (path->has_line && path->stroke_poly != NULL && htStrokeGate(&st, path->line_width)) {
++			const HtStrokeStyle hs = { path->line_width, path->line_miter, path->line_joints,
++			                           path->line_caps, path->line_flags, path->stroke_filled };
++			if (htStrokePolyHit(&st, path->stroke_poly, path->stroke_poly_count,
++			                    path->stroke_contours, path->stroke_contour_count, &hs))
++				return 1;
++		}
++	}
++	return 0;
++}
++
+ static void drawingUpdateBounds(MovieClip* mc, float x, float y)
+ {
+ 	if (!mc->draw_has_bounds) {
+@@ -38795,9 +38851,10 @@ static int mcGetOriginalBounds(MovieClip* mc, double* out_nat_w, double* out_nat
+ 		if (btn_dobj_fb != NULL) {
+ 			size_t cid = btn_dobj_fb->char_id;
+ 			if (cid > 0 && dictionary[cid].type == CHAR_TYPE_BUTTON) {
+-				size_t hit_cid = dictionary[cid].button_hit_char_id;
++				extern int ng_getButtonHighlightBounds(size_t char_id, s32* out_xmin,
++					s32* out_xmax, s32* out_ymin, s32* out_ymax);
+ 				s32 hxmin, hxmax, hymin, hymax;
+-				if (ng_getCharBounds(hit_cid, &hxmin, &hxmax, &hymin, &hymax)) {
++				if (ng_getButtonHighlightBounds(cid, &hxmin, &hxmax, &hymin, &hymax) > 0) {
+ 					*out_nat_w = (double)(hxmax - hxmin) / 20.0;
+ 					*out_nat_h = (double)(hymax - hymin) / 20.0;
+ 					return 1;
+@@ -87454,71 +87511,10 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 							// Inverse-transform test point to MC's local space (twips)
+ 							double _hwa=1, _hwb=0, _hwc=0, _hwd=1, _hwtx=0, _hwty=0;
+ 							htPrevWorldMatrix(mc, &_hwa, &_hwb, &_hwc, &_hwd, &_hwtx, &_hwty);
+-							double ddet = _hwa*_hwd - _hwb*_hwc;
+-							if (ddet != 0.0) {
+-								double dinv = 1.0 / ddet;
+-								// The snapped stage point in local px, for the fills.
+-								double sdx = snap_px - _hwtx, sdy = snap_py - _hwty;
+-								double slx = (_hwd*sdx - _hwc*sdy) * dinv;
+-								double sly = (-_hwb*sdx + _hwa*sdy) * dinv;
+-								double _hm[6] = { _hwa, _hwb, _hwc, _hwd, _hwtx, _hwty };
+-								const HtStage _hst = { _hm, snap_px, snap_py,
+-								                       { gxmin / 20.0, gymin / 20.0, gxmax / 20.0, gymax / 20.0 } };
+-								DrawingState* _hds = (DrawingState*)mc->drawing_state;
+-								// Un-finalized commands (no endFill called yet) — do a
+-								// winding-number test directly on the cmd list. Mirrors
+-								// Ruffle's `Drawing::hit_test` over `current_fill`
+-								// (`core/src/drawing.rs:359`) and gives proper corner
+-								// behavior (Flash excludes bottom-right corner via the
+-								// half-open y interval), which the previous "any cmds →
+-								// hit" fallback over-approximated.
+-								// s25 w1-pixel-drawing PROTOTYPE: Ruffle Drawing::hit_test
+-								// order: the pending fill (auto-closes) only when a fill
+-								// style is live, then the pending stroke by distance.
+-								if (_hds->cmd_count > 0) {
+-									int _pf = _hds->has_fill || _hds->has_gradient || _hds->has_bitmap_fill;
+-									if (_pf && drawingCmdWindingHitTestStage(_hds, _hm, snap_px, snap_py))
+-										hit = 1;
+-									if (!hit && _hds->has_line) {
+-										double _sx = sqrt(_hwa*_hwa + _hwb*_hwb), _sy = sqrt(_hwc*_hwc + _hwd*_hwd);
+-										double _ws = (_sx > _sy) ? _sx : _sy;
+-										double _minw = (_ws > 0.0) ? 1.0 / _ws : 1.0;
+-										double _w = (_hds->line_w > _minw) ? _hds->line_w : _minw;
+-										hit = drawingCmdStrokeHitTest(_hds, &_hst, slx, sly, 0.5 * _w, _pf);
+-									}
+-								}
+-								for (u32 _hdp = 0; _hdp < _hds->path_count && !hit; _hdp++) {
+-									DrawPath* _hdpath = &_hds->paths[_hdp];
+-									// Test fill triangles
+-									for (u32 _hdv = 0; _hdv + 5 < _hdpath->fill_vert_count * 2 && !hit; _hdv += 6) {
+-										float* fv = &_hdpath->fill_verts[_hdv];
+-										// FP32 stage-space model (htSnapStagePx): the snapped point,
+-										// the triangle quantized to 1/4 stage px, edge ties nudged
+-										// down then left. Was local, closed (every edge in). A
+-										// zero-area triangle (a hairline's width-0 stroke quad, a
+-										// collapsed cap) never hits (s25 w2-avm1-with-scope: gnash
+-										// DrawingApiTest.as:125).
+-										if (drawingTriHitStage(fv, _hwa, _hwb, _hwc, _hwd, _hwtx, _hwty,
+-										                       snap_px, snap_py))
+-											hit = 1;
+-									}
+-									// Wider than what it goes round: its outline, hole included
+-									if (!hit && _hdpath->stroke_outline.pts != NULL) {
+-										hit = stroke_outline_contains(&_hdpath->stroke_outline,
+-										                              slx * 20.0 + STROKE_PICK_DX,
+-										                              sly * 20.0 + STROKE_PICK_DY);
+-										continue;
+-									}
+-									if (!hit && _hdpath->has_line && _hdpath->stroke_poly != NULL
+-									    && htStrokeGate(&_hst, _hdpath->line_width)) {
+-										const HtStrokeStyle _hss = { _hdpath->line_width, _hdpath->line_miter,
+-											_hdpath->line_joints, _hdpath->line_caps, _hdpath->line_flags,
+-											_hdpath->stroke_filled };
+-										hit = htStrokePolyHit(&_hst, _hdpath->stroke_poly, _hdpath->stroke_poly_count,
+-											_hdpath->stroke_contours, _hdpath->stroke_contour_count, &_hss);
+-									}
+-								}
+-							}
++							const double _hm[6] = { _hwa, _hwb, _hwc, _hwd, _hwtx, _hwty };
++							const double _hgate[4] = { gxmin / 20.0, gymin / 20.0, gxmax / 20.0, gymax / 20.0 };
++							hit = drawingCoversStagePx((const DrawingState*)mc->drawing_state, _hm,
++							                           snap_px, snap_py, _hgate);
+ 						} else if (!hit && mc != NULL && mc->draw_has_bounds) {
+ 							// Fallback: bounds check if no drawing_state (shouldn't happen normally)
+ 							double _hwa=1, _hwb=0, _hwc=0, _hwd=1, _hwtx=0, _hwty=0;
+@@ -89494,18 +89490,17 @@ static int mc_get_pixel_aabb_ng(MovieClip* mc, float* x1, float* y1, float* x2,
+ 		DisplayObject* sdl = dobj->sprite_display_list;
+ 		size_t sdl_max = dobj->sprite_max_depth;
+ 		if (sdl_max >= dobj->sprite_dl_capacity) sdl_max = dobj->sprite_dl_capacity - 1;
+-		extern size_t ng_getButtonHitCharId(size_t char_id);
++		extern int ng_getButtonHighlightBounds(size_t char_id, s32* out_xmin,
++			s32* out_xmax, s32* out_ymin, s32* out_ymax);
+ 		for (size_t d = 1; d <= sdl_max; d++) {
+ 			if (sdl[d].char_id == 0) continue;
+ 			s32 cxmin, cxmax, cymin, cymax;
+ 			if (!ng_getCharBoundsForRatio(sdl[d].char_id, sdl[d].ratio, &cxmin, &cxmax, &cymin, &cymax)) {
+ 				// Fallback for button characters (which have no shape bounds of
+-				// their own): use their hit shape's bounds. Required so that
++				// their own): use the bounds of their hit area. Required so that
+ 				// sprites containing buttons (with no other graphics) get a
+ 				// non-empty AABB for onRollOver/onRollOut dispatch.
+-				size_t hit_cid = ng_getButtonHitCharId(sdl[d].char_id);
+-				if (hit_cid == 0 ||
+-				    !ng_getCharBoundsForRatio(hit_cid, 0, &cxmin, &cxmax, &cymin, &cymax))
++				if (ng_getButtonHighlightBounds(sdl[d].char_id, &cxmin, &cxmax, &cymin, &cymax) <= 0)
+ 					continue;
+ 			}
+ 			// Character bounds are in twips; convert to pixels for the local coordinate space
+@@ -89667,6 +89662,242 @@ static int mc_get_pixel_aabb_ng(MovieClip* mc, float* x1, float* y1, float* x2,
+ 	return 1;
+ }
+ 
++// ---------------------------------------------------------------------------
++// The mouse pick of a button-mode clip: its art, not its box. Flash picks a
++// clip with a text child on the glyphs, and the middle of an "O" is a hole
++// (from_gnash/misc-ming.all/DefineTextTest). Structure from Ruffle's
++// MovieClip::hit_test_shape: masks and invisible children never hit, a clip's
++// own mask and the masks of its display list limit it. Text fields, bitmaps and
++// videos count with their box. Everything runs under the current matrices.
++// ---------------------------------------------------------------------------
++#define PICK_SKIP_INVISIBLE 1
++#define PICK_MAX_NEST 32
++typedef struct { double x, y; int flags; } PickPoint;   // stage px
++static u32 g_pick_epoch = 0;   // MovieClip.pick_epoch: walked through a display list
++static u32 g_pick_table_epoch = 0;   // MovieClip.pick_child_epoch, pick_script_epoch (pickBegin)
++static int pickClip(MovieClip* mc, DisplayObject* dl, size_t max, const double m[6],
++	const PickPoint* pt, int nest);
++
++static int mc_is_avm1_gone_ng(MovieClip* mc);
++
++static int pickBox(const double m[6], double x0, double y0, double x1, double y1, const PickPoint* pt)
++{
++	const double det = m[0]*m[3] - m[1]*m[2];
++	if (det == 0.0) return 0;
++	const double dx = pt->x - m[4], dy = pt->y - m[5];
++	const double lx = (m[3]*dx - m[2]*dy) / det, ly = (-m[1]*dx + m[0]*dy) / det;
++	return lx >= x0 && lx <= x1 && ly >= y0 && ly <= y1;
++}
++
++// The size of a createTextField field, as mc_get_pixel_aabb_ng reads it.
++static void pickDynamicFieldSize(MovieClip* mc, double* w, double* h)
++{
++	*w = mc->width; *h = mc->height;
++	if (mc->dynamic_props == NULL) return;
++	ActionVar* wp = getProperty((ASObject*)mc->dynamic_props, "_width", 6);
++	ActionVar* hp = getProperty((ASObject*)mc->dynamic_props, "_height", 7);
++	if (wp != NULL) *w = varToDouble(wp);
++	if (hp != NULL) *h = varToDouble(hp);
++}
++
++// The clip of a display-list entry, or NULL. Reads the entry's cached clip and
++// never creates one.
++static MovieClip* pickEntryClip(DisplayObject* e, MovieClip* parent)
++{
++	if (e->instance_name == NULL) return NULL;
++	MovieClip* c = (MovieClip*) e->resolved_mc;
++	if (c != NULL && c->depth != INT_MIN && !c->name_displaced && c->parent == parent
++	    && swf_name_match(c->name, e->instance_name))
++		return c;
++	if (parent != NULL && parent->pick_child_epoch != g_pick_table_epoch) return NULL;
++	MovieClip* named = NULL;
++	for (int i = 0; i < child_mc_count; i++) {
++		c = child_mc_cache[i];
++		if (c == NULL || c->depth == INT_MIN) continue;
++		if (c->display_obj == (void*) e) return c;
++		if (named == NULL && parent != NULL && c->parent == parent && !c->name_displaced
++		    && !mc_is_avm1_gone_ng(c) && swf_name_match(c->name, e->instance_name))
++			named = c;
++	}
++	return named;
++}
++
++static int pickEntry(DisplayObject* e, MovieClip* c, const double m[6], const PickPoint* pt, int nest)
++{
++	extern int ng_hitTestShapeChar(size_t char_id, u16 ratio,
++		double ma, double mb, double mc_m, double md, double mtx, double mty,
++		double test_x, double test_y);
++	extern int ng_buttonHitAreaCovers(size_t char_id, const double m[6], double sx, double sy);
++	extern int ng_getCharBoundsForRatio(size_t char_id, u16 ratio, s32* out_xmin, s32* out_xmax, s32* out_ymin, s32* out_ymax);
++	const CharacterType type = dictionary[e->char_id].type;
++	const double tw[6] = { m[0], m[1], m[2], m[3], m[4] * 20.0, m[5] * 20.0 };
++	if (type == CHAR_TYPE_SPRITE)
++		return pickClip(c, e->sprite_display_list, e->sprite_max_depth, m, pt, nest + 1);
++	if (type == CHAR_TYPE_BUTTON) {
++		// The state on show, as Ruffle has it, or the hit area (which the box
++		// counted). No Flash capture separates the two.
++		return pickClip(c, e->sprite_display_list, e->sprite_max_depth, m, pt, nest + 1)
++		    || ng_buttonHitAreaCovers(e->char_id, tw, pt->x * 20.0, pt->y * 20.0);
++	}
++	if (type == CHAR_TYPE_SHAPE || type == CHAR_TYPE_MORPH_SHAPE || type == CHAR_TYPE_TEXT
++	    || ng_getCharTextfieldIdx(e->char_id) >= 0)
++		return ng_hitTestShapeChar(e->char_id, e->ratio, tw[0], tw[1], tw[2], tw[3], tw[4], tw[5],
++		                           pt->x * 20.0, pt->y * 20.0);
++	s32 x0, x1, y0, y1;
++	return ng_getCharBoundsForRatio(e->char_id, e->ratio, &x0, &x1, &y0, &y1)
++	    && pickBox(m, x0 / 20.0, y0 / 20.0, x1 / 20.0, y1 / 20.0, pt);
++}
++
++static int pickDisplayList(MovieClip* mc, DisplayObject* dl, size_t max, const double m[6],
++	const PickPoint* pt, int nest)
++{
++	extern size_t dictionary_capacity;
++	size_t masked_to = 0;   // entries up to this depth are behind a mask the point misses
++	for (size_t i = 1; i <= max; i++) {
++		DisplayObject* e = &dl[i];
++		if (e->char_id == 0 || e->char_id >= dictionary_capacity) continue;
++		MovieClip* c = pickEntryClip(e, mc);
++		if (c != NULL) c->pick_epoch = g_pick_epoch;
++		if (e->clip_depth == 0) {
++			if (i <= masked_to) continue;
++			if ((pt->flags & PICK_SKIP_INVISIBLE) && (e->as_hidden || (c != NULL && !c->visible))) continue;
++			if (c != NULL && (c->unloaded || mc_is_avm1_gone_ng(c) || actionAvm1IsLiveMasker(c))) continue;
++		}
++		double l[6], w[6];
++		if (c != NULL)
++			getLocalMatrixForEntry(c, e, &l[0], &l[1], &l[2], &l[3], &l[4], &l[5]);
++		else if (!ng_getMatrixFromObj(e, &l[0], &l[1], &l[2], &l[3], &l[4], &l[5]))
++			continue;
++		composeMat2D(m[0], m[1], m[2], m[3], m[4], m[5], l[0], l[1], l[2], l[3], l[4], l[5],
++		             &w[0], &w[1], &w[2], &w[3], &w[4], &w[5]);
++		const int hit = pickEntry(e, c, w, pt, nest);
++		if (e->clip_depth > 0)
++			masked_to = hit ? 0 : e->clip_depth;
++		else if (hit)
++			return 1;
++	}
++	return 0;
++}
++
++// One pass over the clip table notes who has children, so that the walk need not
++// search the table once for every sprite. While `held` (a loop of picks in which
++// no script runs) the notes serve until the table grows.
++static int g_pick_table_held = 0, g_pick_table_count = -1;
++
++void actionHoldPickTable(int held)
++{
++	g_pick_table_held = held;
++	g_pick_table_count = -1;
++}
++
++static void pickBegin(void)
++{
++	g_pick_epoch++;
++	if (g_pick_table_held && g_pick_table_count == child_mc_count) return;
++	g_pick_table_count = child_mc_count;
++	g_pick_table_epoch++;
++	for (int i = 0; i < child_mc_count; i++) {
++		const MovieClip* c = child_mc_cache[i];
++		if (c == NULL || c->depth == INT_MIN || c->parent == NULL) continue;
++		c->parent->pick_child_epoch = g_pick_table_epoch;
++		if (c->as_created || c->ng_textfield_idx == -2) c->parent->pick_script_epoch = g_pick_table_epoch;
++	}
++}
++
++// Clips that scripts made in `mc` and that have no entry in its display list.
++static int pickScriptChildren(MovieClip* mc, const double m[6], const PickPoint* pt, int nest)
++{
++	if (mc->pick_script_epoch != g_pick_table_epoch) return 0;
++	for (int i = 0; i < child_mc_count; i++) {
++		MovieClip* c = child_mc_cache[i];
++		if (c == NULL || c->parent != mc || c->pick_epoch == g_pick_epoch) continue;
++		if (c->depth == INT_MIN || c->unloaded || mc_is_avm1_gone_ng(c)) continue;
++		if (!c->as_created && c->ng_textfield_idx != -2) continue;
++		if ((pt->flags & PICK_SKIP_INVISIBLE) && !c->visible) continue;
++		if (actionAvm1IsLiveMasker(c)) continue;
++		double l[6], w[6];
++		getLocalMatrixForMC(c, &l[0], &l[1], &l[2], &l[3], &l[4], &l[5]);
++		composeMat2D(m[0], m[1], m[2], m[3], m[4], m[5], l[0], l[1], l[2], l[3], l[4], l[5],
++		             &w[0], &w[1], &w[2], &w[3], &w[4], &w[5]);
++		if (c->ng_textfield_idx == -2) {
++			double fw, fh;
++			pickDynamicFieldSize(c, &fw, &fh);
++			if (pickBox(w, 0, 0, fw, fh, pt)) return 1;
++			continue;
++		}
++		DisplayObject* dl = NULL; size_t max = 0;
++		resolveMCDisplayList(c, &dl, &max);
++		if (pickClip(c, dl, max, w, pt, nest + 1)) return 1;
++	}
++	return 0;
++}
++
++// `mc` is NULL for a sprite that has no clip of its own.
++static int pickClip(MovieClip* mc, DisplayObject* dl, size_t max, const double m[6],
++	const PickPoint* pt, int nest)
++{
++	if (nest > PICK_MAX_NEST) return 0;
++	if (mc != NULL) {
++		MovieClip* masker = htMaskOf(mc);
++		if (masker != NULL && avm1_mask_mc_live(masker) && masker != mc) {
++			double w[6];
++			DisplayObject* mdl = NULL; size_t mmax = 0;
++			getConcatMatrixForMC(masker, &w[0], &w[1], &w[2], &w[3], &w[4], &w[5]);
++			resolveMCDisplayList(masker, &mdl, &mmax);
++			if (!pickClip(masker, mdl, mmax, w, pt, nest + 1)) return 0;
++		}
++	}
++	if (dl == NULL && mc != NULL && mc->loaded_dl_shell != NULL) {
++		DisplayObject* shell = (DisplayObject*) mc->loaded_dl_shell;
++		dl = shell->sprite_display_list; max = shell->sprite_max_depth;
++	}
++	if (dl != NULL && pickDisplayList(mc, dl, max, m, pt, nest)) return 1;
++	if (mc == NULL) return 0;
++	if (mc->loaded_image_width > 0
++	    && pickBox(m, 0, 0, mc->loaded_image_width, mc->loaded_image_height, pt)) return 1;
++	if (mc->attached_bitmap_pixels != NULL
++	    && pickBox(m, 0, 0, mc->attached_bitmap_width, mc->attached_bitmap_height, pt)) return 1;
++	if (mc->draw_has_bounds && mc->drawing_state != NULL) {
++		double g[4] = { 0, 0, 0, 0 };
++		for (int k = 0; k < 4; k++) {
++			const double lx = (k & 1) ? mc->draw_xmax : mc->draw_xmin;
++			const double ly = (k & 2) ? mc->draw_ymax : mc->draw_ymin;
++			const double x = m[0]*lx + m[2]*ly + m[4], y = m[1]*lx + m[3]*ly + m[5];
++			if (k == 0 || x < g[0]) g[0] = x;
++			if (k == 0 || y < g[1]) g[1] = y;
++			if (k == 0 || x > g[2]) g[2] = x;
++			if (k == 0 || y > g[3]) g[3] = y;
++		}
++		if (drawingCoversStagePx((const DrawingState*) mc->drawing_state, m, pt->x, pt->y, g)) return 1;
++	}
++	return pickScriptChildren(mc, m, pt, nest);
++}
++
++// Does the clip, picked as a unit, cover stage pixel (mx, my)? A button wrapper
++// is picked on its hit area in every state, a text field on its box.
++static int mc_pick_covers_ng(MovieClip* mc, float mx, float my, int flags)
++{
++	extern int ng_buttonHitAreaCovers(size_t char_id, const double m[6], double sx, double sy);
++	if (mc == NULL || mc->unloaded) return 0;
++	if (MC_IS_TEXTFIELD(mc)) {
++		float x1, y1, x2, y2;
++		return mc_get_pixel_aabb_ng(mc, &x1, &y1, &x2, &y2)
++		    && mx >= x1 && mx <= x2 && my >= y1 && my <= y2;
++	}
++	double w[6];
++	getConcatMatrixForMC(mc, &w[0], &w[1], &w[2], &w[3], &w[4], &w[5]);
++	const DisplayObject* d = (const DisplayObject*) mc->display_obj;
++	if (mc->is_button_mc && d != NULL && d->char_id != 0) {
++		const double tw[6] = { w[0], w[1], w[2], w[3], w[4] * 20.0, w[5] * 20.0 };
++		return ng_buttonHitAreaCovers(d->char_id, tw, mx * 20.0, my * 20.0);
++	}
++	const PickPoint pt = { mx, my, flags };
++	DisplayObject* dl = NULL; size_t max = 0;
++	resolveMCDisplayList(mc, &dl, &max);
++	pickBegin();
++	return pickClip(mc, dl, max, w, &pt, 0);
++}
++
+ // Read the trackAsMenu property from mc->dynamic_props.
+ static int mc_get_track_as_menu_ng(MovieClip* mc)
+ {
+@@ -89805,8 +90036,8 @@ static void mc_call_as2_handler_ng(SWFAppContext* app_context, MovieClip* mc,
+ // the walk is depth-DESCENDING (topmost first), and a clip removed by such a
+ // getter is excluded from the remainder of that pick.
+ //
+-// Our AVM1 picking is AABB-based (mc_get_pixel_aabb_ng), so the substitution
+-// is "use the hit-area clip's AABB instead of the owner's". The property is
++// The substitution is "pick on the hit-area clip instead of the owner"
++// (mc_hit_covers_ng). The property is
+ // resolved once per pick into a small side table (mc_hit_area_pick_begin) that
+ // every consumer in the pick then reads — a getter must not run once per
+ // consumer.
+@@ -89814,7 +90045,7 @@ static void mc_call_as2_handler_ng(SWFAppContext* app_context, MovieClip* mc,
+ // Deliberate deviation from Ruffle, forced by the surrounding model: Ruffle
+ // stops at the FIRST (topmost) hit, so a lower clip's getter never runs once a
+ // higher one hits. Our rollover dispatch is not a topmost pick (every
+-// AABB-containing button-mode clip fires), so the pre-pass resolves every
++// button-mode clip under the pointer fires), so the pre-pass resolves every
+ // button-mode clip's hitArea. That is only observable when two clips both
+ // install a side-effecting hitArea getter; the depth-descending ORDER, which is
+ // what `hitarea_remove_sibling` grades, is exact.
+@@ -89990,7 +90221,7 @@ static int ng_hit_order_cmp(const void* a, const void* b)
+ }
+ 
+ // Begin one mouse pick: resolve every button-mode clip's hitArea, topmost
+-// first. Must run before any mc_hit_pixel_aabb_ng consumer in that pick.
++// first. Must run before any mc_hit_covers_ng consumer in that pick.
+ static void mc_hit_area_pick_begin(SWFAppContext* app_context)
+ {
+ 	extern int actionMCHasButtonHandlers(MovieClip* mc);
+@@ -90035,20 +90266,20 @@ static void mc_hit_area_pick_begin(SWFAppContext* app_context)
+ 	}
+ }
+ 
+-// The AABB a clip picks on for this pick: its resolved hitArea clip's if it has
+-// one, otherwise its own.
+-static int mc_hit_pixel_aabb_ng(MovieClip* mc, float* x1, float* y1, float* x2, float* y2)
++// Does this pick hit the clip: on its resolved hitArea clip if it has one,
++// otherwise on itself?
++static int mc_hit_covers_ng(MovieClip* mc, float mx, float my)
+ {
+ 	for (int i = 0; i < s_hit_area_tbl_count; i++) {
+ 		if (s_hit_area_tbl[i].owner == mc) {
+ 			MovieClip* area = s_hit_area_tbl[i].area;
+ 			if (s_hit_area_tbl[i].blocked) return 0;   // masked hit area: hits nothing
+ 			if (area != NULL && !mc_is_avm1_gone_ng(area))
+-				return mc_get_pixel_aabb_ng(area, x1, y1, x2, y2);
++				return mc_pick_covers_ng(area, mx, my, 0);   // an invisible one still hits
+ 			break;
+ 		}
+ 	}
+-	return mc_get_pixel_aabb_ng(mc, x1, y1, x2, y2);
++	return mc_pick_covers_ng(mc, mx, my, PICK_SKIP_INVISIBLE);
+ }
+ 
+ // s27 w1-avm1-leftovers (item 1): AS-handler clips and DefineButtons share ONE
+@@ -90093,10 +90324,7 @@ void actionDispatchMCPress(SWFAppContext* app_context)
+ 		if (mc_removed_during_pick_ng(mc)) continue;
+ 		if (!ng_mc_pick_visible(mc)) continue;   // invisible owner never picks
+ 
+-		float x1, y1, x2, y2;
+-		if (!mc_hit_pixel_aabb_ng(mc, &x1, &y1, &x2, &y2)) continue;
+-
+-		if (mx < x1 || mx > x2 || my < y1 || my > y2) continue;
++		if (mc->is_button_mc && !mc_hit_covers_ng(mc, mx, my)) continue;
+ 
+ 		mc->mc_as_pressed = 1;
+ 		mc->mc_mouse_inside = 1;
+@@ -90123,10 +90351,7 @@ void actionDispatchMCRelease(SWFAppContext* app_context)
+ 			continue;
+ 		}
+ 
+-		float x1, y1, x2, y2;
+-		int have_bounds = mc_hit_pixel_aabb_ng(mc, &x1, &y1, &x2, &y2);
+-		int inside = have_bounds && ng_mc_pick_visible(mc) &&
+-		             (mx >= x1 && mx <= x2 && my >= y1 && my <= y2);
++		int inside = ng_mc_pick_visible(mc) && mc_hit_covers_ng(mc, mx, my);
+ 
+ 		mc->mc_as_pressed = 0;
+ 
+@@ -90195,10 +90420,16 @@ int actionMCHasButtonHandlers(MovieClip* mc)
+ 	return 0;
+ }
+ 
+-// Whether the mouse (in pixel coords) is inside the MC's pixel AABB.
++// Whether the mouse (in pixel coords) is on the clip's art.
+ // Used by ng_update_button_states to decide whether a button-mode sprite
+ // catches the current hover.
+ int actionMCMouseInsidePick(MovieClip* mc, float mx, float my)
++{
++	return mc_pick_covers_ng(mc, mx, my, PICK_SKIP_INVISIBLE);
++}
++
++// Whether the mouse (in pixel coords) is inside the clip's box.
++static int mc_mouse_inside_box_ng(MovieClip* mc, float mx, float my)
+ {
+ 	float x1, y1, x2, y2;
+ 	if (!mc_get_pixel_aabb_ng(mc, &x1, &y1, &x2, &y2)) return 0;
+@@ -90261,17 +90492,17 @@ static int ng_roll_pick_order_cmp(MovieClip* a, MovieClip* b)
+ static MovieClip* ng_roll_pick_topmost(float mx, float my)
+ {
+ 	MovieClip* picked = NULL;
++	actionHoldPickTable(1);
+ 	for (int i = 0; i < child_mc_count; i++) {
+ 		MovieClip* mc = child_mc_cache[i];
+ 		if (!ng_roll_pick_candidate(mc)) continue;
+ 		if (mc_removed_during_pick_ng(mc) || mc_is_avm1_gone_ng(mc)) continue;
+ 		if (!ng_mc_pick_visible(mc)) continue;
+-		float x1, y1, x2, y2;
+-		if (!mc_hit_pixel_aabb_ng(mc, &x1, &y1, &x2, &y2)) continue;
+-		if (mx < x1 || mx > x2 || my < y1 || my > y2) continue;
+-		if (picked == NULL || ng_roll_pick_order_cmp(mc, picked) > 0)
+-			picked = mc;
++		// The order test is cheap, the hit test is not: it goes last.
++		if (picked != NULL && ng_roll_pick_order_cmp(mc, picked) <= 0) continue;
++		if (mc_hit_covers_ng(mc, mx, my)) picked = mc;
+ 	}
++	actionHoldPickTable(0);
+ 	return picked;
+ }
+ 
+@@ -90303,10 +90534,11 @@ void actionDispatchMCMouseMove(SWFAppContext* app_context)
+ 		// Removed mid-pick by another clip's hitArea getter — no events for it.
+ 		if (mc_removed_during_pick_ng(mc)) continue;
+ 
++		const int roll_candidate = ng_roll_pick_candidate(mc);
+ 		float x1, y1, x2, y2;
+-		if (!mc_hit_pixel_aabb_ng(mc, &x1, &y1, &x2, &y2)) {
++		// A clip without handlers of its own keeps the box.
++		if (!roll_candidate && !mc->is_button_mc && !mc_get_pixel_aabb_ng(mc, &x1, &y1, &x2, &y2))
+ 			continue;
+-		}
+ 
+ 		// Skip this MC if a button-mode ancestor is currently catching the
+ 		// mouse (Ruffle's mouse_pick_avm1 returns the topmost button-mode MC,
+@@ -90319,10 +90551,14 @@ void actionDispatchMCMouseMove(SWFAppContext* app_context)
+ 		// gate). Modelled as "not inside" rather than a `continue` so a clip
+ 		// hidden while hovered still gets its RollOut, exactly as Ruffle's
+ 		// previous-picked vs current-picked derivation would produce.
+-		int now_inside = ng_mc_pick_visible(mc) &&
+-		                 (mx >= x1 && mx <= x2 && my >= y1 && my <= y2);
+-		if (ng_roll_pick_candidate(mc))
++		int now_inside;
++		if (roll_candidate)
+ 			now_inside = (mc == roll_picked);
++		else if (mc->is_button_mc)
++			now_inside = ng_mc_pick_visible(mc) && mc_hit_covers_ng(mc, mx, my);
++		else
++			now_inside = ng_mc_pick_visible(mc) &&
++			             (mx >= x1 && mx <= x2 && my >= y1 && my <= y2);
+ 		mc->mc_mouse_inside = (u8)now_inside;
+ 
+ 		if (!was_inside && now_inside) {
+@@ -91664,16 +91900,12 @@ void actionEndVirtualHoverOnMouse(SWFAppContext* app_context)
+ 	// If the mouse is still over the Tab-hovered MC, no rollOut fires —
+ 	// the virtual hover silently transitions to a real mouse hover.
+ 	// Matches Ruffle: old hovered == new hovered → no events.
+-	float x1, y1, x2, y2;
+-	if (mc_get_pixel_aabb_ng(mc, &x1, &y1, &x2, &y2)) {
+-		float mx = app_context->mouse.stage_x / 20.0f;
+-		float my = app_context->mouse.stage_y / 20.0f;
+-		if (mx >= x1 && mx <= x2 && my >= y1 && my <= y2) {
+-			// Mouse is over the MC — transition to real hover, no events
+-			g_tab_hovered_mc = NULL;
+-			g_mouse_hovered_mc = mc;
+-			return;
+-		}
++	if (mc_pick_covers_ng(mc, app_context->mouse.stage_x / 20.0f,
++	                      app_context->mouse.stage_y / 20.0f, PICK_SKIP_INVISIBLE)) {
++		// Mouse is over the MC — transition to real hover, no events
++		g_tab_hovered_mc = NULL;
++		g_mouse_hovered_mc = mc;
++		return;
+ 	}
+ 	g_tab_hovered_mc = NULL;
+ 	// Fire DoAction rollOut (overUpToIdle = 0x0002)
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index e883d433..526f4daf 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -6644,29 +6644,123 @@ void tagSetBackgroundColor(u8 red, u8 green, u8 blue)
+ #endif
+ }
+ 
+-// Resolve a button's hit-test character ID to a shape or morph shape, following
+-// through nested buttons (e.g. button 6 whose hit char is button 5 → shape 4).
+-// Returns the resolved character (SHAPE or MORPH_SHAPE), or NULL if none.
+-// out_hit_char_id receives the resolved character's char_id (for ng_hitTestShapeChar).
+-static Character* resolve_hit_shape(size_t hit_char_id, u32* out_hit_transform_id,
+-                                    size_t* out_hit_char_id, int depth)
+-{
+-	if (depth > 4) return NULL;  // guard against loops
+-	if (hit_char_id >= dictionary_capacity) return NULL;
+-	Character* hit_ch = &dictionary[hit_char_id];
+-	if (hit_ch->type == CHAR_TYPE_SHAPE || hit_ch->type == CHAR_TYPE_MORPH_SHAPE)
++// ---- The hit area of a button: the union of its HIT records ----------------
++// A record is a shape, morph, text or text field, or a nested button, which
++// stands for its own hit area. Sprites are already replaced by what their first
++// frame shows (SWFRecomp expandHitRecord).
++#define BUTTON_HIT_MAX_NEST 4   // guard against loops
++
++static size_t button_hit_count(const Character* ch)
++{
++	if (ch->button_hits != NULL) return ch->button_hit_count;
++	return ch->button_hit_char_id != 0 ? 1 : 0;
++}
++
++static ButtonHitRecord button_hit_at(const Character* ch, size_t k)
++{
++	if (ch->button_hits != NULL) return ch->button_hits[k];
++	return (ButtonHitRecord) { ch->button_hit_char_id, ch->button_hit_transform_id, 0 };
++}
++
++static int char_can_be_hit(size_t char_id)
++{
++	if (char_id >= dictionary_capacity) return 0;
++	const CharacterType t = dictionary[char_id].type;
++	return t == CHAR_TYPE_SHAPE || t == CHAR_TYPE_MORPH_SHAPE || t == CHAR_TYPE_TEXT
++	    || ng_find_textfield(char_id) >= 0;
++}
++
++// Whether the button has a hit area at all.
++static int button_has_hit_area(size_t char_id, int nest)
++{
++	if (nest > BUTTON_HIT_MAX_NEST || char_id >= dictionary_capacity) return 0;
++	const Character* ch = &dictionary[char_id];
++	if (ch->type != CHAR_TYPE_BUTTON) return char_can_be_hit(char_id);
++	const size_t n = button_hit_count(ch);
++	for (size_t k = 0; k < n; k++)
++		if (button_has_hit_area(button_hit_at(ch, k).char_id, nest + 1)) return 1;
++	return 0;
++}
++
++// Does the hit area of button `char_id`, placed by `xf` (button space to
++// stage twips), cover (sx, sy)?
++static int button_hit_area_covers(size_t char_id, const float* xf, double sx, double sy, int nest)
++{
++	extern int ng_hitTestShapeChar(size_t char_id, u16 ratio,
++	    double ma, double mb, double mc_m, double md, double mtx, double mty,
++	    double test_x, double test_y);
++	if (nest > BUTTON_HIT_MAX_NEST) return 0;
++	const Character* ch = &dictionary[char_id];
++	const size_t n = button_hit_count(ch);
++	for (size_t k = 0; k < n; k++)
+ 	{
+-		if (out_hit_char_id) *out_hit_char_id = hit_char_id;
+-		return hit_ch;
++		const ButtonHitRecord rec = button_hit_at(ch, k);
++		if (rec.char_id >= dictionary_capacity) continue;
++		float c[16];
++		hit_test_mat4_multiply(c, xf, ch->button_hit_td[rec.transform_id]);
++		if (dictionary[rec.char_id].type == CHAR_TYPE_BUTTON)
++		{
++			if (button_hit_area_covers(rec.char_id, c, sx, sy, nest + 1)) return 1;
++		}
++		else if (char_can_be_hit(rec.char_id)
++		         && ng_hitTestShapeChar(rec.char_id, rec.ratio, c[0], c[1], c[4], c[5],
++		                                c[12], c[13], sx, sy))
++			return 1;
+ 	}
+-	if (hit_ch->type == CHAR_TYPE_BUTTON)
++	return 0;
++}
++
++// The same for action.c's clip pick: `m` is the button's world matrix
++// (a, b, c, d, tx, ty in twips). 0 when char_id is not a button.
++int ng_buttonHitAreaCovers(size_t char_id, const double m[6], double sx, double sy)
++{
++	if (char_id >= dictionary_capacity || dictionary[char_id].type != CHAR_TYPE_BUTTON) return 0;
++	const float xf[16] = {
++		(float) m[0], (float) m[1], 0, 0,  (float) m[2], (float) m[3], 0, 0,
++		0, 0, 1, 0,  (float) m[4], (float) m[5], 0, 1
++	};
++	return button_hit_area_covers(char_id, xf, sx, sy, 0);
++}
++
++// Union of the hit area's bounds in button space (twips). 0 = no hit area.
++static int button_hit_area_bounds(size_t char_id, int nest,
++	float* x0, float* y0, float* x1, float* y1)
++{
++	int found = 0;
++	if (nest > BUTTON_HIT_MAX_NEST) return 0;
++	const Character* ch = &dictionary[char_id];
++	const size_t n = button_hit_count(ch);
++	for (size_t k = 0; k < n; k++)
+ 	{
+-		// Follow through to the nested button's hit shape
+-		*out_hit_transform_id = hit_ch->button_hit_transform_id;
+-		return resolve_hit_shape(hit_ch->button_hit_char_id, out_hit_transform_id,
+-		                        out_hit_char_id, depth + 1);
++		const ButtonHitRecord rec = button_hit_at(ch, k);
++		if (rec.char_id >= dictionary_capacity) continue;
++		float bx0, by0, bx1, by1;
++		if (dictionary[rec.char_id].type == CHAR_TYPE_BUTTON)
++		{
++			if (!button_hit_area_bounds(rec.char_id, nest + 1, &bx0, &by0, &bx1, &by1)) continue;
++		}
++		else
++		{
++			s32 cx0, cx1, cy0, cy1;
++			const int tf = ng_find_textfield(rec.char_id);
++			if (!char_can_be_hit(rec.char_id)) continue;
++			if (tf >= 0) ng_getTextFieldBounds(tf, &cx0, &cx1, &cy0, &cy1);
++			else if (!ng_getCharBoundsForRatio(rec.char_id, rec.ratio, &cx0, &cx1, &cy0, &cy1)) continue;
++			bx0 = (float) cx0; bx1 = (float) cx1; by0 = (float) cy0; by1 = (float) cy1;
++		}
++		const float* t = ch->button_hit_td[rec.transform_id];
++		for (int i = 0; i < 4; i++)
++		{
++			const float lx = (i & 1) ? bx1 : bx0, ly = (i & 2) ? by1 : by0;
++			const float x = lx * t[0] + ly * t[4] + t[12], y = lx * t[1] + ly * t[5] + t[13];
++			if (!found) { *x0 = *x1 = x; *y0 = *y1 = y; found = 1; continue; }
++			if (x < *x0) *x0 = x;
++			if (x > *x1) *x1 = x;
++			if (y < *y0) *y0 = y;
++			if (y > *y1) *y1 = y;
++		}
+ 	}
+-	return NULL;
++	return found;
+ }
+ 
+ // All modes (browser-WASM, OFFSCREEN, NO_GRAPHICS): also update DefineButton2
+@@ -6687,11 +6781,6 @@ static void ng_update_button_states_attached(SWFAppContext* app_context, int* fo
+ // parent_xf is the composed transform of the enclosing button's placement,
+ // and parent_mc is the enclosing button's MovieClip context (used as the
+ // "this" scope when firing the nested button's actions).
+-// A button's hit-record transform id indexes the DEFINING movie's own table:
+-// unlike placement ids (ng_cache_transform), tagDefineButton never re-bases it
+-// onto the combined table. NULL = app_context->transform_data, the pure-AVM1
+-// behaviour; ng_update_button_states_in_level sets it for an AVM1 child level.
+-static const float (*g_btn_hit_td)[16] = NULL;
+ 
+ // s26 w2-attached-holder-render: ng_update_button_states runs the walk below
+ // in three phases so that (a) ONE topmost interactive object wins across the
+@@ -6933,39 +7022,14 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
+ 		}
+ 		else if (!(*found_hover))
+ 		{
+-			// Resolve hit-test shape (follows through nested buttons)
+-			u32 resolved_hit_xf_id = ch->button_hit_transform_id;
+-			size_t resolved_hit_char_id = ch->button_hit_char_id;
+-			Character* hit_ch = resolve_hit_shape(ch->button_hit_char_id,
+-			                                      &resolved_hit_xf_id,
+-			                                      &resolved_hit_char_id, 0);
+-			if (hit_ch != NULL)
++			if (button_has_hit_area(obj->char_id, 0))
+ 			{
+-				// Compose: parent_xf * placement * hit-record transform
+ 				const float* place_xf = (const float*)(app_context->transform_data) + obj->transform_id * 16;
+-				const float* hit_xf = g_btn_hit_td != NULL
+-					? g_btn_hit_td[resolved_hit_xf_id]
+-					: (const float*)(app_context->transform_data) + resolved_hit_xf_id * 16;
+-				float temp[16], composed[16];
+-				hit_test_mat4_multiply(temp, parent_xf, place_xf);
+-				hit_test_mat4_multiply(composed, temp, hit_xf);
+-
+-				// Use char-aware hit testing: in NO_GRAPHICS mode, shapes carry
+-				// path data (not triangulated geometry), so we must call into
+-				// ng_hitTestShapeChar which understands path data + bounds.
+-				extern int ng_hitTestShapeChar(size_t char_id, u16 ratio,
+-				    double ma, double mb, double mc_m, double md, double mtx, double mty,
+-				    double test_x, double test_y);
+-				double ma  = (double)composed[0];
+-				double mb  = (double)composed[1];
+-				double mc_m = (double)composed[4];
+-				double md  = (double)composed[5];
+-				double mtx = (double)composed[12];
+-				double mty = (double)composed[13];
+-				int hit = ng_hitTestShapeChar(resolved_hit_char_id, obj->ratio,
+-					ma, mb, mc_m, md, mtx, mty,
++				float xf[16];
++				hit_test_mat4_multiply(xf, parent_xf, place_xf);
++				int hit = button_hit_area_covers(obj->char_id, xf,
+ 					(double)app_context->mouse.stage_x,
+-					(double)app_context->mouse.stage_y);
++					(double)app_context->mouse.stage_y, 0);
+ 
+ 				if (hit)
+ 				{
+@@ -7378,22 +7442,17 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
+ // AVM1-under-AVM2 (action.c actionMouseAvm1ChildrenUnderAvm2): the state
+ // machine above over an AVM1 child's level display list, with the level root
+ // as the timeline its buttons belong to. The caller swaps `dl` in as the global
+-// display_list, exactly as it does around the child's frame funcs. `hit_td`
+-// is the child movie's own transform table (see g_btn_hit_td).
++// display_list, exactly as it does around the child's frame funcs.
+ int ng_update_button_states_in_level(SWFAppContext* app_context,
+-	DisplayObject* dl, size_t dl_max, MovieClip* level_mc,
+-	const float (*hit_td)[16])
++	DisplayObject* dl, size_t dl_max, MovieClip* level_mc)
+ {
+ 	if (app_context->shape_data == NULL) return 0;
+ 	static const float identity[16] = {
+ 		1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1
+ 	};
+ 	int found_hover = 0;
+-	const float (*saved_hit_td)[16] = g_btn_hit_td;
+-	g_btn_hit_td = hit_td;
+ 	ng_update_button_states_in_dl(app_context, dl, dl_max, identity, level_mc,
+ 		NULL, &found_hover);
+-	g_btn_hit_td = saved_hit_td;
+ 	return found_hover;
+ }
+ 
+@@ -7401,15 +7460,10 @@ int ng_update_button_states_in_level(SWFAppContext* app_context,
+ // actionAvm1ChildMousePick): does a visible DefineButton's hit shape in `dl`,
+ // or in any sprite below it, cover stage twips (sx, sy)? No state changes.
+ // Same hit composition as ng_update_button_states_in_dl (placement, then the
+-// hit record), but each placement id is read from the table it indexes and the
+-// hit record from `hit_td`, the defining movie's own table (g_btn_hit_td).
++// hit record), but each placement id is read from the table it indexes.
+ static int ng_button_hit_walk(SWFAppContext* app_context, DisplayObject* dl,
+-	size_t dl_max, const float* parent_xf, const float (*hit_td)[16],
+-	double sx, double sy, int depth)
++	size_t dl_max, const float* parent_xf, double sx, double sy, int depth)
+ {
+-	extern int ng_hitTestShapeChar(size_t char_id, u16 ratio,
+-	    double ma, double mb, double mc_m, double md, double mtx, double mty,
+-	    double test_x, double test_y);
+ 	if (depth > 32) return 0;
+ 	for (size_t i = dl_max; i >= 1; i--)
+ 	{
+@@ -7424,33 +7478,24 @@ static int ng_button_hit_walk(SWFAppContext* app_context, DisplayObject* dl,
+ 		{
+ 			if (obj->sprite_display_list != NULL && obj->sprite_max_depth > 0
+ 			    && ng_button_hit_walk(app_context, obj->sprite_display_list,
+-			                          obj->sprite_max_depth, xf, hit_td, sx, sy,
+-			                          depth + 1))
++			                          obj->sprite_max_depth, xf, sx, sy, depth + 1))
+ 				return 1;
+ 			continue;
+ 		}
+ 		if (ch->type != CHAR_TYPE_BUTTON) continue;
+-		u32 xf_id = ch->button_hit_transform_id;
+-		size_t hc = ch->button_hit_char_id;
+-		if (resolve_hit_shape(ch->button_hit_char_id, &xf_id, &hc, 0) == NULL) continue;
+-		const float* hit_xf = hit_td != NULL ? hit_td[xf_id]
+-			: (const float*)(app_context->transform_data) + xf_id * 16;
+-		float c[16];
+-		hit_test_mat4_multiply(c, xf, hit_xf);
+-		if (ng_hitTestShapeChar(hc, obj->ratio, c[0], c[1], c[4], c[5], c[12], c[13], sx, sy))
+-			return 1;
++		if (button_hit_area_covers(obj->char_id, xf, sx, sy, 0)) return 1;
+ 	}
+ 	return 0;
+ }
+ 
+ int ng_button_hit_in_dl(SWFAppContext* app_context, DisplayObject* dl,
+-	size_t dl_max, const float (*hit_td)[16], double sx, double sy)
++	size_t dl_max, double sx, double sy)
+ {
+ 	if (app_context == NULL || app_context->shape_data == NULL || dl == NULL) return 0;
+ 	static const float identity[16] = {
+ 		1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1
+ 	};
+-	return ng_button_hit_walk(app_context, dl, dl_max, identity, hit_td, sx, sy, 0);
++	return ng_button_hit_walk(app_context, dl, dl_max, identity, sx, sy, 0);
+ }
+ 
+ int ng_update_button_states(SWFAppContext* app_context)
+@@ -7480,7 +7525,9 @@ int ng_update_button_states(SWFAppContext* app_context)
+ 	memcpy(saved_key, g_btn_pick_key, sizeof(saved_key));
+ 	memcpy(saved_path, g_btn_path, sizeof(saved_path));
+ 
+-	// PICK
++	// PICK (no script runs in it)
++	extern void actionHoldPickTable(int held);
++	actionHoldPickTable(1);
+ 	g_btn_phase = BTN_PHASE_PICK;
+ 	g_btn_pick_obj = NULL;
+ 	g_btn_pick_sprite = NULL;
+@@ -7492,6 +7539,7 @@ int ng_update_button_states(SWFAppContext* app_context)
+ 		identity, &root_movieclip, NULL, &unit_hover);
+ 	g_btn_path_n = 0;
+ 	ng_update_button_states_attached(app_context, &unit_hover);
++	actionHoldPickTable(0);
+ 	int found_hover = g_btn_pick_key_n > 0;
+ 	// s27 w1-avm1-leftovers (item 1): publish the outermost pick's winner so
+ 	// action.c's AS-handler clip dispatch (actionDispatchMCPress /
+@@ -17417,6 +17465,12 @@ void tagDefineButton(SWFAppContext* app_context, size_t char_id, frame_func* sta
+ 	dictionary[char_id].button_hit_transform_id = hit_transform_id;
+ 	dictionary[char_id].button_actions = actions;
+ 	dictionary[char_id].button_action_count = action_count;
++	dictionary[char_id].button_hits = NULL;
++	dictionary[char_id].button_hit_count = 0;
++	// The matrix ids of the HIT records are rows of the defining movie's own table:
++	// unlike placement ids (ng_cache_transform), nothing moves them to the combined one.
++	dictionary[char_id].button_hit_td = (const float (*)[16])
++		(g_active_transform_data ? g_active_transform_data : transform_data);
+ 
+ 	// Every build, browser-WASM included: ng_find_button feeds
+ 	// ng_isScriptableAtDepth (GetVariable's name lookup), the auto-instance
+@@ -17426,16 +17480,12 @@ void tagDefineButton(SWFAppContext* app_context, size_t char_id, frame_func* sta
+ 	ng_record_button(char_id);
+ }
+ 
+-// Public accessor: returns the hit-shape character ID for a button character,
+-// or 0 if char_id is not a button. Used by mc_get_pixel_aabb_ng so a sprite
+-// whose only child is a button (with no shape bounds of its own) can derive
+-// an AABB from the button's hit shape — required for onRollOver/onRollOut
+-// dispatch on the wrapping sprite (e.g. ButtonEventsTest's `_root.square1`).
+-size_t ng_getButtonHitCharId(size_t char_id)
++void tagSetButtonHits(SWFAppContext* app_context, size_t char_id, const ButtonHitRecord* hits, size_t count)
+ {
+-	if (char_id >= dictionary_capacity) return 0;
+-	if (dictionary[char_id].type != CHAR_TYPE_BUTTON) return 0;
+-	return dictionary[char_id].button_hit_char_id;
++	(void)app_context;
++	if (char_id >= dictionary_capacity || dictionary[char_id].type != CHAR_TYPE_BUTTON) return;
++	dictionary[char_id].button_hits = hits;
++	dictionary[char_id].button_hit_count = count;
+ }
+ 
+ // Focus-highlight bounds for a BUTTON character (Ruffle
+@@ -17445,8 +17495,8 @@ size_t ng_getButtonHitCharId(size_t char_id)
+ // automatic tab order) off the hit area is what keeps both stable.
+ //
+ // Returns:
+-//    1 = char_id is a button; out_* hold its hit shape's LOCAL (button-space)
+-//        twips AABB with the hit record's placement matrix applied,
++//    1 = char_id is a button; out_* hold its hit area's LOCAL (button-space)
++//        twips AABB: the union of all HIT records, each under its own matrix,
+ //   -1 = char_id is a button whose hit area resolves to nothing (no highlight),
+ //    0 = char_id is not a button (caller falls back to display-list bounds).
+ int ng_getButtonHighlightBounds(size_t char_id, s32* out_xmin, s32* out_xmax,
+@@ -17455,32 +17505,9 @@ int ng_getButtonHighlightBounds(size_t char_id, s32* out_xmin, s32* out_xmax,
+ 	if (char_id >= dictionary_capacity) return 0;
+ 	if (dictionary[char_id].type != CHAR_TYPE_BUTTON) return 0;
+ 
+-	u32 hit_xf_id = dictionary[char_id].button_hit_transform_id;
+-	size_t hit_cid = 0;
+-	Character* hit_ch = resolve_hit_shape(dictionary[char_id].button_hit_char_id,
+-	                                      &hit_xf_id, &hit_cid, 0);
+-	if (hit_ch == NULL || hit_cid == 0) return -1;
+-
+-	s32 xmin, xmax, ymin, ymax;
+-	if (!ng_getCharBoundsForRatio(hit_cid, 0, &xmin, &xmax, &ymin, &ymax))
+-		return -1;
+-
+-	// Apply the hit record's own placement matrix (scale + translate; button
+-	// records are axis-aligned in practice, and the rotation terms would only
+-	// widen an AABB we immediately re-AABB in world space anyway).
+-	if (hit_xf_id > 0) {
+-		float (*td)[16] =
+-			g_active_transform_data ? g_active_transform_data : transform_data;
+-		float sx = td[hit_xf_id][0];
+-		float sy = td[hit_xf_id][5];
+-		float tx = td[hit_xf_id][12];
+-		float ty = td[hit_xf_id][13];
+-		float x0 = (float)xmin * sx + tx, x1 = (float)xmax * sx + tx;
+-		float y0 = (float)ymin * sy + ty, y1 = (float)ymax * sy + ty;
+-		if (x1 < x0) { float t = x0; x0 = x1; x1 = t; }
+-		if (y1 < y0) { float t = y0; y0 = y1; y1 = t; }
+-		xmin = (s32)x0; xmax = (s32)x1; ymin = (s32)y0; ymax = (s32)y1;
+-	}
++	float x0, y0, x1, y1;
++	if (!button_hit_area_bounds(char_id, 0, &x0, &y0, &x1, &y1)) return -1;
++	const s32 xmin = (s32) x0, xmax = (s32) x1, ymin = (s32) y0, ymax = (s32) y1;
+ 
+ 	if (out_xmin) *out_xmin = xmin;
+ 	if (out_xmax) *out_xmax = xmax;
+diff --git a/SWFRecomp/include/context.hpp b/SWFRecomp/include/context.hpp
+index c554440e..029f4d83 100644
+--- a/SWFRecomp/include/context.hpp
++++ b/SWFRecomp/include/context.hpp
+@@ -70,21 +70,8 @@ namespace SWFRecomp
+ 		uint8_t swf_version;
+ 
+ 		// Char IDs of DefineShape / DefineMorphShape definitions seen so far.
+-		// Used by DefineButton2 to prefer SHAPE-typed hit records over sprite/
+-		// button hit records (Ming sometimes adds non-shape characters with
+-		// HIT flag — those have no graphics so resolve_hit_shape returns NULL
+-		// and the button stops responding to hover/press transitions).
+ 		std::set<uint16_t> shape_char_ids;
+ 
+-		// Subset of shape_char_ids whose SHAPE has at least one fill style.
+-		// DefineButton2 prefers a FILLED hit shape over a stroke-only one: a
+-		// button's StateHitTest region is the union of all HitTest records, and
+-		// the invisible filled rectangle (no line styles) is the real clickable
+-		// area. A stroke-only shape only hit-tests on its edges (interior misses
+-		// in both our hit test and Ruffle's shape_hit_test), so picking it as
+-		// the single hit char leaves the button face un-clickable.
+-		std::set<uint16_t> filled_shape_char_ids;
+-
+ 		Context() : inside_function2(false), function2_register_count(0), in_function_body(false), swf_version(0) {}
+ 	};
+ };
+\ No newline at end of file
+diff --git a/SWFRecomp/include/swf.hpp b/SWFRecomp/include/swf.hpp
+index b4323b37..db0dc99c 100644
+--- a/SWFRecomp/include/swf.hpp
++++ b/SWFRecomp/include/swf.hpp
+@@ -428,6 +428,13 @@ namespace SWFRecomp
+ 		// our test corpus. See `ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md`.
+ 		std::set<u16> defined_chars;
+ 
++		// A character of a button's hit area, under its matrix in button space.
++		struct HitPiece { u16 char_id; u16 ratio; MATRIX matrix; };
++		// Frame 1 of every DefineSprite so far, by depth (expandHitRecord).
++		std::map<u16, std::map<u16, HitPiece>> hit_sprite_frames;
++		static MATRIX identityMatrix();
++		void expandHitRecord(const HitPiece& rec, std::vector<HitPiece>& out, int depth);
++
+ 		// Cross-DoAction backward-jump support: maps the absolute SWF address of
+ 		// each DoAction body's first byte to the script function name we emitted
+ 		// for that DoAction. Consulted by parseActions when a JUMP/IF target
+diff --git a/SWFRecomp/src/swf.cpp b/SWFRecomp/src/swf.cpp
+index cc35d0c8..065d86a0 100644
+--- a/SWFRecomp/src/swf.cpp
++++ b/SWFRecomp/src/swf.cpp
+@@ -6186,6 +6186,8 @@ namespace SWFRecomp
+ 					u8 has_clip_actions;
+ 				};
+ 				std::vector<std::vector<LocalFramePlacement>> sprite_placements_per_frame;
++				// What frame 1 shows, for a button that has this sprite as a HIT record.
++				std::map<u16, HitPiece> sprite_first_frame;
+ 
+ 				sprite_definitions << "void " << sp << "_frame_" << to_string(sprite_frame_i)
+ 								   << "(SWFAppContext* app_context)" << endl
+@@ -6348,6 +6350,7 @@ namespace SWFRecomp
+ 								while (sprite_placements_per_frame.size() <= fi)
+ 									sprite_placements_per_frame.push_back({});
+ 								sprite_placements_per_frame[fi].push_back({depth, char_id, (u16)0, (u8)0, (u8)0});
++								if (fi == 0) sprite_first_frame[depth] = { char_id, 0, matrix };
+ 							}
+ 
+ 							break;
+@@ -6439,10 +6442,12 @@ namespace SWFRecomp
+ 							// time, after the full root dictionary is built).
+ 
+ 							size_t transform_id = current_transform;
++							MATRIX sp_matrix = identityMatrix();
+ 							if (has_matrix)
+ 							{
+ 								MATRIX matrix;
+ 								parseMatrix(matrix);
++								sp_matrix = matrix;
+ 								recompileMatrix(matrix, transform_data);
+ 								current_transform += 1;
+ 							}
+@@ -7121,6 +7126,20 @@ namespace SWFRecomp
+ 									(u8)0,
+ 									(u8)(clip_action_count > 0 ? 1 : 0)
+ 								});
++								if (fi == 0)
++								{
++									if (has_clip_depth)
++										sprite_first_frame.erase(depth);
++									else if (has_character && !(move && sprite_first_frame.count(depth)))
++										sprite_first_frame[depth] = { char_id, has_ratio ? ratio_val : (u16)0, sp_matrix };
++									else if (sprite_first_frame.count(depth))
++									{
++										HitPiece& piece = sprite_first_frame[depth];
++										if (has_character) piece.char_id = char_id;
++										if (has_ratio) piece.ratio = ratio_val;
++										if (has_matrix) piece.matrix = sp_matrix;
++									}
++								}
+ 							}
+ 
+ 							break;
+@@ -7143,6 +7162,7 @@ namespace SWFRecomp
+ 								while (sprite_placements_per_frame.size() <= fi)
+ 									sprite_placements_per_frame.push_back({});
+ 								sprite_placements_per_frame[fi].push_back({depth, (u16)0, (u16)0, (u8)1, (u8)0});
++								if (fi == 0) sprite_first_frame.erase(depth);
+ 								(void)char_id;
+ 							}
+ 
+@@ -7164,6 +7184,7 @@ namespace SWFRecomp
+ 								while (sprite_placements_per_frame.size() <= fi)
+ 									sprite_placements_per_frame.push_back({});
+ 								sprite_placements_per_frame[fi].push_back({depth, (u16)0, (u16)0, (u8)1, (u8)0});
++								if (fi == 0) sprite_first_frame.erase(depth);
+ 							}
+ 
+ 							break;
+@@ -7493,6 +7514,8 @@ namespace SWFRecomp
+ 						 << sp << "_frame_starts, "
+ 						 << to_string(sprite_frame_i) << ");";
+ 
++				hit_sprite_frames[sprite_id] = sprite_first_frame;
++
+ 				// Generate per-sprite frame label table and registration call
+ 				if (!sprite_labels.empty())
+ 				{
+@@ -7705,8 +7728,7 @@ namespace SWFRecomp
+ 				// Collect button records by state
+ 				struct ButtonRecord { u16 char_id; u16 depth; MATRIX matrix; u32 cxform_id; };
+ 				std::vector<ButtonRecord> up_records, over_records, down_records;
+-				int hit_char_id = -1;
+-				MATRIX hit_matrix;
++				std::vector<HitPiece> hit_records;
+ 
+ 				while (true)
+ 				{
+@@ -7873,37 +7895,15 @@ namespace SWFRecomp
+ 					if (flags & 0x01) up_records.push_back(rec);
+ 					if (flags & 0x02) over_records.push_back(rec);
+ 					if (flags & 0x04) down_records.push_back(rec);
+-					if (flags & 0x08) {
+-						// A button's StateHitTest region is the union of ALL
+-						// HitTest records; we approximate it with a single shape.
+-						// Rank candidates so we keep the one that best represents
+-						// the clickable face:
+-						//   2 = filled shape (the invisible hit rectangle — the
+-						//       real clickable area; its interior hit-tests)
+-						//   1 = stroke-only shape (only its edges hit-test, so
+-						//       the interior of the button face misses)
+-						//   0 = non-shape (sprite/button: no graphics, resolves
+-						//       to NULL hit shape)
+-						// Prefer a strictly higher rank; on a tie keep the LAST
+-						// (matches the prior "last shape wins" behavior so
+-						// single-hit-shape buttons are unchanged). This fixes
+-						// buttons (e.g. Minesweeper's Start, cid 53) whose last
+-						// HitTest record is a stroke-only border (cid 52) placed
+-						// after the filled hit rectangle (cid 48).
+-						auto rank_of = [&](u16 cid) -> int {
+-							if (context.filled_shape_char_ids.count(cid) > 0) return 2;
+-							if (context.shape_char_ids.count(cid) > 0) return 1;
+-							return 0;
+-						};
+-						int new_rank = rank_of(char_id);
+-						int prev_rank = (hit_char_id < 0) ? -1 : rank_of((u16)hit_char_id);
+-						if (new_rank >= prev_rank) {
+-							hit_char_id = char_id;
+-							hit_matrix = matrix;
+-						}
+-					}
++					if (flags & 0x08) hit_records.push_back({ char_id, 0, matrix });
+ 				}
+ 
++				// The hit area is the union of all HIT records. A sprite counts with
++				// what its first frame shows.
++				std::vector<HitPiece> hit_pieces;
++				for (auto& rec : hit_records)
++					expandHitRecord(rec, hit_pieces, 0);
++
+ 				// A state without records shows nothing: Flash takes the previous
+ 				// state's children off the stage and puts none on (golden
+ 				// from_gnash/misc-ming.all/ButtonPropertiesTest, which has no OVER
+@@ -7948,14 +7948,26 @@ namespace SWFRecomp
+ 								   << "\t" << bp << "_frame_down," << endl
+ 								   << "};" << endl << endl;
+ 
+-				// Emit hit-test shape transform
+-				u32 hit_transform_id = 0;
+-				if (hit_char_id >= 0)
++				// Emit the hit area: the first piece goes in the tagDefineButton call,
++				// a longer list in its own table.
++				u32 hit_transform_id = (u32) current_transform;
++				for (auto& piece : hit_pieces)
+ 				{
+-					hit_transform_id = (u32) current_transform;
+-					recompileMatrix(hit_matrix, transform_data);
++					recompileMatrix(piece.matrix, transform_data);
+ 					current_transform += 1;
+ 				}
++				bool hit_table = hit_pieces.size() > 1 || (hit_pieces.size() == 1 && hit_pieces[0].ratio != 0);
++				if (hit_table)
++				{
++					sprite_forward_decls << "extern ButtonHitRecord " << bp << "_hits[];" << endl;
++					sprite_definitions << "ButtonHitRecord " << bp << "_hits[] =" << endl
++									   << "{" << endl;
++					for (size_t i = 0; i < hit_pieces.size(); i++)
++						sprite_definitions << "\t" << "{ " << charId(hit_pieces[i].char_id) << ", "
++										   << to_string(hit_transform_id + i) << ", "
++										   << to_string(hit_pieces[i].ratio) << " }," << endl;
++					sprite_definitions << "};" << endl << endl;
++				}
+ 
+ 				// Parse button actions
+ 				struct BtnAction { u16 condition; std::string func_name; };
+@@ -8048,10 +8060,15 @@ namespace SWFRecomp
+ 				context.tag_main << "\t" << "tagDefineButton(app_context, "
+ 								 << charId(button_id) << ", "
+ 								 << bp << "_state_funcs, "
+-								 << charId(hit_char_id >= 0 ? hit_char_id : 0) << ", "
+-								 << to_string(hit_transform_id) << ", "
++								 << charId(hit_pieces.empty() ? 0 : hit_pieces[0].char_id) << ", "
++								 << to_string(hit_pieces.empty() ? 0 : hit_transform_id) << ", "
+ 								 << (btn_actions.empty() ? "NULL" : bp + "_actions") << ", "
+ 								 << to_string(btn_actions.size()) << ");" << endl;
++				if (hit_table)
++					context.tag_main << "\t" << "tagSetButtonHits(app_context, "
++									 << charId(button_id) << ", "
++									 << bp << "_hits, "
++									 << to_string(hit_pieces.size()) << ");" << endl;
+ 
+ 				// Skip any remaining bytes
+ 				cur_pos = tag_body_start + button_tag_length;
+@@ -8098,6 +8115,38 @@ namespace SWFRecomp
+ 		return (u8)(linearToSrgb(result) * 255.0f + 0.5f);
+ 	}
+ 	
++	MATRIX SWF::identityMatrix()
++	{
++		return { 1.0f, 1.0f, 0.0f, 0.0f, 0, 0 };
++	}
++
++	// One HIT record of a button as the drawable characters it is made of. Only
++	// sprites are replaced: by the characters of their first frame, with the
++	// matrices composed. A mask inside such a sprite neither hits nor clips.
++	void SWF::expandHitRecord(const HitPiece& rec, std::vector<HitPiece>& out, int depth)
++	{
++		auto it = hit_sprite_frames.find(rec.char_id);
++		if (it == hit_sprite_frames.end())
++		{
++			out.push_back(rec);
++			return;
++		}
++		if (depth > 16) return;
++		const MATRIX& o = rec.matrix;
++		for (auto& entry : it->second)
++		{
++			const MATRIX& i = entry.second.matrix;
++			HitPiece piece = entry.second;
++			piece.matrix.scale_x = o.scale_x * i.scale_x + o.rotateskew_1 * i.rotateskew_0;
++			piece.matrix.rotateskew_0 = o.rotateskew_0 * i.scale_x + o.scale_y * i.rotateskew_0;
++			piece.matrix.rotateskew_1 = o.scale_x * i.rotateskew_1 + o.rotateskew_1 * i.scale_y;
++			piece.matrix.scale_y = o.rotateskew_0 * i.rotateskew_1 + o.scale_y * i.scale_y;
++			piece.matrix.translate_x = (s32) lroundf(o.scale_x * i.translate_x + o.rotateskew_1 * i.translate_y) + o.translate_x;
++			piece.matrix.translate_y = (s32) lroundf(o.rotateskew_0 * i.translate_x + o.scale_y * i.translate_y) + o.translate_y;
++			expandHitRecord(piece, out, depth + 1);
++		}
++	}
++
+ 	void SWF::recompileMatrix(MATRIX matrix, std::stringstream& out)
+ 	{
+ 		out << std::fixed << std::setprecision(15)
+@@ -9362,7 +9411,7 @@ namespace SWFRecomp
+ 					shape_bounds_ymax = (s32) shape_tag.fields[5].value;
+ 
+ 					// Track this char_id as a shape (SHAPE or MORPH_SHAPE) so
+-					// DefineButton2 can prefer shape hit records over sprite ones.
++					// placements can tell shapes from other characters.
+ 					context.shape_char_ids.insert(shape_id);
+ 
+ 					// Register shape/morph/font char_id for place-before-define tracking.
+@@ -9505,12 +9554,6 @@ namespace SWFRecomp
+ 					}
+ 					all_fill_style_counts.push_back(fill_style_count);
+ 
+-					// Track shapes that carry at least one fill style so
+-					// DefineButton2 can prefer a filled hit shape (the real
+-					// clickable area) over a stroke-only one.
+-					if (fill_style_count > 0)
+-						context.filled_shape_char_ids.insert(shape_id);
+-
+ 					// LINESTYLEARRAY
+ 					shape_tag.clearFields();
+ 					shape_tag.setFieldCount(1);
+diff --git a/ruffle-tests/verify_output.py b/ruffle-tests/verify_output.py
+index 4035ed85..43466abc 100644
+--- a/ruffle-tests/verify_output.py
++++ b/ruffle-tests/verify_output.py
+@@ -2322,6 +2322,8 @@ def generate_child_movie_file(child_swf_name, child_recomp_dir, build_dir, swf_f
+             lines.append(f"extern frame_func {prefix}_{m.group(1)}[];")
+         for m in re.finditer(r'^ButtonAction\s+(button_\d+_actions)\s*\[\]', tag_main_text, re.MULTILINE):
+             lines.append(f"extern ButtonAction {prefix}_{m.group(1)}[];")
++        for m in re.finditer(r'^ButtonHitRecord\s+(button_\d+_hits)\s*\[\]', tag_main_text, re.MULTILINE):
++            lines.append(f"extern ButtonHitRecord {prefix}_{m.group(1)}[];")
+         for m in re.finditer(r'^ClipAction\s+(clip_actions_\d+)\s*\[\]', tag_main_text, re.MULTILINE):
+             lines.append(f"extern ClipAction {prefix}_{m.group(1)}[];")
+     # Forward declarations for any draws.c arrays referenced from tagMain.

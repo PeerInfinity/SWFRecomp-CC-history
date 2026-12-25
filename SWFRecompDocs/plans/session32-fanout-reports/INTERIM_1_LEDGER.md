@@ -68,6 +68,16 @@ Row lists: `interim-baseline-graphics.json`, `interim-2-graphics.json`, `interim
 **Interim 3 runs:** graphics `51687788704` (`full`, `images=true`) and no-graphics `51687791066` (`full`), both at `ac363c83e`. Expected against interim 2: trace +7 on old rows and 19 new rows, so
 **5,174 of 5,345**; pictures 640 + 4 + 5 new = **649**. No loss expected.
 
+**Interim 3 result: both runs done, merged into master.** Row lists: `interim-3-graphics.json`, `interim-3-no-graphics.json` here.
+
+| axis | interim 2 | interim 3 | lost |
+|---|---|---|---|
+| trace, graphics | 5,148 of 5,326 | **5,173 of 5,345** (93 ruffle_matched, 79 mismatch) | 1 |
+| trace, no-graphics | 5,146 of 5,326 | **5,171 of 5,345** (93, 81) | the same 1 |
+| pictures | 640 pass, 110 fail | **649 pass**, 106 fail | 0 |
+
+The loss: `avm1/get_variable_in_scope` prints the "Parameters of primitive types" line since `069b39ee3`; its golden does not have it. A Flash capture decides between the golden and our rule.
+
 ### Landed after interim 3 started (graded by interim 4)
 
 | slot | state | trace | images | notes |
