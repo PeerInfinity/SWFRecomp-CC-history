@@ -43,6 +43,8 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 36 | w3-morph-scan, second delivery | `71ee370c3` | `avm2_morph` stays pass with Flash's trace | nine morph fixtures get a picture, new, pass | `avm1_child_shapes_low` 294 to 222, `avm2_child_shapes_low` 117 to 45 |
 | 37 | w3-draw-text | `3646b3cf2` | **`regression/avm1_draw_blend_modes` fail to pass**; new `avm1_draw_text`, `avm2_draw_text` pass | the two new ones pass | `away3d_advanced_shallow_water_demo` 3,082 to 2,547 |
 | 38 | w2-loaded-spawn | `e56e29afd` | new `avm1_loaded_movie_spawn` passes | none | - |
+| 39 | w3-delete-property | `df075de6c` | none | none | speed: 3 to 100 times fewer instructions at 3,200 properties or clips |
+| 40 | w3-place-memory | `d0f9ae27c` | none | none | memory: `place_1600` flat at 94 MB instead of 29 MB more per frame |
 
 **Not landed yet:** `w1-avm2-ops` (delivered; no status moves expected). Its open point: clang does up to 12 % more work for the generated code. Time the browser build and the frame on a real GPU before deciding on the inline `add`.
 
