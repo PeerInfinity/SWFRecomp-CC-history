@@ -1,0 +1,8 @@
+**One and two levels in the blend modes (IMPLEMENTATION, fidelity).**
+
+`visual/blend_modes/{darken,multiply,screen,lighten,difference,invert,hardlight,overlay}` keep 3,500 to 75,000 channels off by exactly 1 or 2 levels, inside their tolerance; `add` and `subtract` are exact since `86167da26`. `avm2/displayobject_blendmode` has a box of 4,800 pixels that is (215, 213, 86) in the golden and 212 in ours. The usual cause is an arithmetic that Flash does in whole levels and our shader in floats (`w1-translucent-report.md`, leads).
+1. **First find out whose goldens these are** (`session27-fanout-reports/golden-provenance.md`, `flash_fixes/fixes.json`). For every row that has no Flash capture, put the row under LOCAL ORACLE REQUESTS (picture, direct, `--screen`: `draw()` paints these modes wrongly) in an interim push within an hour. The coordinator puts the results in `wave-3-captures/blend_modes/` of the history repo. Fit nothing to a golden that is not Flash's.
+2. Fit the whole-level formula of each mode offline (premultiplied or straight, where it cuts, where it rounds), on part of the pixels, then test it on the rest and on `avm2/bitmapdata_draw`-type traces, which use the CPU twin `blend_mode_apply`.
+3. One set of formulas for the composite shader, the CPU twin and the AVM1 `draw`.
+Headline rows: every `visual/blend_modes/*`, `avm2/blend_*`, `avm2/displayobject_blendmode`, `from_shumway/acid/acid-blend*`, `regression/*blend*`, `regression/*layer*`.
+Lower the tolerance or the limit of a `regression/` row only against a Flash golden. The shaders are shared with the browser: count the instructions added per pixel.

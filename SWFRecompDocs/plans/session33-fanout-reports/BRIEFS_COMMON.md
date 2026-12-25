@@ -246,3 +246,12 @@ what you and CI grade against (the original is kept as `<file>.upstream`). Read 
 Three sessions stopped for hours on a permission prompt. Each had called `rm` on a path with a shell variable in it. Nobody is there to answer a prompt.
 So plan the work without removals: give each run a new output directory (`run1`, `run2`), stage files by name instead of cleaning the tree first, and leave old build output where it is.
 If a removal is really needed, leave it to the end and name it in the report for the coordinator.
+
+## Wave 3 addendum (2026-12-25)
+
+- Everything in the wave 2 addendum still holds. Landed since: `LEDGER.md` #14 to #22. Text at HIGH is scanned, `draw()` of AVM2 follows `stage.quality`, uploads send only what changed.
+- `DisplayObject.instance_name` and `sprite_display_list` become read-only with `w2-clip-tables` (use `dlSetName`, `dlSetList`, `dlEntryCopy`).
+- **Still to land, all in or near `render_webgpu.c` and `tag.c`:** `w1-high-scan-cost`, `w1-clip-masks`, `w2-definefont4`. Merge `origin/master` before your final checks.
+- Slugs start with `w3-`: the coordinator's watcher waits for `<slug>.patch` as well as for the report.
+- Captures of this wave appear in `wave-3-captures/`. Ask early: push an interim report with the SWF and the request in its first lines.
+- **On Dawn and rows:** `avm2/stage3d_texture_bytearray_compressed_alpha` differs on some GPUs and passes on CI; `regression/avm2_gradient_focal_steps` is red by one pixel on purpose.
