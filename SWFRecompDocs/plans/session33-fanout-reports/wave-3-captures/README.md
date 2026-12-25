@@ -13,3 +13,7 @@
 
 `avm1_draw_blend_modes` was captured twice: with `null` for the matrix `BitmapData.draw` returns -4 and draws nothing, so the movie now passes `new Matrix()`; the trace kept here is the second one.
 | `fill_paints/` | requests 1 to 5 of `w3-fill-paints` | `direct_shot.py`, `run_trace.py` | the four `translucent_bitmap` traces differ from ours in the JPEG with alpha (`src3`: Flash cuts `c * a / 255`); `avm2_child_bitmap_fill_*`: the two halves of `draw()` differ in Flash |
+| `fill_paints/*_invisible_paint_*.png` | request 1 of the second delivery of `w3-fill-paints` | `direct_shot.py` | all four hold (20, 40, 160) and (0, 160, 40) only, as ours: goldens of the four rows |
+| `clip_masks/` | the requests of both deliveries of `w1-clip-masks` | `run_image.py` (`*.draw.png`), `direct_shot.py` (`*.direct.png`), `run_trace.py` | half-pixel ties go up in the window and to even in `draw()` (38 px); `avm1_scrollrect_made_clips` equal to ours; `draw()` applies the scrollRect of the drawn clip and of its children, not of a parent |
+| `loaded_spawn/` | the requests of `w2-loaded-spawn` | `run_trace.py`, `run_image.py` | a drawing-only copy has `_currentframe` 0; the order of load, enterFrame and unload lines of copies differs from ours |
+| `enterframe_goto/` | the requests of `w2-enterframe-goto` | `run_trace.py` | the order after loads is as ours; a waiting `onUnload` runs after both root scripts, ours ran it inside the goto |

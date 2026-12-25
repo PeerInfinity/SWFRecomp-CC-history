@@ -45,6 +45,8 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 38 | w2-loaded-spawn | `e56e29afd` | new `avm1_loaded_movie_spawn` passes | none | - |
 | 39 | w3-delete-property | `df075de6c` | none | none | speed: 3 to 100 times fewer instructions at 3,200 properties or clips |
 | 40 | w3-place-memory | `d0f9ae27c` | none | none | memory: `place_1600` flat at 94 MB instead of 29 MB more per frame |
+| 41 | w2-enterframe-goto | `6167daff9` | new `avm1_enterframe_handler_goto`, `avm1_loaded_holder_enterframe_order` pass | none | - |
+| 42 | w3-fill-paints, second delivery | `3bb72c77c` | **`regression/avm{1,2}_translucent_bitmap_{high,low}` fail to pass**; new `avm{1,2}_bitmap_above_alpha`, `avm{1,2}_invisible_paint_{high,low}` pass | the 16 fixtures and the four `invisible_paint` get Flash's pictures, new, pass | many bitmap rows at HIGH nearer to Flash, table in its report |
 
 **Not landed yet:** `w1-avm2-ops` (delivered; no status moves expected). Its open point: clang does up to 12 % more work for the generated code. Time the browser build and the frame on a real GPU before deciding on the inline `add`.
 
@@ -86,6 +88,8 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
   Trace: graphics 5,304 pass / 85 / 80 of 5,469, no-graphics 5,302 / 85 / 82. `avm2/xml_property_is_enumerable` passes; of the 35 new rows 30 pass, and the five that were to be red are.
   Pictures: 758 pass / 55 fail / 9 ignored of 822. `from_shumway/bitmapbuttons` passes, six new ones pass, none lost. `edittext_selection` 02 still fails.
   Locally the rows `loader_jpegxr` and `loader_jpegxr_alpha` fail (no JPEG XR library on the maintainer's machine); CI has it.
+
+- #8: **running**, graphics (full, images) 51822222287 and no-graphics (full) 51822225276, both on `3974aed13`: landings 34 to 38.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 
