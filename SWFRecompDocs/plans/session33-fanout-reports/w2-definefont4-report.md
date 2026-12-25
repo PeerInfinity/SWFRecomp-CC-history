@@ -1,11 +1,73 @@
+**SECOND DELIVERY** (adds `w2-definefont4-2.patch`, after the Flash capture of `textline_shaping`; the first patch is unchanged).
+
 # w2-definefont4: ligatures, kerning and curves of DefineFont4 text
 
-Status: final. The branch is merged with master `86167da2`, and the patch applies to that.
+Status: final. The branch is merged with master `e89027e4`.
+
+## Second delivery
+
+**Apply `w2-definefont4-2.patch` on top of the first patch** (`git apply --binary`; it holds a SWF and a picture). The first patch was not on master when I made this one, so I could not base it on master.
+
+### Verdicts
+
+1. **The trace of the capture is exact now**, all 11 widths. Two fixes:
+   - *Kerning:* the `kern` table counts when GPOS kerns nothing, even if GPOS has a `kern` feature.
+   - *Width:* the line width is cut **up** to a whole twip (5036.4 to 5037, 4686.6 to 4687, 5015.4 to 5016).
+2. **The picture is not close: 35,603 channels.** Flash draws these lines with a different renderer. `renderingMode="cff"`, the default of `FontDescription`, is antialiased **even at LOW** and has its horizontal stems hinted. `visual/definefont4` sets `normal`, which I read from the running movie.
+   **So verdict 2 of the first delivery ("Flash draws these letters unhinted, no hinter is needed") holds for `renderingMode="normal"` only.** We ignore `renderingMode` and draw everything as `normal`.
+3. **`draw()` of a TextLine:** Flash's `draw()` has the same coverage as the line on the stage, to one level, so it needs no rule of its own. Ours lands in the same place. Our solid ink is one level off: opaque (0,0,0) against Flash's (0,1,0), alpha 0.5 (239,128,112) against (238,129,112).
+4. **The 8 px of `visual/definefont4`: no progress.** All letters of the capture are in `cff` mode, so they say nothing about how `normal` cuts a curve. A second probe is ready, see "Oracle request 2".
+5. **Regression fixture added:** `regression/avm2_textline_shaping`, golden = the Flash trace and picture. Its picture budget is our present distance (35,603), so it guards against getting worse and **does not mean that the picture is right**.
+
+### What `cff` mode is, and its price
+
+`w2-definefont4/cff_mode_model/model.py` compares the capture with an offline model: FreeType's CFF hinter (which is Adobe's), pens rounded to a quarter pixel, 8-bit coverage, one contrast curve. Six unkerned lines, about 11,500 inked pixels:
+
+| model | off by more than 2 levels | more than 8 | more than 32 |
+|---|---|---|---|
+| hinted, pens on 1/4 px | 1,130 | 232 | 20 |
+| hinted, pens on 1/8 px | 2,158 | 1,502 | 436 |
+| hinted, whole-pixel pens | 3,202 | 2,804 | 2,188 |
+| unhinted, pens on 1/4 px | 2,480 | 2,232 | 1,734 |
+
+The curve is read from the same pixels (the most common Flash level for each coverage), so these counts are a little kind to the model. The curve darkens less in the middle: coverage 63 gives about 37, 131 gives 85, 159 gives 106, 199 gives 142.
+
+I did not build it: this is the full hinter at which the brief says to stop. What it needs:
+
+- recompiler: horizontal stem hints per glyph, and the blue zones and standard stem width of the Private dict;
+- runtime: the hint map (stems and zones to a piecewise linear map in y, per glyph and size), in the manner of Adobe's published algorithm;
+- a coverage fill for glyphs at LOW, with the curve, and the same for `draw()`;
+- `renderingMode` and `cffHinting` read from the FontDescription.
+
+One slot, I would say. The gain in the corpus is nil today: the only DefineFont4 row with a picture uses `normal`. Movies that use the default come out wrong at LOW; HIGH has no capture.
+
+### Still open after the capture
+
+- **Which source kerned TestFont.** Its GPOS pair lookup says it has 0 pair sets but holds three, with the same values as its `kern` table. Flash may use the `kern` table (what we do) or ignore the bad count. The second probe tells them apart.
+- Whether size plays a part beside `renderingMode` (46 px in `normal`, 30 px in `cff`), and what `cffHinting="none"` does. The second probe has both.
+
+### Checks
+
+On the delivered tree: the 39 rows of the table below give the same results as after the first patch, trace and picture, and so do the other `regression` text rows. No-graphics: `avm2/` `textline_metrics`, `textblock_recreate_text_line_width`, `textline_atom_index_at_char_index`, `textline_splitting_basic`, `textline_validity`, `textblock_createline_fte` and `regression/` `avm2_textline_recreate_reset`, `avm2_textline_shaping` pass. I did not repeat the render canary: `visual/definefont4` is its only member with a DefineFont4 line, and that is in the table.
+
+New files, all in the second patch: `ruffle-tests/tests/swfs/regression/avm2_textline_shaping/{create_test_swf.py,output.expected.png,output.txt,test.swf,test.toml}`. Beside the report: `w2-definefont4/cff_mode_model/model.py`, `w2-definefont4/textline_normal/{create_test_swf.py,test.toml}`.
+
+**Ledger of the second patch:** `regression/avm2_textline_shaping` is new and passes on both axes. Nothing else moves. Grade with `categories=full`.
+
+### Oracle request 2
+
+**FLASH**, the movie of `w2-definefont4/textline_normal/`, trace and picture, LOW. Make it with `python3 create_test_swf.py` in that directory; `test.swf` must have md5 `8d425fab782b05d885c890c200069fc2`. Every letter of the face in `normal` at 8 sizes (for the 8 px), `cff` at 46 px, both modes without hinting at 30 px, and TestFont with another value in its `kern` table: line 12 is 84 wide if Flash uses that table, 90 if it uses GPOS.
+
+---
+
+# First delivery
+
+What follows is the first report. Where the capture has answered or corrected something, it is marked.
 
 ## Verdicts
 
 1. **`visual/definefont4`: 3,474 wrong channels (1,158 px) to 24 (8 px), still failing** (limit 0, tolerance 0). The trace still passes. No row changes status.
-2. **Stem hinting: refuted.** Flash draws these letters unhinted, so no hinter is needed and nothing has to be priced. The wrong stems came from us: a DefineFont4 face had no glyph path, so its glyphs were sampled at pixel centres and not with Flash's LOW scan.
+2. **Stem hinting: refuted** *(for `renderingMode="normal"` only, see above)*. Flash draws these letters unhinted, so no hinter is needed and nothing has to be priced. The wrong stems came from us: a DefineFont4 face had no glyph path, so its glyphs were sampled at pixel centres and not with Flash's LOW scan.
 3. **"fi" ligature: confirmed, landed.** The golden has the font's own `fi` glyph. Ligatures follow `ElementFormat.ligatureLevel` (default `common`).
 4. **Kerning: landed, but it is not a cause of this row.** The movie's TextFlow sets `kerning="off"`, and all 25 glyph pens of the golden are the rounded sums of the unkerned advances. Kerning when it is on is checked against HarfBuzz only, **not against Flash**.
 5. **`BitmapData.draw(TextLine)`: landed.** It drew nothing. It has no Flash capture yet.
@@ -120,15 +182,17 @@ I did not run the whole `regression` suite, only the rows above and the canary's
 
 *Completion mechanism:* a Flash LOW capture of one DefineFont4 face at several sizes, which gives many more curves to pin the rounding of the midpoint. The probe movie below adds letters at a second size.
 
-**Not known for Flash** (we follow the OpenType rules): kerning when on or `auto`; the levels other than `common`; whether a face whose GPOS names no default language is kerned (we do not); whether the `kern` table is used when GPOS has a `kern` feature that kerns nothing (we do not); antialiasing of `draw()` at LOW.
+**Not known for Flash** *(answered by the capture, except where "Still open" above says otherwise)* (we follow the OpenType rules): kerning when on or `auto`; the levels other than `common`; whether a face whose GPOS names no default language is kerned (we do not); whether the `kern` table is used when GPOS has a `kern` feature that kerns nothing (we do not); antialiasing of `draw()` at LOW.
 
 ## `NO_GO_REGISTER.md`, line 80
 
 The line now says: "Left: the font's "fi" ligature (GSUB), kerning (GPOS) and CFF stem hints, which the recompiler drops". Two of those three causes are wrong. Replace that sentence with:
 
-> s33 (w2-definefont4): 3,474 to 24 channels (8 px). It was the "fi" ligature and the wrong sampling of the CFF outlines, not kerning (the movie turns it off) and not stem hints (Flash draws these outlines unhinted). Left: how Flash rounds the midpoint of one curve of the "e" at LOW.
+> s33 (w2-definefont4): 3,474 to 24 channels (8 px). It was the "fi" ligature and the wrong sampling of the CFF outlines, not kerning (the movie turns it off) and not stem hints (Flash draws these outlines unhinted at `renderingMode="normal"`, which this movie sets). Left: how Flash rounds the midpoint of one curve of the "e" at LOW.
 
-Reopen criterion: a Flash LOW capture of more DefineFont4 glyphs.
+Reopen criterion: a Flash LOW capture of more DefineFont4 glyphs in `normal` mode.
+
+A new line for the register: `renderingMode="cff"` (the default) is not implemented; Flash hints and antialiases it even at LOW. Price and model: section "What `cff` mode is" of this report.
 
 ## EXPECTED-FLIP LEDGER
 
@@ -145,6 +209,6 @@ No status flips on either axis, and no other row should move. `BitmapData.draw` 
 
 ## LOCAL ORACLE REQUESTS
 
-1. **FLASH**, the movie of `w2-definefont4/textline_shaping/`, trace and picture, LOW, 400 x 450. Make it first with `python3 create_test_swf.py` in that directory (needs the downloaded `visual` and `avm2` mirrors); `test.swf` must have md5 `3d5a41df0048722eca8b2509f776555c`. Eleven TextLines with their widths, over three faces, with kerning on, off and `auto` and all five ligature levels; then the first line drawn twice into a bitmap, the second time red at alpha 0.5. It answers every "not known" above. Then make it a `regression/` fixture, with Flash's output as the golden; I made none, because the only output I have is ours.
+1. *(Done: `wave-2-captures/textline_shaping/`.)* **FLASH**, the movie of `w2-definefont4/textline_shaping/`, trace and picture, LOW, 400 x 450. Make it first with `python3 create_test_swf.py` in that directory (needs the downloaded `visual` and `avm2` mirrors); `test.swf` must have md5 `3d5a41df0048722eca8b2509f776555c`. Eleven TextLines with their widths, over three faces, with kerning on, off and `auto` and all five ligature levels; then the first line drawn twice into a bitmap, the second time red at alpha 0.5. It answers every "not known" above. Then make it a `regression/` fixture, with Flash's output as the golden; I made none, because the only output I have is ours.
 
    Our widths, to compare with: Exo2K `on` 234.35, `auto` 234.35, `off` 251.8; Exo2 `on` 251.8; Exo2K `off` at `none` and `minimum` 256.6, at `uncommon` and `exotic` 250.75; TestFont `ab` 60 with kerning on or off, `abcd` 120.
