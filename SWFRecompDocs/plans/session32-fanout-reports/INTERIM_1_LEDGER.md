@@ -129,8 +129,25 @@ No-graphics (`interim-4-no-graphics.json`): **5,197** of 5,364 (89 rm, 78 mismat
 | coordinator | `fb31d2ccd` | +2 new rows | +2 new (`avm2_layer_group_alpha_high`, `_erase_high`) | painted alpha 0 erases an ALPHA layer's group at HIGH too |
 | coordinator | `9f8562f4c` | +2 new rows | +2 new (`avm2_displacement_modes`, `lowq_pen_ties`) | several displacement filters in one frame each get their own map; `draw` of a gradient at HIGH reads one ramp entry: a few pictures with `BitmapData.draw` of a gradient may move by a few levels |
 | 23 goldens (RULED) | `7201a51d1` | +4 against interim 4: `get_variable_in_scope`, `GradientFillTest` (fp10), `loadMovieTest`, `ButtonEventsTest`; `global_proto_decls_delete` stays rm (2 warning lines) | +1 `from_shumway/gradient`; `acid-gradient` misses by 3 channels, `acid-gradient-0` by 2; the filter rows count the distance to Flash now | 175 `fixes.json` entries |
+| w3-avm1-small | `5af53178a` | +13 new rows | none | string targets, method scope, `XMLNode`, `fileList`, blurs without room |
+| w3-pixel-tail | `33967d549` | none | +5: `avm2/bitmapdata_opaque`, `avm2/blend_scroll`, `visual/simple_shapes/text_field_mask`, gnash `place_object_test`, `from_shumway/gradientTransform` | |
+| w3-lowq-residues | `f6640a96d` | +2 new rows | +2 new, + `visual/fonts/glyph`; many failing text rows move toward Flash | |
+| w3-avm2-media | `7377bf3f3` | +4 new rows; `from_shumway/esc` 0 to 1 line | none | second version; the first was refuted by captures |
+| w4-turned-objects | `15206ab56` | +4 new rows | +4 new, on budgets | |
+| w4-filter-rows | `db0d40d2e` | none | none; `visual/filters/bevel` 7,075 to 6,274 | |
+| w3-avm1-children | `003ff26fd` | +5 new rows | none | |
+| coordinator | `4e654a374` | -1: `regression/avm2_timeline_gradients` (see below) | see below | merge fix and fixture goldens |
+| 13 goldens (7 RULED) | `c7f739174` | +1 `from_shumway/flash_text_TextField`; `file_reference_list_browse_{select,cancel}` stay passes; `avm2/sprite_dropTarget` stays rm | pass: `text/auto_size/{width,height,return}`, `acid-bitmap-draw_quality_low`, `scroll_rect_mask`, `avm2_button_scroll_rect`; still fail: `acid-text-6`, `-x`, `-escape` | 188 `fixes.json` entries |
 
-- **Watch `avm2/away3d_advanced_shallow_water_demo`:** w2-filters makes it slower, about 18 s expected on CI against the 30 s limit. A timeout there would be a trace loss. It was not run locally after the merge.
+**Interim 5** runs at `c7f739174`: graphics 51723905727 (`full`, pictures), no-graphics 51723920972 (`full`). Expected trace, graphics: 32 new rows, all pass; +4 (goldens above), +1, -1: **5,235 of 5,396**.
+Pictures: grade by name; the rows above are the prediction.
+
+- **A bug that only the merge had:** w3-lowq-residues added a fifth field to `LowqSpan`, w3-pixel-tail read the same spans as four integers. `blend_scroll` and `bitmapdata_opaque` failed and `acid-bitmap-draw_quality_low` timed out. Fixed, with an assertion on the size.
+- **Turned `scrollRect` at LOW:** the finer rounding grid of w4-filter-rows moved children by a pixel in 2 of 32 cells, away from Flash. Whole twips again when the parent is off the twip grid (`tag.c`, `lowq_tsnap_delta`).
+- **`avm2_timeline_gradients` and `_stroke_gradient`:** the goldens were our own old output. Since `9f8562f4c` ours equals Flash in three of the four values that were wrong. Left: `getPixel` of a reflected linear ramp exactly at its end, `5f00` where Flash has `6000`. An honest miss, not a regression.
+- **Checked locally after the merge:** 44 trace rows, 72 pictures, then 32 rows again after the last fixes. The failing pictures have the numbers of the slots' reports.
+- **`BitmapData.draw` of a translucent gradient** is still up to 3 levels off (`draw_grad`): no fixture made.
+- **Watch `avm2/away3d_advanced_shallow_water_demo`:** w2-filters makes it slower, about 18 s expected on CI against the 30 s limit. A timeout there would be a trace loss. Locally it passes, 17.7 s.
 - **Checked locally after the merge:** 41 filter, blend, cached-bitmap, text and turned-object rows for w2-filters, then 18 layer and blend rows for the HIGH rule (`$R/ptimg.sh`). The rows that fail are failures the w2-filters
   report lists, plus `avm2/blend_scroll`, which has the same 391 channels as in interim 3 and the same picture without the HIGH rule.
 - **The two `_high` rows pass on a budget** of 4,226 and 3,828 channels, which is what we differ by today, at edges. Without the rule the alpha row has 6,334; the erase row does not change.
