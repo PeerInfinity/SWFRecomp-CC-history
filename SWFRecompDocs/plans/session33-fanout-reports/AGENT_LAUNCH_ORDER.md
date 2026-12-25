@@ -25,6 +25,19 @@ Baseline: graphics and pictures `51735087421` (results `533cd79d3`), no-graphics
 
 Slots 1 to 12 launched 2026-12-25 00:01 PT (base: master `2ebe3ad2e`, code `d69e2afb5`). Slots 13 to 15 (`w1-high-text`, `w1-turned-gradients`, `w1-clip-masks`) launched about 00:35 PT, after the captures (`pre-launch-oracles/`).
 
+## Wave 2 (cloud)
+
+| # | slug | session id / outcome |
+|---|---|---|
+| 1 | w2-gradient-spread | session_018CoDi7sch39odMJu2pyMDW |
+| 2 | w2-arc-joins | session_018CoDi4huTCwdrVeSwSojGm |
+| 3 | w2-loaded-spawn | session_018CoDi5iYS3nrj8pTj6VstA |
+| 4 | w2-enterframe-goto | session_018CoDi4NWt8Z1Er57BASp9E |
+| 5 | w2-definefont4 | session_018CoDi5Wb6RwqbnQc3ecm3W |
+| 6 | w2-clip-tables | session_018CoDi7dzeXdmgjbsicZp5b |
+
+Launched 2026-12-25 02:26 PT, base master `acd6e697e`. More follow once the four open renderer slots of wave 1 have landed.
+
 ## Local one-task sessions
 
 - Browser ladder #1 `browser-loaded-clicks`: brief `browser-loaded-clicks-prompt.md`; launched 00:29 PT.
