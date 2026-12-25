@@ -1,22 +1,69 @@
-SECOND DELIVERY (**interim**): scrollRect in `BitmapData.draw()`, and text fields in scrolled clips
+SECOND DELIVERY: scrollRect in `BitmapData.draw()`, and text fields in scrolled clips
 
-## LOCAL ORACLE REQUESTS (second delivery, open)
+Status: **FINAL**. Base: `origin/master` `3974aed1`, which holds the first delivery and `w3-draw-text`. The patch holds only the second delivery. Both legs were measured on the same box (lavapipe).
 
-The movies are in `SWFRecompDocs/plans/session33-fanout-reports/w1-clip-masks-probes/<name>/test.swf`; the generator is `regression/_lib/scroll_rects.py`, whose head explains the cells.
+## Verdicts
 
-1. FLASH: `avm1_draw_scrollrect_edges`, image, frame 1, one picture (either tool; it shows an opaque bitmap at 1:1). Fractional, scaled, turned and nested crops in `draw()` at LOW, MEDIUM and HIGH.
-2. FLASH: `avm2_draw_scrollrect`, image, frame 1, one picture. The same for AVM2, plus a `Bitmap` with a `scrollRect`.
-3. FLASH: `avm1_scrollrect_text`, image, frame 1, `run_image.py`, once at LOW and once at HIGH. Fields in scrolled clips.
-4. FLASH: `avm1_attached_readback`, trace, frame 1, direct. Only to confirm lead 3, which our side refutes.
+1. **AVM1 `draw()`: landed**, at LOW, MEDIUM and HIGH. The drawn clip's own `scrollRect` and those of the clips in it move and crop; a parent's does not. Equal to Flash's trace.
+2. **AVM2 `draw()` did not do it at all. Landed**, the same rule, also for a `Bitmap` with its own `scrollRect`.
+3. **Text fields in a scrolled clip on the stage: landed.** They were neither moved nor cropped.
+4. **Lead 3 is refuted.** `blendMode`, `cacheAsBitmap` and `opaqueBackground` read back right from an attached clip, in Flash and in ours.
 
-## State
+Rules read off the captures:
 
-- AVM1 `draw()` applies the scrollRect of the drawn clip and of the clips in it, not a parent's. It equals Flash's trace (`wave-3-captures/clip_masks/scrollrect_draw.lnx.txt`) in both build modes.
-- AVM2 `draw()` did not apply it at all. It now follows the same rule; no Flash capture of AVM2 yet.
-- How a crop on a fractional place is rounded and antialiased is a guess until requests 1 and 2 are answered.
-- `w3-draw-text` was not on master, so `origin/fanout/w3-draw-text` (`1f384038`) is merged into this branch.
-- Fields in scrolled clips: not started, waits for request 3.
-- `w1-clip-masks.patch` is still that of the first delivery.
+- Above LOW the scroll is rounded to the grid of the quality (1/2 or 1/4 px), then taken **up** to a whole px, as on the stage.
+- Above LOW `draw()` puts **every child** on the grid of the quality. The old comment "a child's fraction stays there" was wrong; `avm*_draw_text` stay exact.
+- Above LOW all that a scrolled clip holds is **one object**: each of a pixel's 16 sub-pixels takes the topmost path of any child, and the average is floored.
+- A `Bitmap` in AVM2 `draw()`: a pixel centre exactly on the border of two texels takes the first, with the inverse matrix in 16.16.
+
+**CI needed:** `graphics`, `categories=full`, `images=true` (pictures move), and a `no-graphics` leg.
+
+## New files
+
+In `ruffle-tests/tests/swfs/regression/`: `avm1_draw_scrollrect/`, `avm1_draw_scrollrect_edges/`, `avm2_draw_scrollrect/`, `avm1_scrollrect_text_low/`, `avm1_scrollrect_text_high/`, `avm1_attached_readback/`, `_lib/scroll_rects.py` (writes the last five).
+Not in the patch: `w1-clip-masks-probes/` beside this report.
+
+Changed: `avm2_cpu_raster.{c,h}`, `avm2_bitmap.c`, `action.c`, `tag.c`, `render_canary_tests.txt` (4 rows at the end), `regression/README.md` (4 rows).
+
+## Before and after
+
+Channels off / over 16 / over 64 / largest, against Flash's picture.
+
+| regression row | master | patch |
+|---|---|---|
+| `avm1_draw_scrollrect_edges` | 616,209 / 604,316 / 279,231 / 255 | **2,881 / 1,338 / 682 / 255** (1,070 px) |
+| `avm2_draw_scrollrect` | 676,413 / 664,093 / 302,852 / 255 | **2,991 / 1,469 / 822 / 255** (1,106 px) |
+| `avm1_scrollrect_text_low` | 17,553 / 16,852 / 13,877 / 255 | **4,800 / 4,095 / 3,094 / 255** (1,600 px) |
+| `avm1_scrollrect_text_high` | 22,916 / 20,386 / 14,877 / 255 | **7,001 / 4,380 / 3,103 / 255** (2,899 px) |
+| `avm1_draw_scrollrect` (trace) | fails, both modes | passes, both modes |
+| `avm1_attached_readback` (trace) | passes, both modes | passes, both modes |
+| the 9 headline rows of the first delivery | | same channel counts in both legs |
+
+The budgets of the four pictures are the counts above, at tolerance 0. Most of what is left in the two text rows is glyphs of a device font that this build does not have (columns 2 and 3).
+
+## Checks
+
+- 37 neighbour rows (54 pictures: `draw()`, drawing API, edit text, `scrollRect`) captured on both trees: **all byte-identical**, no status change.
+- Graphics: 52 of 52 `draw` and scroll rows pass. No-graphics: 105 of 105 rows pass (text, `draw`, scroll).
+- **Not run:** the full canary and regression suites, and a browser build. The browser arm compiles the same code, but nothing was tested there.
+
+## EXPECTED-FLIP LEDGER (second delivery)
+
+- New rows, all pass, trace axis: the six above. Pixel axis: the four pictures.
+- No other row is expected to flip on either axis. Pictures that may move: any that `draw()` at MEDIUM or HIGH a container whose children stand on fractions off the grid, or an AVM2 `Bitmap` at exact half pixels. None of the 54 did.
+
+## Not finished
+
+1. **LOW, exact .5 ties** in cells scaled by 1.3 or turned by (.9, .3): 63 to 83 px a cell, a shift of one px. Flash's 16.16 matrices fall just off the tie; ours round to 1/1280 px first (`bd_tsnap`, `bd1_tsnap`). To finish: compose the matrices of `draw()` in 16.16 and drop that rounding, against these two pictures.
+2. **Turned text above LOW**: 79 to 125 px a cell, nearly all one level. It is painted through a layer of its own, not as part of the one object. To finish: clip its glyph spans in `avm2_cpu_raster_glyphs` instead.
+3. **The crop border above LOW**: 1 to 14 px a cell. We multiply coverages where Flash cuts sub-pixels. To finish: cut the spans in `cpu_high_add` with the crop's.
+4. **A field scaled by 1.3 in a holder at (.3, .6), HIGH**: about 170 px, largest 80. Cause not found.
+5. **The crop border on the stage at HIGH** (`avm1_scrollrect_text_high`, row 2): each object is cut on its own, so what lies under it shows through. That is the stencil of `render_webgpu.c`, which I was told not to edit.
+6. Hit tests and `getBounds` of scrolled clips: still open from the first delivery.
+
+## LOCAL ORACLE REQUESTS
+
+None open.
 
 ---
 
