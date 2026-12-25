@@ -64,3 +64,10 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | w3-pixel-tail | session_018CoDi89yCCkpKio2gxDr1S |
 | w3-avm2-media | session_018CoDi6FU2wnsuKLXX2efke |
 | w3-speed | session_018CoDi3PG1xrG19UKfa7v91 |
+
+## Wave 4, launched 2026-12-24 by `s32-coordinator-4`
+
+| slot | base | cloud session |
+|---|---|---|
+| w4-turned-objects | `7201a51d1` | session_018CoDi4HtaJhTuKHa2RNEqV |
+| w4-filter-rows | `7201a51d1` | (see the launch log line below) |
