@@ -110,6 +110,17 @@ Coordinator follow-ups:
 - **Runs:** graphics 51704416806, no-graphics 51704419591, at `2ef4a2be8`.
 - **Mouse replay works** (`--type-after` a line that appears once the window is there): `loadMovieTest` and `ButtonEventsTest` differ from their goldens only in trailing blanks (Linux only: the replay does not run on Windows, so a ruling is needed).
 
+**Interim 4 result (graphics; merged into master).** Row list: `interim-4-graphics.json`.
+
+| axis | interim 3 | interim 4 | lost |
+|---|---|---|---|
+| trace, graphics | 5,173 of 5,345 (93 rm, 79 mismatch) | **5,199** of 5,364 (89 rm, 76 mismatch) | none |
+| pictures | 649 pass, 106 fail | **672** pass, 88 fail (18 gains, 5 new rows) | none |
+
+Both equal the prediction. Five failing text pictures moved well away from their goldens (`text/auto_size/{width,height,return}`, `fonts/embed_matching/{match_style,fallback_preferences}`), as
+`w1-lowq-scenes-report.md` had announced. The three `auto_size` goldens are Ruffle's, and ours is now 6, 1 and 849 px from the Flash LOW captures: golden candidates, they need a Windows capture. For the two `embed_matching` rows there is no Flash LOW capture.
+The no-graphics run was still going when this was written.
+
 ### Landed after interim 4 started (graded by interim 5)
 
 | Slot | Commit | Expected trace | Expected pictures | Notes |
