@@ -39,6 +39,19 @@ Slots 1 to 12 launched 2026-12-25 00:01 PT (base: master `2ebe3ad2e`, code `d69e
 
 Launched 2026-12-25 02:26 PT, base master `acd6e697e`. More follow once the four open renderer slots of wave 1 have landed.
 
+## Wave 3 (cloud)
+
+| # | slug | session id / outcome |
+|---|---|---|
+| 1 | w3-morph-scan | session_018CoDi6gnXwpLoGsxsZu98o |
+| 2 | w3-draw-text | session_018CoDi4gqDnyTVkJviW4o9F |
+| 3 | w3-scaled-window | session_018CoDi4WydqU1AdYG3863iC |
+| 4 | w3-blend-levels | session_018CoDi61vT6RdEpKsdes1qE |
+| 5 | w3-xml-enumerable | session_018CoDi5YNjzZzn38ZPH1wsp |
+| 6 | w3-delete-property | session_018CoDi5ExW614NdG13wSbHX |
+
+Launched 2026-12-25 06:11 PT, base master `a41ad895e`.
+
 ## Local one-task sessions
 
 - Browser ladder #1 `browser-loaded-clicks`: brief `browser-loaded-clicks-prompt.md`; launched 00:29 PT.
