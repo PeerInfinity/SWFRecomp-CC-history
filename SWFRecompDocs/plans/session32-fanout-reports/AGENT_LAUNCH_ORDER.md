@@ -71,3 +71,4 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 |---|---|---|
 | w4-turned-objects | `7201a51d1` | session_018CoDi4HtaJhTuKHa2RNEqV |
 | w4-filter-rows | `7201a51d1` | session_018CoDi4yc27MhCRstfVKLb3 |
+| w4-high-raster | master, plus `fanout/w3-pixel-tail` | launched after the first two |
