@@ -1,0 +1,937 @@
+diff --git a/SWFModernRuntime/src/avm2/avm2_gc.c b/SWFModernRuntime/src/avm2/avm2_gc.c
+index 1dd45577..efa4a708 100644
+--- a/SWFModernRuntime/src/avm2/avm2_gc.c
++++ b/SWFModernRuntime/src/avm2/avm2_gc.c
+@@ -546,6 +546,14 @@ static void trace_vector(Avm2Object* o)
+ //   and for avm2/dictionary_weak_keys; larger heaps keep their live-size
+ //   watermark, i.e. their cadence;
+ // - a display object key is held strongly while the heap is that small.
++//
++// Two more kinds are held in a small heap, once the mark is done
++// (weak_dict_hold; FP32 capture weak_kinds, two runs):
++// - a key that refers back to itself: no count drops to zero, so only a full
++//   collection could free it. It stayed for all 310 frames and 843,000 allocations;
++// - a BitmapData. It went at frame 30 of a 30 fps movie, before that frame had
++//   allocated anything, so we drop these keys once a second. (One frame rate
++//   was measured: the second is a reading of it.)
+ #define WEAK_DICT_WATERMARK (512u * 1024)
+ #define WEAK_DICT_SMALL_HEAP (8u * 1024 * 1024)
+ static Avm2Object** g_weak_dicts = NULL;  // reached by this cycle's mark
+@@ -578,6 +586,75 @@ static int weak_dict_note(Avm2Object* o)
+ 	return 1;
+ }
+ 
++#define WEAK_TRIAL_BUDGET 20000   // objects one collection may walk looking for cycles
++static int g_weak_trial = 0;              // trace_object is only looking, not marking for good
++static int64_t g_weak_tick = -1;          // frames begun: 0 is the one that runs the constructor
++static int64_t g_weak_bitmap_due = 0;     // tick that drops the held BitmapData keys (0: none held)
++
++static void trace_object(Avm2Object* o);
++
++static void gc_drain(void)
++{
++	while (g_wl_count > 0) trace_object(g_wl[--g_wl_count]);
++}
++
++// Does an unreachable key refer back to itself? Marks what it reaches, then
++// takes those marks back. (Strings keep theirs: they die one collection later.)
++static int weak_key_in_cycle(Avm2Object* key, uint32_t* budget)
++{
++	uint32_t dicts = g_weak_dict_count, next = 0;
++	g_weak_trial = 1;
++	trace_object(key);
++	while (!avm2_gc_is_marked(key) && next < g_wl_count && *budget > 0)
++	{
++		(*budget)--;
++		trace_object(g_wl[next++]);
++	}
++	g_weak_trial = 0;
++	int found = avm2_gc_is_marked(key);
++	for (uint32_t i = 0; i < g_wl_count; i++)
++		g_wl[i]->gc_mark = ((g_gc_epoch - 1) << 1) | (g_wl[i]->gc_mark & 1);
++	g_wl_count = 0;
++	g_weak_dict_count = dicts;
++	return found;
++}
++
++static int is_bitmap_data(Avm2Context* ctx, const Avm2Object* o)
++{
++	for (const Avm2Class* c = o->cls; c != NULL; c = c->super_class)
++		if (c == ctx->builtins.bitmapdata_class) return 1;
++	return 0;
++}
++
++// Runs on a complete mark: marks the unreachable keys that Flash would still
++// hold. A held key can reach another weak dictionary, which joins the list.
++static void weak_dict_hold(Avm2Context* ctx)
++{
++	uint32_t budget = WEAK_TRIAL_BUDGET;
++	int drop_bitmaps = g_weak_bitmap_due != 0 && g_weak_tick >= g_weak_bitmap_due;
++	if (drop_bitmaps) g_weak_bitmap_due = 0;
++	for (uint32_t i = 0; i < g_weak_dict_count; i++)
++	{
++		for (Avm2DynProp* p = g_weak_dicts[i]->dyn_props; p != NULL; p = p->next)
++		{
++			if (p->dead || p->key_obj == NULL || avm2_gc_is_marked(p->key_obj)) continue;
++			if (is_bitmap_data(ctx, p->key_obj))
++			{
++				if (drop_bitmaps) continue;
++				if (g_weak_bitmap_due == 0)
++				{
++					int64_t second = avm2_generated_frame_rate / 256;
++					if (second < 1) second = 1;
++					g_weak_bitmap_due = (g_weak_tick / second + 1) * second;
++				}
++			}
++			else if (budget == 0 || !weak_key_in_cycle(p->key_obj, &budget)) continue;
++			avm2_gc_mark_object(p->key_obj);
++			gc_drain();
++		}
++	}
++}
++
+ static void weak_dict_sweep(void)
+ {
+ 	g_weak_dict_live = g_weak_dict_count > 0;
+@@ -608,8 +685,10 @@ static void trace_object(Avm2Object* o)
+ 		// string's inline bytes, which must survive as long as the prop does.
+ 		if (p->name.utf8 != NULL) avm2_gc_mark_string_bytes(p->name.utf8);
+ 	}
++	// The cache of bound methods is ours: `o.f` does not make `o` refer to
++	// itself in avmplus, so it is no edge for weak_key_in_cycle.
+ 	WHY_SET("bound_method", 0);
+-	for (Avm2BoundMethod* bm = o->bound_methods; bm != NULL; bm = bm->next)
++	for (Avm2BoundMethod* bm = g_weak_trial ? NULL : o->bound_methods; bm != NULL; bm = bm->next)
+ 	{
+ 		avm2_gc_mark_object(bm->fn);
+ 	}
+@@ -1082,11 +1161,9 @@ static void gc_collect(Avm2Context* ctx)
+ 	avm2_gc_mark_roots_flixel(ctx);
+ 
+ 	// Drain: trace every marked object's edges (may mark more).
+-	while (g_wl_count > 0)
+-	{
+-		Avm2Object* o = g_wl[--g_wl_count];
+-		trace_object(o);
+-	}
++	gc_drain();
++	if (!g_gc_mark_failed && g_weak_dict_count > 0 && g_weak_keep_display != NULL)
++		weak_dict_hold(ctx);
+ 
+ 	if (g_gc_time) t_trace = gc_now_ms();
+ 	if (g_why_tab != NULL) why_report();
+@@ -1218,6 +1295,7 @@ void avm2_gc_maybe_collect(Avm2Context* ctx)
+ {
+ 	if (!g_gc_configured) gc_configure();
+ 	if (!g_gc_enabled) return;
++	g_weak_tick++;
+ 	if (g_sweeping)
+ 	{
+ 		// A cycle is already in flight — retire another slice of it. Marking
+@@ -1226,7 +1304,8 @@ void avm2_gc_maybe_collect(Avm2Context* ctx)
+ 		return;
+ 	}
+ 	if (g_gc_bytes_since_collect < g_gc_watermark
+-	    && (g_gc_enroll_cap == 0 || g_gc_enrolled_since_collect < g_gc_enroll_cap))
++	    && (g_gc_enroll_cap == 0 || g_gc_enrolled_since_collect < g_gc_enroll_cap)
++	    && (g_weak_bitmap_due == 0 || g_weak_tick < g_weak_bitmap_due))
+ 		return;
+ 	gc_collect(ctx);
+ }
+diff --git a/SWFModernRuntime/src/avm2/avm2_net.c b/SWFModernRuntime/src/avm2/avm2_net.c
+index 8e59a2f8..af4072c5 100644
+--- a/SWFModernRuntime/src/avm2/avm2_net.c
++++ b/SWFModernRuntime/src/avm2/avm2_net.c
+@@ -1931,6 +1931,7 @@ typedef struct Avm2NetStreamExt
+ 	Avm2Value client;                   // defaults to the stream itself
+ 	Avm2Value pending_meta;             // queued onMetaData argument
+ 	uint8_t has_pending_meta;
++	double buffer_time;                 // seconds; stored, nothing waits for it
+ } Avm2NetStreamExt;
+ 
+ static Avm2NetStreamExt* ns_ext(Avm2Activation* act)
+@@ -1944,6 +1945,7 @@ static Avm2Value ns_init(Avm2Activation* act)
+ 	Avm2NetStreamExt* e = ns_ext(act);
+ 	if (e == NULL) return avm2_undefined();
+ 	e->client = act->this_val;
++	e->buffer_time = 0.1;
+ 	return avm2_undefined();
+ }
+ 
+@@ -2331,6 +2333,7 @@ typedef struct NsVideoStream
+ 	NsAudio audio;                // FLV audio tap (computeSpectrum)
+ 	// Ruffle streams.rs status-event state (s24 w2-avm2-netstream-sound).
+ 	uint8_t playing;
++	uint8_t ended;                // 1: stopped at its end, 2: by a seek past the last keyframe
+ 	uint8_t has_seek;
+ 	double queued_seek_ms;
+ 	uint32_t gen;                 // bumped by every play(): "source replaced"
+@@ -2382,6 +2385,25 @@ static void ns_video_start(Avm2Object* ns, const unsigned char* data, size_t len
+ 	v->stream_time = 0;
+ 	v->loaded = 0;
+ 	v->playing = 1;
++	v->ended = 0;
++	v->has_seek = 0;
++	v->gen++;
++}
++
++// close(): the stream sends nothing more and its numbers read 0 (FP32 on the
++// AVM1 side, capture ns_live_seek). The last picture stays; play() starts anew.
++static void ns_video_close(NsVideoStream* v)
++{
++	video_decoder_destroy(v->dec);
++	v->dec = NULL;
++	v->codec_id = 0;
++	ns_audio_reset(&v->audio);
++	v->data = NULL;
++	v->len = 0;
++	v->offset = 0;
++	v->stream_time = 0;
++	v->playing = 0;
++	v->ended = 0;
+ 	v->has_seek = 0;
+ 	v->gen++;
+ }
+@@ -2456,63 +2478,117 @@ static void ns_video_tag(NsVideoStream* v, const unsigned char* body, size_t siz
+ }
+ 
+ static Avm2Context* g_ns_ctx;
+-static void ns_status(Avm2Object* ns, const char* code, const char* desc)
++static void ns_status_level(Avm2Object* ns, const char* code, const char* desc,
++                            const char* level)
+ {
+ 	if (g_ns_ctx == NULL || ns == NULL) return;
+ 	static const char* const k3[3] = { "code", "description", "level" };
+ 	static const char* const k2[2] = { "code", "level" };
+-	const char* v3[3] = { code, desc, "status" };
+-	const char* v2[2] = { code, "status" };
++	const char* v3[3] = { code, desc, level };
++	const char* v2[2] = { code, level };
+ 	Avm2Object* ev = desc != NULL
+ 		? avm2_net_status_event_new(g_ns_ctx, k3, v3, 3)
+ 		: avm2_net_status_event_new(g_ns_ctx, k2, v2, 2);
+ 	if (ev != NULL) avm2_dispatch_event(g_ns_ctx, ns, ev);
+ }
+ 
+-// Ruffle execute_seek over the bundled bytes: snap to the keyframe at or
+-// before (backward) / at or after (forward) the offset.
+-static void ns_execute_seek(NsVideoStream* v, double offset)
++static void ns_status(Avm2Object* ns, const char* code, const char* desc)
+ {
+-	ns_status(v->ns, "NetStream.Seek.Notify", NULL);
+-	if (v->stream_time != offset)
+-	{
+-		size_t off = ((size_t) v->data[5] << 24) | ((size_t) v->data[6] << 16)
+-		           | ((size_t) v->data[7] << 8) | (size_t) v->data[8];
+-		if (off < 9 || off > v->len) off = 9;
+-		off += 4;
+-		int back = v->stream_time > offset;
+-		size_t best = (size_t) -1; double best_ts = 0;
+-		while (off + 11 <= v->len)
++	ns_status_level(ns, code, desc, "status");
++}
++
++static void ns_queue_meta(Avm2Context* ctx, Avm2Object* ns,
++                          const unsigned char* data, size_t len);
++
++// The tag a seek lands on: the first keyframe at or after `ms`, from wherever the
++// stream is; in a file without video the first sound tag. 0 when there is none.
++// (Flash: `time` after seek(0.5) from 2.157 read 0.667 in the first recording of
++// avm2/netstream_seek_flv, whose file has a keyframe every 0.667 s. Ruffle takes
++// the keyframe before the target when it seeks back.)
++static int ns_seek_point(const NsVideoStream* v, double ms, size_t* out_off, double* out_ts)
++{
++	size_t off = ((size_t) v->data[5] << 24) | ((size_t) v->data[6] << 16)
++	           | ((size_t) v->data[7] << 8) | (size_t) v->data[8];
++	if (off < 9 || off > v->len) off = 9;
++	off += 4;
++	int has_video = 0, has_audio = 0;
++	while (off + 11 <= v->len)
++	{
++		const unsigned char* t = v->data + off;
++		size_t sz = ((size_t) t[1] << 16) | ((size_t) t[2] << 8) | t[3];
++		uint32_t ts = ((uint32_t) t[7] << 24) | ((uint32_t) t[4] << 16)
++		            | ((uint32_t) t[5] << 8) | t[6];
++		if (off + 11 + sz > v->len) break;
++		int type = t[0] & 0x1F;
++		if (type == 9)
+ 		{
+-			const unsigned char* t = v->data + off;
+-			size_t sz = ((size_t) t[1] << 16) | ((size_t) t[2] << 8) | t[3];
+-			uint32_t ts = ((uint32_t) t[7] << 24) | ((uint32_t) t[4] << 16)
+-			            | ((uint32_t) t[5] << 8) | t[6];
+-			if (off + 11 + sz > v->len) break;
+-			int key = (t[0] & 0x1F) == 9 && sz > 0 && (t[11] >> 4) == 1;
+-			if (key)
++			has_video = 1;
++			if (sz > 0 && (t[11] >> 4) == 1 && ts >= ms)
+ 			{
+-				if (back ? ts <= offset : ts >= offset)
+-				{
+-					if (!back) { best = off; best_ts = ts; break; }
+-					best = off; best_ts = ts;
+-				}
++				*out_off = off;
++				*out_ts = ts;
++				return 1;
+ 			}
+-			off += 11 + sz + 4;
+ 		}
+-		if (best != (size_t) -1) { v->offset = best; v->stream_time = best_ts; }
++		else if (type == 8 && !has_audio && ts >= ms)
++		{
++			has_audio = 1;
++			*out_off = off;
++			*out_ts = ts;
++		}
++		off += 11 + sz + 4;
+ 	}
++	return !has_video && has_audio;
++}
++
++// Carry out a queued seek. Past the last keyframe Flash has read the file to its
++// end: Seek.InvalidTime, and a stream that had not ended stops where it is. A
++// valid seek makes an ended stream play again, and one that lands at 0 reads the
++// script data again. All of this is FP32 on the AVM1 side (captures ns_seek,
++// ns_live_seek, ns_natural_end); the AVM2 side has one recording, of valid seeks.
++static void ns_execute_seek(NsVideoStream* v, double offset)
++{
++	uint32_t gen = v->gen;
++	size_t off = 0;
++	double ts = 0;
++	if (!ns_seek_point(v, offset, &off, &ts))
++	{
++		int was_live = !v->ended;
++		v->playing = 0;
++		if (was_live) v->ended = 2;
++		ns_status_level(v->ns, "NetStream.Seek.InvalidTime", NULL, "error");
++		if (was_live && v->gen == gen) ns_status(v->ns, "NetStream.Buffer.Flush", NULL);
++		if (was_live && v->gen == gen) ns_status(v->ns, "NetStream.Play.Stop", NULL);
++		return;
++	}
++	ns_status(v->ns, "NetStream.Seek.Notify", NULL);
++	if (v->gen != gen) return;   // the handler closed or restarted the stream
++	v->offset = off;
++	v->stream_time = ts;
++	if (v->ended) v->playing = 1;
++	v->ended = 0;
+ 	ns_status(v->ns, "NetStream.Seek.Complete", "Seek Complete -1");
++	if (v->gen == gen && ts == 0 && g_ns_ctx != NULL)
++		ns_queue_meta(g_ns_ctx, v->ns, v->data, v->len);
+ }
+ 
+ static void ns_video_tick_one(NsVideoStream* v, double dt)
+ {
++	if (v->data == NULL) return;   // closed
+ 	if (v->loaded && v->has_seek)
+ 	{
+ 		v->has_seek = 0;
+ 		ns_execute_seek(v, v->queued_seek_ms);
++		if (v->data == NULL) return;
+ 	}
+ 	if (v->loaded && !v->playing) return;
++	if (v->ended == 2)
++	{
++		// resume() on it: Buffer.Flush, and it stays where it is (ns_seek).
++		v->playing = 0;
++		ns_status(v->ns, "NetStream.Buffer.Flush", NULL);
++		return;
++	}
+ 	if (!v->loaded)
+ 	{
+ 		v->loaded = 1;
+@@ -2547,12 +2623,12 @@ static void ns_video_tick_one(NsVideoStream* v, double dt)
+ 	if (underrun && !last_lookahead)
+ 	{
+ 		ns_status(v->ns, "NetStream.Buffer.Flush", NULL);
+-		ns_status(v->ns, "NetStream.Play.Stop", NULL);
+-		if (v->gen == gen)
+-		{
+-			ns_status(v->ns, "NetStream.Buffer.Empty", NULL);
+-			v->playing = 0;
+-		}
++		if (v->data != NULL) ns_status(v->ns, "NetStream.Play.Stop", NULL);
++		if (v->gen != gen) return;
++		v->playing = 0;
++		v->ended = 1;
++		// A handler that seeks back keeps Buffer.Empty from coming (ns_natural_end).
++		if (!v->has_seek) ns_status(v->ns, "NetStream.Buffer.Empty", NULL);
+ 	}
+ }
+ 
+@@ -2625,6 +2701,21 @@ int avm2_net_netstream_audio_window(float* out, int frames)
+ 	return any;
+ }
+ 
++// Queue the file's onMetaData for the end of the frame.
++static void ns_queue_meta(Avm2Context* ctx, Avm2Object* ns,
++                          const unsigned char* data, size_t len)
++{
++	Avm2NetStreamExt* e = (Avm2NetStreamExt*) ns->native_ext;
++	size_t mlen = 0;
++	const unsigned char* meta = flv_find_metadata(data, len, &mlen);
++	if (meta == NULL) return;
++	e->pending_meta = avm2_amf0_read_value(ctx, meta, mlen);
++	if (e->has_pending_meta) return;   // already queued
++	e->has_pending_meta = 1;
++	if (g_ns_pending_meta_count < NS_MAX_PENDING_META)
++		g_ns_pending_meta[g_ns_pending_meta_count++] = ns;
++}
++
+ // play(name) — the script-data half only. A name that resolves to a bundled
+ // .flv with an onMetaData tag queues the callback for the end of the frame
+ // (Flash never delivers it inside the calling frame: netstream_flv_date traces
+@@ -2665,16 +2756,8 @@ static Avm2Value ns_play(Avm2Activation* act)
+ 	if (ns_video_find(self) != NULL)
+ 		ns_status(self, "NetStream.Play.Start", NULL);
+ 
+-	size_t mlen = 0;
+-	const unsigned char* meta = flv_find_metadata(
+-		(const unsigned char*) d->content, (size_t) d->content_length, &mlen);
+-	if (meta == NULL) return avm2_undefined();
+-
+-	e->pending_meta = avm2_amf0_read_value(act->ctx, meta, mlen);
+-	if (e->has_pending_meta) return avm2_undefined();   // already queued
+-	e->has_pending_meta = 1;
+-	if (g_ns_pending_meta_count < NS_MAX_PENDING_META)
+-		g_ns_pending_meta[g_ns_pending_meta_count++] = self;
++	ns_queue_meta(act->ctx, self, (const unsigned char*) d->content,
++	              (size_t) d->content_length);
+ 	return avm2_undefined();
+ }
+ 
+@@ -2688,7 +2771,7 @@ static Avm2Value ns_seek_proto(Avm2Activation* act)
+ {
+ 	Avm2Object* self = net2_this(act);
+ 	NsVideoStream* v = self != NULL ? ns_video_find(self) : NULL;
+-	if (v == NULL) return avm2_undefined();
++	if (v == NULL || v->data == NULL) return avm2_undefined();
+ 	g_ns_ctx = act->ctx;
+ 	double ms = (act->argc > 0 ? avm2_coerce_to_number(act->ctx, act->args[0]) : 0.0) * 1000.0;
+ 	v->queued_seek_ms = ms;
+@@ -2702,7 +2785,7 @@ static Avm2Value ns_pause_proto(Avm2Activation* act)
+ {
+ 	Avm2Object* self = net2_this(act);
+ 	NsVideoStream* v = self != NULL ? ns_video_find(self) : NULL;
+-	if (v == NULL) return avm2_undefined();
++	if (v == NULL || v->data == NULL) return avm2_undefined();
+ 	g_ns_ctx = act->ctx;
+ 	v->playing = 0;
+ 	ns_status(self, "NetStream.Pause.Notify", "Pausing");
+@@ -2715,14 +2798,44 @@ static Avm2Value ns_resume_proto(Avm2Activation* act)
+ {
+ 	Avm2Object* self = net2_this(act);
+ 	NsVideoStream* v = self != NULL ? ns_video_find(self) : NULL;
+-	if (v != NULL) v->playing = 1;
++	if (v != NULL && v->data != NULL) v->playing = 1;
+ 	return avm2_undefined();
+ }
+ static Avm2Value ns_toggle_proto(Avm2Activation* act)
+ {
+ 	Avm2Object* self = net2_this(act);
+ 	NsVideoStream* v = self != NULL ? ns_video_find(self) : NULL;
+-	if (v != NULL) v->playing = !v->playing;
++	if (v != NULL && v->data != NULL) v->playing = !v->playing;
++	return avm2_undefined();
++}
++static Avm2Value ns_close_proto(Avm2Activation* act)
++{
++	Avm2NetStreamExt* e = ns_ext(act);
++	NsVideoStream* v = ns_video_find(net2_this(act));
++	if (e != NULL)
++	{
++		e->has_pending_meta = 0;   // its queue entry is skipped at delivery
++		e->pending_meta = avm2_undefined();
++	}
++	if (v != NULL) ns_video_close(v);
++	return avm2_undefined();
++}
++// bytesLoaded and bytesTotal: a bundled file is there at once.
++static Avm2Value ns_get_bytes(Avm2Activation* act)
++{
++	NsVideoStream* v = ns_video_find(net2_this(act));
++	return avm2_number(v != NULL ? (double) v->len : 0.0);
++}
++static Avm2Value ns_get_buffer_time(Avm2Activation* act)
++{
++	Avm2NetStreamExt* e = ns_ext(act);
++	return avm2_number(e != NULL ? e->buffer_time : 0.0);
++}
++static Avm2Value ns_set_buffer_time(Avm2Activation* act)
++{
++	Avm2NetStreamExt* e = ns_ext(act);
++	if (e != NULL && act->argc > 0)
++		e->buffer_time = avm2_coerce_to_number(act->ctx, act->args[0]);
+ 	return avm2_undefined();
+ }
+ 
+@@ -2837,17 +2950,18 @@ static void register_net_stream(Avm2Context* ctx)
+ 
+ 	avm2_builtin_add_getset(ctx, cls, "client", ns_get_client, ns_set_client);
+ 	avm2_builtin_add_getter(ctx, cls, "time", ns_get_time_proto);
+-	avm2_builtin_add_getter(ctx, cls, "bytesLoaded", ns_get_zero);
+-	avm2_builtin_add_getter(ctx, cls, "bytesTotal", ns_get_zero);
++	avm2_builtin_add_getter(ctx, cls, "bytesLoaded", ns_get_bytes);
++	avm2_builtin_add_getter(ctx, cls, "bytesTotal", ns_get_bytes);
+ 	avm2_builtin_add_getter(ctx, cls, "currentFPS", ns_get_zero);
+ 	avm2_builtin_add_getter(ctx, cls, "bufferLength", ns_get_zero);
++	avm2_builtin_add_getset(ctx, cls, "bufferTime", ns_get_buffer_time, ns_set_buffer_time);
+ 	avm2_builtin_add_method(ctx, cls, "play", ns_play);
+ 	avm2_builtin_add_method(ctx, cls, "pause", ns_pause_proto);
+ 	avm2_builtin_add_method(ctx, cls, "resume", ns_resume_proto);
+ 	avm2_builtin_add_method(ctx, cls, "togglePause", ns_toggle_proto);
+ 	avm2_builtin_add_method(ctx, cls, "seek", ns_seek_proto);
+-	avm2_builtin_add_method(ctx, cls, "close", net2_noop);
+-	avm2_builtin_add_method(ctx, cls, "dispose", net2_noop);
++	avm2_builtin_add_method(ctx, cls, "close", ns_close_proto);
++	avm2_builtin_add_method(ctx, cls, "dispose", ns_close_proto);
+ 
+ 	// flash.net.NetStreamPlayOptions — a bag of six defaults with no behaviour
+ 	// (public vars in NetStreamPlayOptions.as; accessor pairs are
+diff --git a/SWFModernRuntime/src/avm2/avm2_ops.c b/SWFModernRuntime/src/avm2/avm2_ops.c
+index 04d6f04e..21c9f287 100644
+--- a/SWFModernRuntime/src/avm2/avm2_ops.c
++++ b/SWFModernRuntime/src/avm2/avm2_ops.c
+@@ -3440,9 +3440,12 @@ Avm2Value avm2_op_callproplex(Avm2Activation* act, Avm2Value recv, uint32_t mn_i
+ 	}
+ 	Resolved r;
+ 	int ok = resolve_mn(act, recv, mn_idx, &r);
+-	// Lex call: the callee receives null as `this`.
++	// Lex call: a function found in a slot receives null as `this`. A method runs
++	// on the object it was found on, as in callproperty (avmplus
++	// Toplevel::callproperty; Ruffle calls the bound method).
++	int is_method = ok && r.entry != NULL && r.entry->kind == AVM2_PROP_METHOD;
+ 	return callproperty_common(act->ctx, recv, name, name_len, ok, &r, args, argc,
+-	                           avm2_null());
++	                           is_method ? recv : avm2_null());
+ }
+ 
+ Avm2Value avm2_op_call(Avm2Activation* act, Avm2Value func, Avm2Value recv,
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_weak_key_kinds/create_test_swf.py b/ruffle-tests/tests/swfs/regression/avm2_weak_key_kinds/create_test_swf.py
+new file mode 100644
+index 00000000..059951a3
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_weak_key_kinds/create_test_swf.py
+@@ -0,0 +1,69 @@
++#!/usr/bin/env python3
++"""When does a weak Dictionary lose an unreachable key, for 15 kinds of key? One line per frame.
++
++Each of 15 weak dictionaries holds one key that nothing else refers to. From frame 30 on the script
++allocates 3,000 objects per frame, after it has printed the frame's line. This is `weak_kinds` of
++SWFRecomp-CC-history:SWFRecompDocs/plans/session32-fanout-reports/w2-avm2-rules-oracles/build_oracles.py.
++Usage: create_test_swf.py [out.swf]"""
++import sys
++from pathlib import Path
++HERE = Path(__file__).resolve().parent
++sys.path.insert(0, str(HERE.parent / "_lib"))
++from abcasm import Movie  # noqa: E402
++
++DICT = 'flash.utils.Dictionary'
++m = Movie(version=15, base='flash.display.MovieClip')
++f = m.method('count', params=1)                    # count(dictionary)
++f.push(0).set(2).push(0).set(3).get(1).op('coerce_a').set(4).op('jump', 'test').loop('loop')
++f.get(2).op('increment_i').op('convert_i').set(2)
++f.at('test').op('hasnext2', 4, 3).op('iftrue', 'loop').op('kill', 4).get(2).op('returnvalue')
++s = m.method('alloc', params=1)                    # alloc(n)
++s.push(0).set(2).op('jump', 'test').loop('loop')
++s.op('findpropstrict', 'Object').op('constructprop', 'Object', 0).op('pop')
++s.get(2).op('increment_i').op('convert_i').set(2)
++s.at('test').get(2).get(1).op('iflt', 'loop').op('returnvoid')
++m.slot('n', 'int')
++t = m.method('tick', params=1)
++c = m.iinit
++c.get(0).push('enterFrame').get(0).op('getproperty', 'tick').op('callpropvoid', 'addEventListener', 2)
++t.get(0).get(0).op('getproperty', 'n').op('increment_i').op('setproperty', 'n')
++
++
++def new(cls, *args):
++    c.op('findpropstrict', cls)
++    for a in args:
++        c.push(a)
++    c.op('constructprop', cls, len(args))
++
++
++def loose():
++    c.op('newobject', 0).op('coerce_a').set(9).get(9).push('p').op('newobject', 0).op('setproperty', None).get(9)
++
++
++def cyclic():
++    c.op('newobject', 0).op('coerce_a').set(9).get(9).push('self').get(9).op('setproperty', None).get(9)
++
++
++kinds = [('object', lambda: c.op('newobject', 0)), ('object with a child', loose), ('object in a cycle', cyclic),
++         ('array', lambda: c.op('newarray', 0))]
++kinds += [(x.rpartition('.')[2], lambda x=x: new(x)) for x in (
++    'flash.utils.ByteArray', 'flash.geom.Point', 'flash.events.EventDispatcher', DICT, 'flash.display.Shape',
++    'flash.display.Sprite', 'flash.display.MovieClip', 'flash.display.Bitmap', 'flash.text.TextField', 'flash.display.Loader')]
++kinds.append(('BitmapData', lambda: new('flash.display.BitmapData', 1, 1)))
++for i, (_, key) in enumerate(kinds):
++    m.slot('d%d' % i)
++    c.get(0)
++    new(DICT, True)
++    c.op('initproperty', 'd%d' % i)
++    c.get(0).op('getproperty', 'd%d' % i)
++    key()
++    c.push(1).op('setproperty', None)
++c.trace('frame: ' + ', '.join(n for n, _ in kinds))
++t.get(0).op('getproperty', 'n').op('convert_s').push(':').op('add').op('coerce_a').set(2)
++for i in range(len(kinds)):
++    t.get(2).push(' ').op('add').get(0).get(0).op('getproperty', 'd%d' % i).op('callproperty', 'count', 1)
++    t.op('add').op('coerce_a').set(2)
++t.trace(lambda: t.get(2))
++t.get(0).op('getproperty', 'n').push(30).op('iflt', 'quiet')
++t.get(0).push(3000).op('callpropvoid', 'alloc', 1).at('quiet').op('returnvoid')
++m.save(sys.argv[1] if len(sys.argv) > 1 else HERE / 'test.swf')
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_weak_key_kinds/output.txt b/ruffle-tests/tests/swfs/regression/avm2_weak_key_kinds/output.txt
+new file mode 100644
+index 00000000..61db9de9
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_weak_key_kinds/output.txt
+@@ -0,0 +1,311 @@
++frame: object, object with a child, object in a cycle, array, ByteArray, Point, EventDispatcher, Dictionary, Shape, Sprite, MovieClip, Bitmap, TextField, Loader, BitmapData
++1: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++2: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++3: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++4: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++5: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++6: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++7: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++8: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++9: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++10: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++11: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++12: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++13: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++14: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++15: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++16: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++17: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++18: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++19: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++20: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++21: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++22: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++23: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++24: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++25: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++26: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++27: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++28: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++29: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 1
++30: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++31: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++32: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++33: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++34: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++35: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++36: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++37: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++38: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++39: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++40: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++41: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++42: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++43: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++44: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++45: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++46: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++47: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++48: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++49: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++50: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++51: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++52: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++53: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++54: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++55: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++56: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++57: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++58: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++59: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++60: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++61: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++62: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++63: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++64: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++65: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++66: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++67: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++68: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++69: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++70: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++71: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++72: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++73: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++74: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++75: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++76: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++77: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++78: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++79: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++80: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++81: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++82: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++83: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++84: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++85: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++86: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++87: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++88: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++89: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++90: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++91: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++92: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++93: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++94: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++95: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++96: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++97: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++98: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++99: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++100: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++101: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++102: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++103: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++104: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++105: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++106: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++107: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++108: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++109: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++110: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++111: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++112: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++113: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++114: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++115: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++116: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++117: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++118: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++119: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++120: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++121: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++122: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++123: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++124: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++125: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++126: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++127: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++128: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++129: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++130: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++131: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++132: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++133: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++134: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++135: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++136: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++137: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++138: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++139: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++140: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++141: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++142: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++143: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++144: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++145: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++146: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++147: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++148: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++149: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++150: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++151: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++152: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++153: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++154: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++155: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++156: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++157: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++158: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++159: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++160: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++161: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++162: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++163: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++164: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++165: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++166: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++167: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++168: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++169: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++170: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++171: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++172: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++173: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++174: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++175: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++176: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++177: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++178: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++179: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++180: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++181: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++182: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++183: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++184: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++185: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++186: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++187: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++188: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++189: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++190: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++191: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++192: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++193: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++194: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++195: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++196: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++197: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++198: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++199: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++200: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++201: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++202: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++203: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++204: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++205: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++206: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++207: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++208: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++209: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++210: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++211: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++212: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++213: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++214: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++215: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++216: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++217: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++218: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++219: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++220: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++221: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++222: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++223: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++224: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++225: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++226: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++227: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++228: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++229: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++230: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++231: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++232: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++233: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++234: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++235: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++236: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++237: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++238: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++239: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++240: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++241: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++242: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++243: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++244: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++245: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++246: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++247: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++248: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++249: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++250: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++251: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++252: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++253: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++254: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++255: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++256: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++257: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++258: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++259: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++260: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++261: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++262: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++263: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++264: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++265: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++266: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++267: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++268: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++269: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++270: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++271: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++272: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++273: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++274: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++275: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++276: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++277: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++278: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++279: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++280: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++281: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++282: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++283: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++284: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++285: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++286: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++287: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++288: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++289: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++290: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++291: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++292: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++293: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++294: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++295: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++296: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++297: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++298: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++299: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++300: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++301: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++302: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++303: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++304: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++305: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++306: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++307: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++308: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++309: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
++310: 0 0 1 0 0 0 0 0 1 1 1 1 1 1 0
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_weak_key_kinds/test.swf b/ruffle-tests/tests/swfs/regression/avm2_weak_key_kinds/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..bad824ff2df091afab7dfaa486445c465a572509
+GIT binary patch
+literal 1733
+zcmZXU-BR0D5XX0qC9P#+Y=bTHX#{bAv<fwle&s3+ls1}l=nNt0jb^NmL#@`>9$TU1
+zmYF_4-yjdr2k2Fso8I?5de;|l_t=DtDvkZu(QjAhX!n1llUHZuzYKsbY&-$_8=#4B
+zT+IW(k(f*-f7X8GAo3+tU=PIa4S+*1PJ<t0m=t6`k)xB5e<`&j4u7opQS{{%!{_lh
+zk$pMBe(|E`kGp%Xlejl79LHf25BmP-T10IT?c-2H2ijQnE<|)FqDSV_>qLGr8u=Xm
+zxG=l(dpWq&za7N=L`0v=&6recjLXxdj^pvrPr|MoiRe=ieO8*KM2vg>wSLz1hf+kJ
+z8)w5&oXA|X-!{J)T*dOJ7Z3Sr-*_4)m%bVv+^(3&pA+*1%SkMI5eE*9=L0{IBOX2~
+z%+inj#MhINAIjhGLe>A+9!y)}+@9^9;-qW)cG!)3(H)HY3SEai>Da!i)3NVLcI;`D
+zj{U!~9Q%FS9D7<1pQhC~_FXAF(X<Z7zI$@Vo;~)vka}i(jJ6&QUiTB-@AU>@Nwtsr
+zH1o6iO!?`vNmp`4tW^AH&`<oBebrvbagt+C$U=*(1*>i?TU!EgmrxLDggT)?B2Q?p
+zB4L4Wj&Po^Ork<qrQ9N6jWmm}LAXTv3gIg0YlQ2hHwiaLw+T1NxJTF`{XXF~={uyR
+zcL*PnzDN2;q_+w82@iOK&W`CeeJ@jp+YJO<+(Zyt2ssU42LysPy-96zFqIUP6qS^e
+zl$BJKEGVfdv6L(+Sy8g4q^X484;{BP1Os+=VOI;F{S`Ac{w2p30X%~M93EbX)0_yv
+z)3;q6y9NW}99rnp9m_MzpTkXP2BuRy2M(F31d|iYcL}Ay%p?>zq3|+2Ymr&en{(&V
+zxWu^R&AanyTxMMMDsCl>tBk9j?&@j0z<9x1bQjaO#<=Fy-Fg~Zj4iL>Hqv;B@shXf
+zE~oJd;}vh!T}|UP#%tcXyPn2P#!YXdg)MY9gzB1SI}c86WH*FzV~5RXK`8j23-Bh?
+zD#Z2&;_WyT2U@QB?_`qK0`WCKPNi?&rdN1Nm>#+a4`#W62(bRoWWw`mD)A5YlwIcK
+zwYNUof1wSX58m8_A`s4pZ>9m`WE0aQpCM+36f&fkA*Bo{XGk?e7BZxkAy$SgWynf~
+ztYt{^mUwm`*bUX6R<q8n58xr5ZYg_o)y7@!qJ$2%JC%0lUc1w3ckZ`4^>(Mhzwcmu
+Tc67Hn-&|C$x%vvh6CV5rfd+KJ
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_weak_key_kinds/test.toml b/ruffle-tests/tests/swfs/regression/avm2_weak_key_kinds/test.toml
+new file mode 100644
+index 00000000..96ec8409
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_weak_key_kinds/test.toml
+@@ -0,0 +1,2 @@
++# Golden = FP32 LNX, two runs with equal lines (the runs were cut by time: the first shows 310 frames).
++num_ticks = 311
