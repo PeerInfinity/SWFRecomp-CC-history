@@ -70,4 +70,4 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | slot | base | cloud session |
 |---|---|---|
 | w4-turned-objects | `7201a51d1` | session_018CoDi4HtaJhTuKHa2RNEqV |
-| w4-filter-rows | `7201a51d1` | (see the launch log line below) |
+| w4-filter-rows | `7201a51d1` | session_018CoDi4yc27MhCRstfVKLb3 |

@@ -116,6 +116,8 @@ Coordinator follow-ups:
 |---|---|---|---|---|
 | w2-filters | `37efbe90c` | no change | no status change | three goldens replaced (`glow_pass_scaling`, `displacement_map_through_filters`, `blur_pass_scaling`) and two regression goldens, all Linux == Windows; ours equals all five exactly. AVM2 rendering changed: `categories=full` |
 | coordinator | `fb31d2ccd` | +2 new rows | +2 new (`avm2_layer_group_alpha_high`, `_erase_high`) | painted alpha 0 erases an ALPHA layer's group at HIGH too |
+| coordinator | `9f8562f4c` | +2 new rows | +2 new (`avm2_displacement_modes`, `lowq_pen_ties`) | several displacement filters in one frame each get their own map; `draw` of a gradient at HIGH reads one ramp entry: a few pictures with `BitmapData.draw` of a gradient may move by a few levels |
+| 23 goldens (RULED) | `7201a51d1` | +4 against interim 4: `get_variable_in_scope`, `GradientFillTest` (fp10), `loadMovieTest`, `ButtonEventsTest`; `global_proto_decls_delete` stays rm (2 warning lines) | +1 `from_shumway/gradient`; `acid-gradient` misses by 3 channels, `acid-gradient-0` by 2; the filter rows count the distance to Flash now | 175 `fixes.json` entries |
 
 - **Watch `avm2/away3d_advanced_shallow_water_demo`:** w2-filters makes it slower, about 18 s expected on CI against the 30 s limit. A timeout there would be a trace loss. It was not run locally after the merge.
 - **Checked locally after the merge:** 41 filter, blend, cached-bitmap, text and turned-object rows for w2-filters, then 18 layer and blend rows for the HIGH rule (`$R/ptimg.sh`). The rows that fail are failures the w2-filters
@@ -124,7 +126,7 @@ Coordinator follow-ups:
 
 ### Open
 
-- **Oracle requests still open:** items 1 to 7 of `w2-3d-layers-report.md` (item 3 is with w3-lowq-residues), item 1 of `w1-lowq-scenes-report.md`, items 2 and 3 of `w2-filters-report.md` (item 1 is done).
+- **Oracle requests still open:** none of the wave 2 ones, except item 3 of `w2-3d-layers-report.md`, which is with w3-lowq-residues. The others are in `wave-1-captures/wave-4-prep/`.
 
 ## Flash captures
 
