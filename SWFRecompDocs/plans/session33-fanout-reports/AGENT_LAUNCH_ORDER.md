@@ -54,6 +54,16 @@ Launched 2026-12-25 02:26 PT, base master `acd6e697e`. More follow once the four
 
 Launched 2026-12-25 06:11 PT, base master `a41ad895e`.
 
+## Wave 4 (cloud)
+
+| # | slug | session id / outcome |
+|---|---|---|
+| 1 | w4-scene-subpixels | session_018CoDi5Q6fRzngkBsq6mfNB |
+| 2 | w4-enlarged-bitmap | session_018CoDi7d1rd6c4btqLmiGDM |
+| 3 | w4-cached-low | session_018CoDi6vFfhFQw4aqQAZ5JK |
+
+Launched 2026-12-25 08:28 PT, base master `fb8712707`.
+
 ## Local one-task sessions
 
 - Browser ladder #1 `browser-loaded-clicks`: brief `browser-loaded-clicks-prompt.md`; launched 00:29 PT.
