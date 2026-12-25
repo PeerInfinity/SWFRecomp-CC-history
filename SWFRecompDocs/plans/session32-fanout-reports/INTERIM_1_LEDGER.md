@@ -173,7 +173,11 @@ Expected 5,235. The five gains and 32 new rows are as predicted. The losses:
 | w3-speed | `6815e5e9d` | none | none | 167 rows compared with clean master, 0 differences; the index checks itself with `-DSWF_CLIP_INDEX_VERIFY` |
 | w4-high-raster + coordinator | `ed3b45eab` | +1 new row (`avm2_gradient_ties`); +3: `avm2_graphics_runtime` and `avm2_timeline_gradients` back to pass, and `bug1157243/empty` if it is lucky | +4: `avm2/graphics_draw_triangles`, `visual/drawing_api/lines_in_open_fill`, `acid-scale`, `visual/cache_as_bitmap/avm1_color`; -1: `acid-blend-2` `output.10` (one channel, 131 off against 130). `acid-mask`, `avm2_button`, `strokes/scale` closer, still fail | about 123 HIGH pictures move |
 
-**Expected of the FINAL runs:** graphics trace **5,237 of 5,397** (5,236 without `empty`); no-graphics 5,235; pictures **710 pass, 72 fail**.
+| w2-filters, second delivery | `d69e2afb5` | none | +2: `from_shumway/acid/acid-filter`, `visual/filters/displacement_map`; `avm2_turned_vary_low` 154 to 158 (budget 158) | the slot delivered it at 03:17 UTC, after its first delivery had landed; nobody noticed until the prune check |
+| browser links | `ee96c43f1` | none | none | the Pages build did not link (`uncompress`); found by the first deploy of the closeout |
+
+**FINAL runs:** graphics 51735087421 (`full`, pictures), no-graphics 51735102746 (`full`), at `d69e2afb5`. (51733873693 and 51733884668 at `ed3b45eab` were cancelled: they did not have the second w2-filters delivery.)
+**Expected:** graphics trace **5,237 of 5,397** (5,236 without `empty`); no-graphics 5,235; pictures **712 pass, 70 fail**.
 
 - **A bug that only the merge had:** master crops filter passes to what `render_webgpu_draw_shape` noted; the HIGH scan returned before that. Both sides call `filter_ext_note_draw` now.
 - **Lead 1 of the w4 report is done** (cached objects cut their alpha as in a layer): `avm1_color` and `bitmapdata_draw_cab_quality` are exact.
