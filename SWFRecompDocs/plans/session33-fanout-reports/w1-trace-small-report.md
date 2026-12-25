@@ -1,6 +1,6 @@
 # s33 w1-trace-small: root gotos called as methods, and the last trace rows
 
-Base: `origin/master` `2ebe3ad2`. Status: final.
+Base: `origin/master` `93dea42f` (merged on 2026-12-25). Status: final.
 
 ## Verdicts
 
@@ -23,7 +23,7 @@ Base: `origin/master` `2ebe3ad2`. Status: final.
 
 ## Before and after
 
-Clean `origin/master` against the delivered tree, same machine. Every row gave the same result in graphics and no-graphics. Numbers are matching lines by position / golden lines.
+Clean `origin/master` (`93dea42f`) against the delivered tree, same machine. Every row gave the same result in graphics and no-graphics. Numbers are matching lines by position / golden lines.
 
 | row | golden and input | before | after |
 |---|---|---|---|
@@ -47,12 +47,14 @@ Clean `origin/master` against the delivered tree, same machine. Every row gave t
 
 ## Regression check and canary
 
-- **Trace gate, both modes, on the delivered code: 896 row runs, 0 unintended changes** against the committed CI results. It holds the 412 AVM1 rows whose movie has several root frames and navigates (46 of them in
+- **Trace gate, both modes: 896 row runs, 0 unintended changes** against the committed CI results. It ran with this patch on `2ebe3ad2`, before the last merge of master (that merge
+  changed `tag.c`, `render_webgpu.c` and `verify_output.py`). After the merge, 118 row runs were repeated (all 53 `regression` rows of the gate and 6 `avm1` goto rows, both modes): 0 changes.
+  Those repeats and the picture check ran on `2596f662`; the one commit after it, `93dea42f`, only removes an `#if` that was already true in both native builds. The table above was run on `93dea42f`. It holds the 412 AVM1 rows whose movie has several root frames and navigates (46 of them in
   `regression`), plus the rows that list `_global` or contain error #1009 or #1010. Only `sprite_dropTarget`, `argstest-v6/7/8` and the new fixture differ.
 - **Version variants: 266 row runs (133 rows, both modes), 0 status changes.** The line counts of `argstest-*__fpN` move, because one inserted line shifts a comparison by position (`argstest-v6__fp13` 757 to 243).
   By a real diff, `__fp11` to `__fp18` are one line closer to their goldens and `__fp9`, `__fp10` one line further.
 - **The gate caught one regression, now fixed:** `avm1/issue_9885`, no-graphics only, pass to mismatch (see "Mechanism").
-- **Pictures:** `render_canary.py` on the 7 gate movies that render a picture: 7 of 7 identical. The standing canary set was **not** run; no drawing code changed.
+- **Pictures:** `render_canary.py` on the 7 gate movies that render a picture: 7 of 7 identical, on the merged tree. The standing canary set was **not** run; no drawing code changed.
 - `test_apply_flash_fixes.py`: 5 of 5. `apply_flash_fixes.py --check`: 188 entries in place, report coverage OK.
 - **Not run:** a browser build, and any full suite.
 

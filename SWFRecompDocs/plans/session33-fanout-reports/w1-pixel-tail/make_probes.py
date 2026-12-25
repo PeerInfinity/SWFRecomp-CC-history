@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the three capture probes of s33 w1-pixel-tail next to this file.
+"""Writes the four capture probes of s33 w1-pixel-tail next to this file.
 
 avm1_twip_round, avm2_twip_round: the same 96 cells, once without and once with
 ActionScript 3. Each cell is a sprite at a whole px, scaled by S, with one black
@@ -10,6 +10,11 @@ px; the last bit tells whether Flash rounds the composed place to whole twips fi
 avm1_cached_disc_low: discs of radius 50 px, column 1 plain, column 2 with
 cacheAsBitmap on the root sprite, column 3 on the shape in it, with and without an
 opaqueBackground. Shows which of them Flash draws in 16 strips at LOW.
+
+scaled_strokes_low: rectangles with a 20 px outline under eight scales (columns),
+plain, with cacheAsBitmap and with a BlurFilter of 2 (rows). Capture it in a window of
+640x240, 960x360 and 1280x480: which of these make Flash's outline narrower than
+the scale says.
 """
 import importlib.util, pathlib, struct
 HERE = pathlib.Path(__file__).resolve().parent
@@ -95,8 +100,35 @@ def cached():
             d += 1
     return movie(tags, 380, 250, False)
 
+STROKE_SCALES = [(0.4117, 0.5557), (0.5557, 0.4117), (0.489, 0.489), (0.5, 0.5), (0.7, 0.3), (0.3, 0.7), (0.9, 0.5), (0.35, 0.35)]
+
+def outline(sid, size, width):
+    """DefineShape3: a black outline, width px wide, round a size x size px square."""
+    n, h = size * 20, width * 10
+    w = b.BW(); w.u(0, 4); w.u(1, 4)
+    for f in (0, 0, 1, 0, 0, 1): w.u(f, 1)      # line style and moveTo
+    w.u(15, 5); w.sb(0, 15); w.sb(0, 15); w.u(1, 1)
+    for vertical, d in ((0, n), (1, n), (0, -n), (1, -n)):
+        w.u(1, 1); w.u(1, 1); w.u(13, 4); w.u(0, 1); w.u(vertical, 1); w.sb(d, 15)
+    w.u(0, 6)
+    return b.tag(32, struct.pack("<H", sid) + b.rect(-h, n + h, -h, n + h) + bytes([0, 1])
+                 + struct.pack("<H", width * 20) + bytes([0, 0, 0, 255]) + w.bytes())
+
+def strokes():
+    tags = [outline(1, 60, 20)]; d = 1
+    for row in range(3):
+        for col, (sx, sy) in enumerate(STROKE_SCALES):
+            w = b.BW(); w.u(1, 1); w.u(20, 5); w.sb(round(sx * 65536), 20); w.sb(round(sy * 65536), 20)
+            w.u(0, 1); w.u(18, 5); w.sb((14 + 80 * col) * 20, 18); w.sb((14 + 80 * row) * 20, 18)
+            f2 = (0, 0x04, 0x01)[row]
+            extra = (b"", b"\1", bytes([1, 1]) + struct.pack("<II", 2 << 16, 2 << 16) + bytes([1 << 3]))[row]
+            tags.append(b.sprite(10 + d, [b.place2(1, 1)]))
+            tags.append(b.tag(70, bytes([0x06, f2]) + struct.pack("<HH", d, 10 + d) + w.bytes() + extra))
+            d += 1
+    return movie(tags, 640, 240, False)
+
 if __name__ == "__main__":
-    for name, data in (("avm1_twip_round", twip(False)), ("avm2_twip_round", twip(True)), ("avm1_cached_disc_low", cached())):
+    for name, data in (("avm1_twip_round", twip(False)), ("avm2_twip_round", twip(True)), ("avm1_cached_disc_low", cached()), ("scaled_strokes_low", strokes())):
         (HERE / name).mkdir(exist_ok=True)
         (HERE / name / "test.swf").write_bytes(data)
         (HERE / name / "output.txt").write_text("")

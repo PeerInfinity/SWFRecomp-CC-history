@@ -61,7 +61,7 @@ The joins row is an attribution from isolated cells: moving only arc control poi
 ## 4. Before and after
 
 Channels off by more than 2 / summed distance / largest difference. *Before* = clean origin/master (`93dea42f`), same box, same build.
-"0/…/1" means only colour rounding is left. The headline rows were run again on the delivered tree (merged with `70b5bdba`).
+"0/…/1" means only colour rounding is left. The headline rows were run again on the delivered tree (merged with `3b46326d`).
 
 | Headline row | before | after |
 |---|---:|---:|
@@ -182,8 +182,8 @@ All are HIGH. The LOW pictures that move are `shape_test` and the new `lowq_wide
 
 ## 5. Gates
 
-- **Render canary** (both legs on one box, `--mode=graphics`): the canary list plus every other test with a picture check, 570 tests, 782 pictures. 97 differ, all closer to the golden. No trace status changes. Image status: the three flips above. The canary ran at `4c1b435d` plus a comment-only edit, against `93dea42f`.
-- **Regression suite:** the 383 rows without a picture check pass on the merged tree (`7dddf4c9`); the rows with one are in the canary, and all pass. The headline and new fixtures (29 rows) were run once more on the delivered tree: all pass. (Interim: the LOW rows are being rerun against `70b5bdba`.)
+- **Render canary** (both legs on one box, `--mode=graphics`): the canary list plus every other test with a picture check, 570 tests, 782 pictures. 97 differ, all closer to the golden. No trace status changes. Image status: the three flips above. The canary ran at `4c1b435d` plus a comment-only edit, against `93dea42f`. When `w1-translucent` landed (`70b5bdba`), the pictures that moved and every LOW picture (342 tests, 499 pictures) were captured again on both sides: the same 97 differ, by the same numbers.
+- **Regression suite:** the 383 rows without a picture check pass on the merged tree (`7dddf4c9`); the rows with one are in the canary, and all pass. The headline rows, the new fixtures and nine gradient rows (38 in all) were run again on the delivered tree (`3b46326d` merged): the numbers in section 4 did not change, and all pass but `shape_test` (expected) and lead 4. 
 - **No-graphics:** `avm1_thick_stroke` and `avm2_cubic_split` pass. The patch touches no code that only the no-graphics build uses.
 - **Compile check:** `HIGH_SCAN` 0 and 2 and one sample per pixel give no error and no unused function in the changed code.
 - **Speed was not measured.** More strokes are scanned than before (snapped ones, and those with holes), so a movie with many of them does more CPU work at HIGH.
@@ -248,6 +248,8 @@ avm1_stroke_turned_hinting tol 2: 1245 (new)
 1. `visual/cache_as_bitmap/masks` now differs from Flash by 6 to 8 channels in five of its six pictures. The rest is small enough to read by hand.
 2. `acid/acid` keeps exactly 2,301 channels in all 18 pictures. A constant rest suggests one still object, not strokes.
 3. `acid-small` keeps about 10,000 channels and its largest difference grew by 2 (108 to 110, 140 to 142), although its total fell. A second cause sits on the same pixels there.
+
+4. `regression/avm2_draw_translucent_gradient` fails its picture check on clean master `3b46326d` on this box: 44 channels off by up to 3, where its budget is 0. Its picture is byte-identical with and without this patch. A red row there is not from this patch; `w1-turned-gradients` lowered that budget last.
 
 ## LOCAL ORACLE REQUESTS
 

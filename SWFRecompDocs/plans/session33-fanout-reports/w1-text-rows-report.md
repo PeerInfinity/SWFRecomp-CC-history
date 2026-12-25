@@ -1,6 +1,8 @@
+**SECOND DELIVERY** (replaces commit `8b9055ad`, whose patch was made against an older master and would have undone `b45faa5e`; the results are the same).
+
 # w1-text-rows: text pictures that still fail
 
-Status: final. The branch is merged with master `93dea42f`, and the patch applies to that.
+Status: final. The branch is merged with master `7dddf4c9`, and the patch applies to that.
 
 ## Verdicts
 
@@ -124,6 +126,7 @@ The swap column was measured with the files in `w1-text-rows/flash_fixes/`, font
 - **AIR rows** (`system_capabilities_player_type`, `air_datagram_socket`, `air_ifilepromise`, `air_hidden_lookup`, `native_menu_basic`): all pass.
 - **No-graphics** (15 rows; `avm2_text.c`, `action.c` and `ng_shared.c` are shared): all traces pass.
 - **After the merge with `93dea42f`:** the 27 headline rows give the same results as before it, and the 8 swap rows pass.
+- **After the second merge, with `7dddf4c9`:** 6 rows that my code touches (`definefont4`, `edittext_selection_color`, `style_changes_in_html`, `captions`, `avm1_textfield_layout_v8`, `textline_metrics`), 2 swap rows and 2 no-graphics rows give the same results.
 - **Not run: a browser build** (no Emscripten here). Only the linking question was tested: with `clang` and `wasm-ld`, an absent weak function links and compares as NULL.
 
 ## 5. EXPECTED-FLIP LEDGER
