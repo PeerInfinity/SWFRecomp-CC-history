@@ -63,7 +63,9 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
   Cause: the soft edge of the selection box now goes through the scan, whose edges are exact over the stage's colour only and up to one level off over anything else; here it lies over the field's magenta border (204, ours 50, golden 51).
   The golden rounds where Flash cuts (217, 64 over white), so it looks like Ruffle's; not captured. To finish it: draw the field's border and background in the same group as the box and the letters, so that their sub-pixels add up.
   Failing pictures that moved: `definefont4` 3,474 to 24, `acid-color-0` 25,188 to 25,214.
-- #6: running, on `97eb01fd0`: landings 21 to 25. Graphics (full, images) 51799063774, no-graphics (full) 51799083878; baseline `c36662918`.
+- #6: graphics (full, images) 51799063774 and no-graphics (full) 51799083878, both on `97eb01fd0`: landings 21 to 25 (results `a453001bf`, `2cf733865`, merged; baselines `c36662918`, `7ca341f0a`). **Ledger-exact, 0 regressions in either mode.**
+  Trace: graphics 5,273 pass / 85 / 76 of 5,434, no-graphics 5,271 / 85 / 78. `avm2_gradient_radial_spread` passes again; new: `avm2_draw_blurred_brush` and `avm2_system_memory_getters` pass, `avm2_gradient_focal_steps` red as predicted. No-graphics has no other new red row than the one upstream added (`avm2/xml_property_is_enumerable`).
+  Pictures: no status moved, one new one passes. `edittext_selection` 02 still fails.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 
