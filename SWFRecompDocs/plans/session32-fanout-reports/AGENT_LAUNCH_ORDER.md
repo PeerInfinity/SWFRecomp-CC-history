@@ -73,3 +73,45 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | w4-turned-objects | `7201a51d1` | session_018CoDi4HtaJhTuKHa2RNEqV |
 | w4-filter-rows | `7201a51d1` | session_018CoDi4yc27MhCRstfVKLb3 |
 | w4-high-raster | master, plus `fanout/w3-pixel-tail` | session_018CoDi5JreWtQi9KFXkPXoG |
+
+## Branch tips at the prune (2026-12-24)
+
+Every branch printed 0 NEW and 0 CHANGED. Two fixture sources were not landed as delivered, on purpose: `avm2_date_october_clock` (replaced by the captured `avm2_date_clock_changes`) and the generator of `avm2_weak_dictionary_keys` (its movie is compiled from ActionScript now).
+
+| branch | tip |
+|---|---|
+| `fanout/w1-3d-objects` | `2fce2b589` |
+| `fanout/w1-avm1-captured-rules` | `d11040736` |
+| `fanout/w1-avm1-target-paths` | `7d0a1a042` |
+| `fanout/w1-avm2-loaders` | `450987e53` |
+| `fanout/w1-avm2-small` | `9e8778d55` |
+| `fanout/w1-bitmap-edges` | `a76d2aeec` |
+| `fanout/w1-device-text` | `cff014366` |
+| `fanout/w1-global-builders` | `d387e5479` |
+| `fanout/w1-gnash-core` | `a34bf85b1` |
+| `fanout/w1-gnash-input` | `c49bc3bdb` |
+| `fanout/w1-gnash-textfield` | `776128027` |
+| `fanout/w1-lowq-caps` | `89d4f2275` |
+| `fanout/w1-lowq-curves` | `2c6af8f0d` |
+| `fanout/w1-lowq-scenes` | `b59d404de` |
+| `fanout/w1-platform-rows` | `483e9d197` |
+| `fanout/w2-3d-layers` | `6065d66d6` |
+| `fanout/w2-avm1-media` | `26fd0872d` |
+| `fanout/w2-avm1-paths` | `00b164fc2` |
+| `fanout/w2-avm2-loaders` | `c86f9401b` |
+| `fanout/w2-avm2-rules` | `5385cd3eb` |
+| `fanout/w2-embedded-text` | `1266a5abc` |
+| `fanout/w2-filters` | `84357499c` |
+| `fanout/w2-global-instances` | `81b9afd02` |
+| `fanout/w2-gradients` | `68da04bb2` |
+| `fanout/w2-input-picks` | `46ff8bf1b` |
+| `fanout/w2-lowq-strokes` | `d514e4048` |
+| `fanout/w3-avm1-children` | `b1edcbca1` |
+| `fanout/w3-avm1-small` | `d12259f2a` |
+| `fanout/w3-avm2-media` | `2ede798fb` |
+| `fanout/w3-lowq-residues` | `bbe20fe9f` |
+| `fanout/w3-pixel-tail` | `c208c49f8` |
+| `fanout/w3-speed` | `18d20d326` |
+| `fanout/w4-filter-rows` | `5c128ee19` |
+| `fanout/w4-high-raster` | `6841c4210` |
+| `fanout/w4-turned-objects` | `35080134d` |
