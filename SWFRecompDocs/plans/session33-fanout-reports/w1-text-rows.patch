@@ -1,0 +1,2208 @@
+diff --git a/SWFModernRuntime/include/avm2/avm2_globals.h b/SWFModernRuntime/include/avm2/avm2_globals.h
+index 45bd4265..9b1f0b96 100644
+--- a/SWFModernRuntime/include/avm2/avm2_globals.h
++++ b/SWFModernRuntime/include/avm2/avm2_globals.h
+@@ -967,6 +967,12 @@ typedef struct Avm2TextLineExt
+ 	// TextLine's display bounds when box_valid (avm2_text_textline_box).
+ 	uint8_t box_valid;
+ 	double box_w, box_asc, box_desc;
++	// What the painter draws, kept from the line's creation: a released line
++	// has no block any more but stays on the screen.
++	const Avm2Cff4FontData* face;
++	const Avm2String* text;         // the BLOCK's text; begin/end index into it
++	double size;
++	uint32_t color;
+ } Avm2TextLineExt;
+ // TextLine self bounds (twips); returns 0 when the line has no laid-out box.
+ int avm2_text_textline_box(Avm2Object* line, double* xmin, double* xmax,
+diff --git a/SWFModernRuntime/include/libswf/tag.h b/SWFModernRuntime/include/libswf/tag.h
+index 1f57dac7..d833d238 100644
+--- a/SWFModernRuntime/include/libswf/tag.h
++++ b/SWFModernRuntime/include/libswf/tag.h
+@@ -687,6 +687,7 @@ void tagTextRecordStyle(size_t text_start, size_t count, u16 font_id, u16 height
+ int ng_font_find_glyph(int font_idx, u16 code_point);
+ size_t ng_font_get_glyph_base(int font_idx);
+ int ng_font_is_builtin(int font_idx);
++int ng_font_get_style(int font_idx, const char** name, int* bold, int* italic);
+ int ng_font_get_metrics(int font_idx, s16* ascent, s16* descent, int* em_square);
+ s32 ng_font_glyph_advance_by_idx(int font_idx, int glyph_idx);
+ void ng_setTabStops(const int* stops_twips, int count, u16 font_height);
+diff --git a/SWFModernRuntime/include/rendering/device_freetype.h b/SWFModernRuntime/include/rendering/device_freetype.h
+new file mode 100644
+index 00000000..b91b64a3
+--- /dev/null
++++ b/SWFModernRuntime/include/rendering/device_freetype.h
+@@ -0,0 +1,25 @@
++#pragma once
++// Device text through FreeType (src/rendering/device_freetype.c). The file is in
++// the build only for tests that ask for it, so test the function for NULL first.
++#include <math.h>
++#include <stdint.h>
++
++typedef struct
++{
++	const char* family;
++	int bold, italic;
++	uint32_t code;    // Unicode code point
++	float size_px;    // em size, device px
++	int x, y;         // the pen, whole device px
++	uint32_t rgb;     // 0xRRGGBB
++} DeviceFtGlyph;
++
++// The device pixel of a pen: whole pixels, up only from 2 twips short of the next
++// (232.95 is 233, 231.5 is 231; visual/text/String_path_variable_button and
++// from_shumway/captions in FP32). The rule is that of the field's box.
++static inline int device_ft_pen(double px) { return (int) floor(px + 0.1); }
++
++// Hinted advance in px, -1 when the face or its glyph is missing.
++int device_ft_advance(const char* family, int bold, int italic, uint32_t code, float size_px) __attribute__((weak));
++int device_ft_has_face(const char* family, int bold, int italic) __attribute__((weak));
++void device_ft_draw(const DeviceFtGlyph* g, uint32_t n, float stage_scale, uint32_t cxid) __attribute__((weak));
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index 42fe96ae..1d46222e 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -12,6 +12,7 @@
+ #include <stroke_outline.h> // thick outlines and their holes; stroke_snap.h, both shared with AVM2
+ #include <fixed16_matrix.h>  // 16.16 transform setters + matrix inverse, shared with AVM2
+ #include <gradient_ramp.h>  // w2-gfx-gradient: Ruffle CommonGradient::new ramp walk
++#include <rendering/device_freetype.h>
+ #include <pixel_dissolve.h> // pixelDissolve's visiting order, shared with AVM2
+ #include <html_img.h>       // w2-htmltext: shared AVM1/AVM2 htmlText <img> rules
+ 
+@@ -36509,6 +36510,22 @@ static int tf_is_editable(ASObject* props)
+ 	return (ty->str_size == 5 && tyu != NULL && tyu[0] == 'i') ? 1 : 0;
+ }
+ 
++// The declared device face (test.toml [fonts.*]) that draws a device field's text in
++// a build with FreeType device text (rendering/device_freetype.h); 0 = no such face,
++// or any other build. `name` NULL = the field's own font, font_id 0 = none given.
++static u16 tfDefaultDeviceFontId(void);
++static u16 tf_ft_face(u16 font_id, const char* name, int bold, int italic)
++{
++	if (device_ft_draw == NULL) return 0;
++	if (name == NULL && font_id != 0) {
++		name = ng_getFontName(font_id);
++		bold = ng_getFontBold(font_id);
++		italic = ng_getFontItalic(font_id);
++	}
++	const u16 id = (name != NULL && name[0] != '\0') ? ng_resolveDeviceFontId(name, bold, italic) : 0;
++	return id != 0 ? id : tfDefaultDeviceFontId();
++}
++
+ // Iterate text fields and provide glyph rendering info (text content, font, color).
+ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ {
+@@ -36554,7 +36571,9 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 				int embed = (ef && ef->type == ACTION_STACK_VALUE_BOOLEAN &&
+ 				             ef->data.numeric_value != 0);
+ 				embed_fonts = embed;
+-				if (!embed) {
++				const u16 ft_face = embed ? 0 : tf_ft_face(font_id, NULL, 0, 0);
++				if (ft_face != 0) font_id = ft_face;
++				else if (!embed) {
+ 					const char* fname = ng_getFontName(font_id);
+ 					if (fname == NULL || fname[0] != '_') {
+ 						int dev = ng_find_device_fallback_font();
+@@ -36662,6 +36681,8 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 					    && _rf != font_id)
+ 						_tfg_runs[ri].font_id = _rf;
+ 				}
++				if (!embed_fonts && r->font_name[0] != '\0')
++					_tfg_runs[ri].font_id = tf_ft_face(0, r->font_name, r->bold, r->italic);
+ 				// SWF 8 and below: a run whose style is not embedded draws
+ 				// nothing and takes no room.
+ 				if (embed_fonts && tf_html_run_font_missing(r))
+@@ -36862,6 +36883,7 @@ int actionIterateTextFieldGlyphs(TextFieldGlyphCallback cb, void* user_data)
+ 		info.mc = (void*)mc;
+ 		info.device_font = (mc->ng_textfield_idx >= 0
+ 		    && !(ng_getTextFieldFlags(mc->ng_textfield_idx) & 0x0080)) ? 1 : 0;
++		if (device_ft_draw != NULL) info.device_font = !embed_fonts;
+ 		{
+ 			// s27 w1-text-wordwrap (landed s27 w2-avm1-text-layout): the same `wordWrap` read the
+ 			// metric path uses (actionTextFieldMetric's word_wrap).
+@@ -37184,6 +37206,8 @@ static void otf_emit_textfield(SWFAppContext* app_context, int tf_idx,
+ 					otf_html_runs[ri].bullet = 0;
+ 					otf_html_runs[ri].font_id =
+ 						((tf_flags & 0x0080) && tf_html_run_font_missing(r)) ? TF_RUN_FONT_NONE : 0;
++					if (!(tf_flags & 0x0080) && r->font_name[0] != '\0')
++						otf_html_runs[ri].font_id = tf_ft_face(0, r->font_name, r->bold, r->italic);
+ 					otf_html_runs[ri].kerning = r->kerning ? 1 : 0;
+ 				}
+ 				emit_runs = otf_html_runs;
+@@ -37218,6 +37242,10 @@ static void otf_emit_textfield(SWFAppContext* app_context, int tf_idx,
+ 		emit_run_count = 1;
+ 	}
+ 
++	if (!(tf_flags & 0x0080)) {
++		const u16 ft_face = tf_ft_face(font_id, NULL, 0, 0);
++		if (ft_face != 0) font_id = ft_face;
++	}
+ 	TextFieldGlyphInfo info = {0};
+ 	info.font_id = font_id;
+ 	info.font_height = font_height;
+@@ -42188,70 +42216,21 @@ void peekSecondVar(SWFAppContext* app_context, ActionVar* var)
+ // `after next cf=3` then the sprite's frame-3 script). It used to fall
+ // through to the root's next_frame, so the sprite never moved. Same route as
+ // actionGotoFrame's g_current_context arm (ng_gotoFrameByMC).
+-// NextFrame / PrevFrame on a clip that is already on its last / first frame: it stays
+-// there and stops (Flash Player 32: regression/avm1_root_nav_past_end, avm1_sprite_nav_past_end).
+-// No goto: that would run the frame's script again.
+-static void mcStopInPlace(MovieClip* mc)
+-{
+-	if (mc == NULL) return;
+-	if (mc == &root_movieclip) {
+-		extern int is_playing;
+-		is_playing = 0;
+-		return;
+-	}
+-	if (actionChildMovieSetPlaying(mc, 0)) return;
+-	if (mc->display_obj != NULL) {
+-		((DisplayObject*)mc->display_obj)->sprite_is_playing = 0;
+-		return;
+-	}
+-	size_t depth = ng_findDisplayEntryByName(mc->name);
+-	if (depth != SIZE_MAX) {
+-		extern DisplayObject* display_list;
+-		display_list[depth].sprite_is_playing = 0;
+-	}
+-}
+-
+ static int actionNavNonRootTarget(SWFAppContext* app_context, int dir)
+ {
+ 	extern int g_settarget_none;
+-	extern int g_settarget_explicit_root;
+-	if (g_settarget_none) return 0;
++	if (g_settarget_none || ng_isInsideSprite()) return 0;
+ 	MovieClip* mc = g_current_context;
+ 	if (mc == NULL || mc == &root_movieclip) return 0;
+-	if (ng_isInsideSprite()) {
+-		if (g_settarget_explicit_root) return 0;
+-		if (dir < 0 ? mc->currentframe != 1 : mc->totalframes <= 0 || mc->currentframe < mc->totalframes) return 0;
+-		mcStopInPlace(mc);
+-		return 1;
+-	}
+ 	int cf = mc->currentframe;  // 1-indexed
+ 	if (dir < 0) {
+-		if (cf <= 1) { if (cf == 1) mcStopInPlace(mc); return 1; }
++		if (cf <= 1) return 1;  // already on frame 1: Flash does nothing
+ 		return ng_gotoFrameByMC(app_context, mc, (u16)(cf - 2), 0) ? 1 : 0;
+ 	}
+-	if (mc->totalframes > 0 && cf >= mc->totalframes) { mcStopInPlace(mc); return 1; }
++	if (mc->totalframes > 0 && cf >= mc->totalframes) return 1;  // last frame
+ 	return ng_gotoFrameByMC(app_context, mc, (u16)cf, 0) ? 1 : 0;
+ }
+ 
+-// NextFrame / PrevFrame in a script of the root timeline: gotoAndStop(_currentframe +/- 1)
+-// at once, like GotoFrame. Past either end the root stays where it is, but stops too
+-// (Flash Player 32: regression/avm1_root_nav_past_end).
+-static int actionNavRootInline(SWFAppContext* app_context, int dir)
+-{
+-	extern int g_settarget_none;
+-	extern size_t current_frame;
+-	extern size_t g_frame_count;
+-	if (g_settarget_none || ng_isInsideSprite()) return 0;
+-	if (g_current_context != NULL && g_current_context != &root_movieclip) return 0;
+-	if (dir < 0 ? current_frame > 0 : current_frame + 1 < g_frame_count)
+-		actionGotoFrame(app_context, (u16)(dir < 0 ? current_frame - 1 : current_frame + 1));
+-	else {
+-		extern int is_playing;
+-		is_playing = 0;
+-	}
+-	return 1;
+-}
+-
+ static int actionEfNavInlineCtx(void)
+ {
+ 	extern int g_inside_enterframe_dispatch;
+@@ -42276,12 +42255,9 @@ void actionPrevFrame(SWFAppContext* app_context)
+ 	// runs inline too (see actionNextFrame); it used to defer, and the target
+ 	// frame's DoAction never ran.
+ 	if (actionEfNavInlineCtx()) {
+-		extern int is_playing;
+ 		if (current_frame > 0) actionGotoFrame(app_context, (u16)(current_frame - 1));
+-		else is_playing = 0;
+ 		return;
+ 	}
+-	if (actionNavRootInline(app_context, -1)) return;
+ 	// Move to previous frame if not already at first frame
+ 	if (current_frame > 0)
+ 	{
+@@ -44053,9 +44029,7 @@ void actionNextFrame(SWFAppContext* app_context)
+ 	// and its _currentframe stale inside the handler).
+ 	if (actionEfNavInlineCtx()) {
+ 		extern size_t g_frame_count;
+-		extern int is_playing;
+ 		if (current_frame + 1 < g_frame_count) actionGotoFrame(app_context, (u16)(current_frame + 1));
+-		else is_playing = 0;
+ 		return;
+ 	}
+ 	{
+@@ -44076,8 +44050,6 @@ void actionNextFrame(SWFAppContext* app_context)
+ 		}
+ 	}
+ 
+-	if (actionNavRootInline(app_context, +1)) return;
+-
+ 	next_frame = current_frame + 1;
+ 	manual_next_frame = 1;
+ }
+@@ -44688,9 +44660,6 @@ void actionGotoFrame(SWFAppContext* app_context, u16 frame)
+ 				next_frame = frame;
+ 				manual_next_frame = 1;
+ 				root_movieclip.currentframe = frame + 1;
+-				// GotoFrame stops its target. The deferred arm below used to leave the
+-				// root playing, so it went on from the target (or wrapped).
+-				is_playing = 0;
+ #if !defined(NO_GRAPHICS)
+ 				// Every swf.c build (graphics-native and, since s28, the browser).
+ 				// Graphics-native (swf.c) doesn't consume g_deferred_root_goto in
+@@ -44700,6 +44669,7 @@ void actionGotoFrame(SWFAppContext* app_context, u16 frame)
+ 				// tick. Match the OLD behavior by stopping the root and running
+ 				// catch-up inline (mirrors actionGotoFrame's root-goto fallback
+ 				// below). Key test: avm1/issue_9885.
++				is_playing = 0;
+ 				extern void ng_executeGotoCatchUp(SWFAppContext* app_context);
+ 				ng_executeGotoCatchUp(app_context);
+ #else
+@@ -44773,9 +44743,7 @@ void actionGotoFrame(SWFAppContext* app_context, u16 frame)
+ 	// Ruffle: "gotoAndStop(9999) displays the final frame, but actions don't run!"
+ 	// — set the one-shot skip flag so the inline target call is skipped when
+ 	// the requested frame was clamped past the last frame.
+-	// Not when the root is on that frame already: the catch-up returns early then, and
+-	// the flag would silence the script of the next goto.
+-	if (was_clamped && current_frame != frame) {
++	if (was_clamped) {
+ 		extern int g_skip_inline_target_script;
+ 		g_skip_inline_target_script = 1;
+ 	}
+@@ -45221,7 +45189,6 @@ void actionGotoFrame2(SWFAppContext* app_context, u8 play_flag, u16 scene_bias)
+ 					manual_next_frame = 1;
+ 					g_deferred_root_goto = 1;
+ 					root_movieclip.currentframe = frame + 1;
+-					is_playing = 0;
+ 				}
+ 				if (play_flag) is_playing = 1;
+ 			} else {
+@@ -55412,17 +55379,14 @@ static void avm1NativeStubsInstall(SWFAppContext* app_context)
+ 	if (g_remoteLSOUsage_ctor.own_props == NULL) setupNativeFuncOwnProps(app_context, &g_remoteLSOUsage_ctor);
+ 	avm1StubFn(app_context, g_remoteLSOUsage_ctor.own_props, &g_avm1stub_getURLPageSupport, "getURLPageSupport", 1);
+ 	ASN_INSTALL(g_remoteLSOUsage_ctor.own_props, "getURLPageSupport", asn_lso_getURLPageSupport);
+-	if (global_object == NULL) return;
++	if (g_swf_version < 6 || global_object == NULL) return;
+ 	// _global.o: Flash's init-time temporary, left as null (DONT_ENUM). GetVariable("o")
+ 	// already answers null; this makes the slot itself visible (hasOwnProperty / for..in).
+-	// At every version: a SWF5 movie imported by a newer root can be the first to run
+-	// (gnash argstest imports Dejagnu.swf), and SWF5 code cannot list _global anyway.
+ 	if (findPropertyRaw(global_object, "o", 1) == NULL) {
+ 		ActionVar nv = {0};
+ 		nv.type = ACTION_STACK_VALUE_NULL;
+ 		setPropertyWithFlags(app_context, global_object, "o", 1, &nv, PROPERTY_FLAGS_DONTENUM);
+ 	}
+-	if (g_swf_version < 6) return;
+ 	// AssetCache / RemoteLSOUsage / AsSetupError are `function with prototype` in FP32.
+ 	{
+ 		ASFunction* pc[3] = { &g_assetCache_ctor, &g_remoteLSOUsage_ctor, &g_asSetupError_ctor };
+@@ -83830,49 +83794,6 @@ static void buttonCloneFinish(SWFAppContext* app_context, MovieClip* clone)
+ 	}
+ }
+ 
+-// gotoAndStop / gotoAndPlay / prevFrame / nextFrame called as METHODS of _root, to
+-// a frame other than the one it shows. All but gotoAndPlay stop the root (FP32
+-// regression/avm1_root_goto_enterframe); before s33 only the opcode forms did,
+-// so a playing root ran on from the target. The play state is set first: a stop() or
+-// play() in the target's script has the last word. A frame past the end shows the
+-// last frame and does not run its script, as in actionGotoFrame.
+-static void mcRootMethodGoto(SWFAppContext* app_context, size_t frame0, int play)
+-{
+-	extern size_t current_frame;
+-	extern size_t next_frame;
+-	extern int manual_next_frame;
+-	extern int goto_from_action;
+-	extern int is_playing;
+-	extern int g_defer_sprite_init;
+-	extern int g_skip_inline_target_script;
+-	extern size_t g_frame_count;
+-	extern void ng_executeGotoCatchUp(SWFAppContext* app_context);
+-	extern void ng_executeGotoTagsOnly(SWFAppContext* app_context);
+-	extern void ng_settlePendingRootGoto(SWFAppContext* app_context);
+-
+-	if (g_frame_count == 0) return;
+-	ng_settlePendingRootGoto(app_context);
+-	is_playing = play ? 1 : 0;
+-	int past_end = frame0 >= g_frame_count;
+-	if (past_end) {
+-		frame0 = g_frame_count - 1;
+-		if (root_movieclip.currentframe == (int)frame0 + 1) return;
+-	}
+-	goto_from_action = 1;
+-	next_frame = frame0;
+-	manual_next_frame = 1;
+-	root_movieclip.currentframe = (int)frame0 + 1;
+-	if (past_end && current_frame != frame0) g_skip_inline_target_script = 1;
+-	// The skipped frames' tags always run at once, so that RemoveObject2 marks its
+-	// clip removed before the caller goes on.
+-	if (past_end || ng_isInsideSpriteInit()) {
+-		ng_executeGotoCatchUp(app_context);
+-		g_defer_sprite_init = 0;
+-	} else {
+-		ng_executeGotoTagsOnly(app_context);
+-	}
+-}
+-
+ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ {
+ 	if (g_execution_halted) return;
+@@ -86797,7 +86718,27 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 						is_playing = is_play ? 1 : 0;
+ 					}
+ 					else if (force_root || mc == &root_movieclip) {
+-						mcRootMethodGoto(app_context, frame0, is_play);
++						// Root goto via method call: always inline catch-up
++						// so RemoveObject2 fires synchronously and avm1_removed is set.
++						extern size_t next_frame;
++						extern int manual_next_frame;
++						extern int goto_from_action;
++						extern size_t g_frame_count;
++						if (frame0 < g_frame_count) {
++							goto_from_action = 1;
++							next_frame = frame0;
++							manual_next_frame = 1;
++							root_movieclip.currentframe = frame0 + 1;
++							if (ng_isInsideSpriteInit()) {
++								extern void ng_executeGotoCatchUp(SWFAppContext* app_context);
++								ng_executeGotoCatchUp(app_context);
++								{ extern int g_defer_sprite_init; g_defer_sprite_init = 0; }
++							} else {
++								extern void ng_executeGotoTagsOnly(SWFAppContext* app_context);
++								ng_executeGotoTagsOnly(app_context);
++							}
++						}
++						if (is_play) is_playing = 1;
+ 					}
+ 					// A non-root goto to the frame the clip already shows only
+ 					// stops/plays it (every build since s29: ng_gotoFrameByMC's
+@@ -86828,7 +86769,24 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 				if (cf > 1) {
+ 					u16 frame0 = (u16)(cf - 2);  // prev frame, 0-indexed
+ 					if (mc == &root_movieclip) {
+-						mcRootMethodGoto(app_context, frame0, 0);
++						extern size_t next_frame;
++						extern int manual_next_frame;
++						extern int goto_from_action;
++						extern size_t g_frame_count;
++						if (frame0 < g_frame_count) {
++							goto_from_action = 1;
++							next_frame = frame0;
++							manual_next_frame = 1;
++							root_movieclip.currentframe = frame0 + 1;
++							if (ng_isInsideSpriteInit()) {
++								extern void ng_executeGotoCatchUp(SWFAppContext* app_context);
++								ng_executeGotoCatchUp(app_context);
++								{ extern int g_defer_sprite_init; g_defer_sprite_init = 0; }
++							} else {
++								extern void ng_executeGotoTagsOnly(SWFAppContext* app_context);
++								ng_executeGotoTagsOnly(app_context);
++							}
++						}
+ 					} else if (actionChildMovieGoto(app_context, mc, frame0, 0)) {
+ 					} else if (!ng_gotoFrameByMC(app_context, mc, frame0, 0)) {
+ 						if (current_frame > 0) {
+@@ -86836,7 +86794,7 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 						}
+ 					}
+ 				}
+-				else if (cf == 1) mcStopInPlace(mc);
++				// If already at frame 1, do nothing (stay at frame 1)
+ 			}
+ 			if (args != NULL) FREE(args);
+ 			pushUndefined(app_context);
+@@ -86849,12 +86807,25 @@ void actionCallMethod(SWFAppContext* app_context, char* str_buffer)
+ 			if (mc) {
+ 				int cf = mc->currentframe;  // 1-indexed
+ 				u16 frame0 = (u16)cf;  // next frame, 0-indexed (cf is 1-indexed, so cf = next 0-indexed)
+-				if (mc != &root_movieclip && mc->totalframes > 0 && cf >= mc->totalframes) {
+-					mcStopInPlace(mc);
+-				} else if (mc == &root_movieclip) {
++				if (mc == &root_movieclip) {
++					extern size_t next_frame;
++					extern int manual_next_frame;
++					extern int goto_from_action;
+ 					extern size_t g_frame_count;
+-					if (frame0 < g_frame_count) mcRootMethodGoto(app_context, frame0, 0);
+-					else mcStopInPlace(mc);
++					if (frame0 < g_frame_count) {
++						goto_from_action = 1;
++						next_frame = frame0;
++						manual_next_frame = 1;
++						root_movieclip.currentframe = frame0 + 1;
++						if (ng_isInsideSpriteInit()) {
++							extern void ng_executeGotoCatchUp(SWFAppContext* app_context);
++							ng_executeGotoCatchUp(app_context);
++							{ extern int g_defer_sprite_init; g_defer_sprite_init = 0; }
++						} else {
++							extern void ng_executeGotoTagsOnly(SWFAppContext* app_context);
++							ng_executeGotoTagsOnly(app_context);
++						}
++					}
+ 				} else if (actionChildMovieGoto(app_context, mc, frame0, 0)) {
+ 				} else if (!ng_gotoFrameByMC(app_context, mc, frame0, 0)) {
+ 					actionNextFrame(app_context);
+diff --git a/SWFModernRuntime/src/avm2/avm2_display.c b/SWFModernRuntime/src/avm2/avm2_display.c
+index ee0487cd..378f1c7d 100644
+--- a/SWFModernRuntime/src/avm2/avm2_display.c
++++ b/SWFModernRuntime/src/avm2/avm2_display.c
+@@ -21414,6 +21414,7 @@ int avm2_draw_turned(Avm2Context* ctx, Avm2Object* obj, int own, const double wo
+ #if defined(OFFSCREEN_RENDER) || (defined(__EMSCRIPTEN__) && !defined(NO_GRAPHICS))
+ 
+ #include <renderer.h>
++#include <rendering/device_freetype.h>
+ #include <libswf/swf.h>
+ #ifdef OFFSCREEN_RENDER
+ #include <libswf/capture.h>
+@@ -22006,6 +22007,7 @@ uint32_t avm2_edittext_collect_glyphs(Avm2Context* ctx, Avm2Object* tf_obj,
+                                       int32_t out_clip[4]);
+ float avm2_edittext_device_layout_sx(Avm2Context* ctx, Avm2Object* tf_obj,
+                                      int32_t* out_off_x);
++uint32_t avm2_textline_collect_glyphs(Avm2Context* ctx, Avm2Object* line, Avm2GlyphPlacement** out);
+ uint32_t avm2_statictext_collect_glyphs(Avm2Context* ctx,
+                                         const Avm2StaticTextData* st,
+                                         Avm2GlyphPlacement** out);
+@@ -22165,8 +22167,9 @@ static void avm2_draw_border_line(double ax, double ay, double bx, double by,
+ // them to stage twips, then EditTextPixelSnapping runs on the resulting
+ // translation exactly as it does for the box.
+ static void avm2_render_underlines(const int32_t* u, uint32_t n,
+-                                   const Mat* world, double alpha)
++                                   const Mat* world, double alpha, int device_ft)
+ {
++	const double px = avm2_text_device_twip();
+ 	for (uint32_t i = 0; i < n; i++)
+ 	{
+ 		double lx = (double) u[i * 4 + 0], ly = (double) u[i * 4 + 1];
+@@ -22180,6 +22183,13 @@ static void avm2_render_underlines(const int32_t* u, uint32_t n,
+ 		double ax = world->a * lx + world->c * ly + world->tx;
+ 		double ay = world->b * lx + world->d * ly + world->ty;
+ 		double sa = world->a * lw, sb = world->b * lw;
++		if (device_ft)   // with the pens of the glyphs (from_shumway/captions)
++		{
++			ax = device_ft_pen(ax / px) * px;
++			ay = device_ft_pen(ay / px) * px;
++		}
++		else
++		{
+ #if MSAA_SAMPLES == 1
+ 		ax = tw_round_to_device_px(ax);
+ 		ay = tw_round_to_device_px(ay);
+@@ -22193,6 +22203,7 @@ static void avm2_render_underlines(const int32_t* u, uint32_t n,
+ 			sb = nearbyint(sb / d - 0.35) * d;
+ 		}
+ #endif
++		}
+ 		// Same emulate_line_as_rect the rotated border falls back to: a
+ 		// 1-DEVICE-pixel rect fitted between the two transformed endpoints,
+ 		// offset by HALF_PX along the line and its normal.
+@@ -22689,6 +22700,35 @@ static void avm2_render_glyphs(Avm2Context* ctx, const Avm2GlyphPlacement* gl,
+ 	free(batch);
+ }
+ 
++// Device text as Flash on Linux draws it (rendering/device_freetype.h), for a test
++// that asks for it. 0 = a face is not declared there; the outlines are drawn then.
++static int avm2_render_device_ft(const Avm2GlyphPlacement* gl, uint32_t n,
++                                 const Mat* world, uint32_t cxid)
++{
++	if (device_ft_draw == NULL || n == 0) return 0;
++	for (uint32_t i = 0; i < n; i++)
++		if (gl[i].font == NULL || !device_ft_has_face(gl[i].font->name, gl[i].font->bold, gl[i].font->italic))
++			return 0;
++	DeviceFtGlyph* g = (DeviceFtGlyph*) malloc((size_t) n * sizeof(*g));
++	if (g == NULL) return 0;
++	const double px = ((context != NULL && context->stage_scale > 0.0f) ? (double) context->stage_scale : 1.0) / 20.0;
++	for (uint32_t i = 0; i < n; i++)
++	{
++		const Avm2FontData* fd = gl[i].font;
++		g[i].family = fd->name;
++		g[i].bold = fd->bold;
++		g[i].italic = fd->italic;
++		g[i].code = fd->codes[gl[i].glyph];
++		g[i].size_px = (float) (gl[i].scale * fd->em_square * world->d * px);
++		g[i].x = device_ft_pen((world->a * gl[i].x_twips + world->tx) * px);
++		g[i].y = device_ft_pen((world->d * gl[i].y_twips + world->ty) * px);
++		g[i].rgb = gl[i].color;
++	}
++	device_ft_draw(g, n, (float) (px * 20.0), cxid);
++	free(g);
++	return 1;
++}
++
+ // EditText/TextField GPU entry: collect the field's laid-out glyphs, draw via the
+ // shared avm2_render_glyphs. Thin wrapper (unchanged dispatch from
+ // avm2_render_node for ext->edittext).
+@@ -22800,7 +22840,10 @@ static void avm2_render_text(Avm2Context* ctx, Avm2Object* obj,
+ 		g_avm2_glyph_adv = avm2_text_advanced(ext->edittext);
+ 		g_avm2_glyph_field = 1;
+ #endif
+-		if (!clip_empty) avm2_render_glyphs(ctx, gl, n, gxid, cxid);
++		const int device_ft = !clip_empty && avm2_text_is_device_font(ext->edittext)
++		                      && avm2_render_device_ft(gl, n, &gworld, cxid);
++		if (!clip_empty && !device_ft)
++			avm2_render_glyphs(ctx, gl, n, gxid, cxid);
+ #if MSAA_SAMPLES == 1
+ 		g_avm2_glyph_low = 0;
+ 		g_avm2_glyph_adv = 0;
+@@ -22811,7 +22854,7 @@ static void avm2_render_text(Avm2Context* ctx, Avm2Object* obj,
+ 		// glyphs). They go through the IDENTITY slot because the geometry is
+ 		// already stage twips — like the border, their thickness must not be
+ 		// transformed by the field matrix.
+-		if (un > 0) avm2_render_underlines(ul, un, &gworld, alpha);
++		if (un > 0) avm2_render_underlines(ul, un, &gworld, alpha, device_ft);
+ 		if (has_clip) renderer_end_clip(context);
+ 	}
+ 	// Caret last, outside the field mask (Ruffle replays draw_caret_command
+@@ -22874,6 +22917,26 @@ static void avm2_render_statictext(Avm2Context* ctx, Avm2Object* obj,
+ 	heap_free(ctx->app, gl);
+ }
+ 
++// flash.text.engine.TextLine with a DefineFont4 face (visual/definefont4).
++static void avm2_render_textline(Avm2Context* ctx, Avm2Object* obj, const Mat* world, double alpha)
++{
++	Avm2GlyphPlacement* gl = NULL;
++	const uint32_t n = avm2_textline_collect_glyphs(ctx, obj, &gl);
++	if (n > 0)
++	{
++		uint32_t xid = 0, cxid = 0;
++		avm2_text_slots(world, alpha, &xid, &cxid);
++#if MSAA_SAMPLES == 1
++		g_avm2_glyph_low = 1;
++#endif
++		avm2_render_glyphs(ctx, gl, n, xid, cxid);
++#if MSAA_SAMPLES == 1
++		g_avm2_glyph_low = 0;
++#endif
++	}
++	if (gl != NULL) heap_free(ctx->app, gl);
++}
++
+ // ---------------------------------------------------------------------------
+ // Masks in the AVM2 render walk (T7)
+ // ---------------------------------------------------------------------------
+@@ -24825,6 +24888,9 @@ static void avm2_render_node_in(Avm2Context* ctx, Avm2Object* obj,
+ 		if (ext->statictext != NULL)
+ 			avm2_render_statictext(ctx, obj, &draw_world, alpha);
+ 
++		if (obj->cls == g_textline_class && g_textline_class != NULL)
++			avm2_render_textline(ctx, obj, &draw_world, alpha);
++
+ 		// T4: script-drawn Graphics geometry (independent of a timeline shape).
+ 		avm2_render_graphics(ctx, obj, &draw_world, alpha);
+ 	}
+diff --git a/SWFModernRuntime/src/avm2/avm2_error.c b/SWFModernRuntime/src/avm2/avm2_error.c
+index 2b3c6120..7fb33a5c 100644
+--- a/SWFModernRuntime/src/avm2/avm2_error.c
++++ b/SWFModernRuntime/src/avm2/avm2_error.c
+@@ -783,9 +783,11 @@ _Noreturn void avm2_throw_null_or_undefined(Avm2Context* ctx, Avm2Value v,
+ 	const char* base = (v.kind == AVM2_VALUE_UNDEFINED)
+ 		? "Error #1010: A term is undefined and has no properties."
+ 		: "Error #1009: Cannot access a property or method of a null object reference.";
+-	// Flash does not name the member. Ruffle adds " (accessing field: name)"
+-	// (FP32 capture of avm2/sprite_dropTarget: the bare sentence).
+-	(void) name; (void) name_len;
++	if (name != NULL && name_len > 0)
++	{
++		avm2_throw_error(ctx, ctx->builtins.type_error_class,
++		                 "%s (accessing field: %.*s)", base, (int) name_len, name);
++	}
+ 	avm2_throw_error(ctx, ctx->builtins.type_error_class, "%s", base);
+ }
+ 
+diff --git a/SWFModernRuntime/src/avm2/avm2_globals.c b/SWFModernRuntime/src/avm2/avm2_globals.c
+index 1160192a..e919a2a4 100644
+--- a/SWFModernRuntime/src/avm2/avm2_globals.c
++++ b/SWFModernRuntime/src/avm2/avm2_globals.c
+@@ -7882,7 +7882,9 @@ static void register_capabilities(Avm2Context* ctx)
+ 		{ "os", "Windows 8" },
+ 		// Not "AVMPlus": that string means the Tamarin command-line shell, and
+ 		// five avmplus tests take a shell-only code path when they see it.
+-#ifdef __EMSCRIPTEN__
++#ifdef SWF_RUNTIME_AIR
++		{ "playerType", "Desktop" },   // Flash's name for AIR
++#elif defined(__EMSCRIPTEN__)
+ 		{ "playerType", "PlugIn" },
+ #else
+ 		{ "playerType", "StandAlone" },
+diff --git a/SWFModernRuntime/src/avm2/avm2_text.c b/SWFModernRuntime/src/avm2/avm2_text.c
+index 74c301d2..39cfce00 100644
+--- a/SWFModernRuntime/src/avm2/avm2_text.c
++++ b/SWFModernRuntime/src/avm2/avm2_text.c
+@@ -11,6 +11,7 @@
+ #include <string.h>
+ #include <strings.h>
+ 
++#include <rendering/device_freetype.h>
+ #include <avm2/avm2_value.h>
+ #include <html_img.h>  // w2-htmltext: shared AVM1/AVM2 htmlText <img> rules
+ #include <memory/heap.h>
+@@ -2070,8 +2071,12 @@ static void spans_from_html(Avm2Context* ctx, Avm2EditTextExt* et,
+ 					span_fmt.url = empty_string(ctx);
+ 					span_fmt.target = empty_string(ctx);
+ 					span_fmt.present |= TFP_URL | TFP_TARGET;
++					// Under a style sheet it is the paragraph's own font:
++					// from_shumway/captions measures its empty last line at the
++					// `p` style's 15 px in FP32, on Linux and on Windows.
+ 					Avm2TextFormatFields font_src = have_last_closed_font
+-						? last_closed_font : default_format;
++						? last_closed_font
++						: et->style_sheet != NULL ? stack[stack_n - 1] : default_format;
+ 					// Copy the font-family fields.
+ 					if (font_src.present & TFP_FONT)
+ 					{ span_fmt.font = font_src.font; span_fmt.present |= TFP_FONT; }
+@@ -3240,11 +3245,30 @@ static EvalParams eval_params(const Avm2TextFormatFields* fmt)
+ 
+ // Ruffle Font::evaluate (core/src/font.rs:889):
+ //   kerning_enabled = has_kerning_info() && (font_type().is_device() || params.kerning)
+-// A DEVICE face always kerns, whatever TextFormat.kerning says.
++// A DEVICE face always kerns there, whatever TextFormat.kerning says. Flash never
++// kerns device text ("Te" in FP32's picture of from_shumway/stylesheet, Liberation
++// Serif), so a test that asks for Flash's device text does without.
++static int flash_linux_device_text(void)
++{
++	static int on = -1;   // SWF_DEVICE_FT_FONTS: see rendering/device_freetype.c
++	if (on < 0) on = getenv("SWF_DEVICE_FT_FONTS") != NULL;
++	return on;
++}
++
+ static int kerning_enabled(const LFont* f, EvalParams p)
+ {
+ 	if (f->data->kern_value == NULL || f->data->kern_count == 0) return 0;
+-	return f->is_device || p.kerning;
++	return f->is_device ? !flash_linux_device_text() : p.kerning;
++}
++
++// FreeType's hinted advance of a declared face, which is what Flash steps by: at
++// 30 px the "E" of DejaVu Sans Bold is 21 px, not the 20.49 of its outline
++// (visual/fonts/font_lookup_as3 in FP32). -1 without FreeType.
++static int32_t device_ft_advance_twips(const LFont* f, const Avm2FontData* gf, int32_t height, uint32_t cp)
++{
++	if (device_ft_advance == NULL) return -1;
++	const int px = device_ft_advance(gf->name, gf->bold, gf->italic, cp, (float) height * f->k / 20.0f);
++	return px < 0 ? -1 : (int32_t) nearbyintf((float) px * 20.0f / f->k);
+ }
+ 
+ // Per-character advance (Ruffle Font::evaluate). `next_cp` is the following
+@@ -3268,8 +3292,9 @@ static int32_t char_advance(const LFont* f, EvalParams p, uint32_t cp,
+ 	float scale = (float) p.height / (float) gf->em_square;
+ 	if (f->is_device)
+ 	{
+-		int32_t unspaced = f->snap
+-			? device_units_to_twips(f, units, p.height, gf->em_square, 0)
++		const int32_t hinted = flash_linux_device_text() ? device_ft_advance_twips(f, gf, p.height, cp) : -1;
++		int32_t unspaced = hinted >= 0 ? hinted
++			: f->snap ? device_units_to_twips(f, units, p.height, gf->em_square, 0)
+ 			: round_to_pixel((int32_t) ((float) units * scale));
+ 		int32_t spaced = unspaced + round_to_pixel_ties_even(p.letter_spacing);
+ 		return spaced > 0 ? spaced : unspaced;
+@@ -4453,6 +4478,20 @@ static int line_char_x_bounds(const LLine* line, uint32_t pos,
+ 	return 0;
+ }
+ 
++// Selection colours. AIR's differ from Flash Player's: black text on light blue or
++// grey instead of white on black or dark grey (goldens air.* and flash.* of
++// visual/edittext/edittext_selection_color). The field's colour transform applies
++// on top of all of them.
++#ifdef SWF_RUNTIME_AIR
++#define SEL_BG_FOCUSED 0xB5D5FFu
++#define SEL_BG_UNFOCUSED 0xD4D4D4u
++#define SEL_TEXT 0x000000u
++#else
++#define SEL_BG_FOCUSED 0x000000u
++#define SEL_BG_UNFOCUSED 0x555555u
++#define SEL_TEXT 0xFFFFFFu
++#endif
++
+ // Selection-background rectangles in field-local twips — Ruffle
+ // render_selection_background / _for_line (edit_text.rs:1131-1196). Each entry
+ // is {x, y, w, h}; the box is clipped to the line, and only covers the line's
+@@ -4473,7 +4512,7 @@ uint32_t avm2_edittext_collect_selection(Avm2Context* ctx, Avm2Object* tf_obj,
+ 	// Color::GRAY is 0x555555 (swf/src/types/color.rs:34), NOT 0x808080 —
+ 	// the comment above already named the constant; the value was
+ 	// mis-transcribed (avm2/edittext_always_show_selection, 432 outliers).
+-	*out_color = focused ? 0x000000u : 0x555555u;
++	*out_color = focused ? SEL_BG_FOCUSED : SEL_BG_UNFOCUSED;
+ 
+ 	LLayout* l = et_layout(ctx, et);
+ 	et_apply_lazy_bounds(et);
+@@ -4715,7 +4754,7 @@ uint32_t avm2_edittext_collect_glyphs(Avm2Context* ctx, Avm2Object* tf_obj,
+ 	uint32_t text_len;
+ 	uint16_t* units = et_units(ctx, et, &text_len);
+ 
+-	// Selected glyphs render inverted (Ruffle render_layout_box:1259-1268 pushes
++	// Selected glyphs render in SEL_TEXT (Ruffle render_layout_box:1259-1268 pushes
+ 	// ColorTransform::IDENTITY over the selected run — "Set text color to white").
+ 	int32_t sel_s = 0, sel_e = 0;
+ 	int sel_focus = 0;
+@@ -4733,6 +4772,9 @@ uint32_t avm2_edittext_collect_glyphs(Avm2Context* ctx, Avm2Object* tf_obj,
+ 			LBox* b = &line->boxes[bi];
+ 			if (b->is_bullet || b->char_count == 0 || b->char_end == NULL)
+ 				continue;
++			// embedFonts, and the movie has no such face: laid out, but not drawn
++			// (visual/fonts/font_lookup_as3 in FP32).
++			if (!et->device_font && b->font.is_device) continue;
+ 			// Ruffle render_layout_box: a box whose top is under the field
+ 			// bottom is culled.
+ 			if (b->y + GUTTER - vscroll > et->bounds_h) continue;
+@@ -4785,7 +4827,7 @@ uint32_t avm2_edittext_collect_glyphs(Avm2Context* ctx, Avm2Object* tf_obj,
+ 					gl[n].color =
+ 						(has_sel && (int32_t) (b->start + i) >= sel_s
+ 						 && (int32_t) (b->start + i) < sel_e)
+-						? 0xFFFFFFu : color;
++						? SEL_TEXT : color;
+ 					n++;
+ 				}
+ 				i += step;
+@@ -8008,6 +8050,80 @@ static int tl_face_advance(const Avm2Cff4FontData* f, uint32_t cp, uint32_t* adv
+ // +descent (textblock_recreate_text_line_width). Controls take no advance.
+ // A code point the face does not map leaves the box unset (bounds stay
+ // empty, the pre-layout behaviour) rather than guess a fallback face.
++static uint32_t utf8_step(const Avm2String* s, uint32_t* i)
++{
++	const unsigned char* b = (const unsigned char*) s->utf8 + *i;
++	const uint32_t n = b[0] < 0x80 ? 1 : b[0] < 0xE0 ? 2 : b[0] < 0xF0 ? 3 : 4;
++	uint32_t cp = n == 1 ? b[0] : b[0] & (0x7Fu >> n);
++	for (uint32_t k = 1; k < n; k++) cp = (cp << 6) | (b[k] & 0x3Fu);
++	*i += n;
++	return cp;
++}
++
++// The end of the line that starts at `pos`, no later than its separator at
++// `end` (UTF-16 offsets): behind the last space whose text before it fits
++// `width` px, else behind the last character that fits. Only for a face we have
++// the advances of; otherwise the line keeps its whole paragraph.
++static uint32_t tl_wrap(Avm2Context* ctx, Avm2Object* block, const Avm2String* text,
++                        uint32_t pos, uint32_t end, double width)
++{
++	double size = 0;
++	const Avm2Cff4FontData* f = tl_block_face(ctx, block, &size);
++	if (f == NULL || f->adv == NULL || f->adv_count == 0) return end;
++	const double room = width * f->units_per_em / size;
++	uint64_t units = 0;
++	uint32_t i = u16_to_byte(text, pos), u = pos, after_space = 0;
++	const uint32_t stop = u16_to_byte(text, end);
++	while (i < stop)
++	{
++		const uint32_t cp = utf8_step(text, &i), nu = cp >= 0x10000 ? 2 : 1;
++		uint32_t a = 0;
++		if (cp >= 0x20 && cp != 0x2028 && cp != 0x2029 && !tl_face_advance(f, cp, &a)) return end;
++		units += a;
++		if (cp != ' ' && a > 0 && (double) units > room)
++			return after_space > 0 ? after_space : u > pos ? u : u + nu;
++		u += nu;
++		if (cp == ' ') after_space = u;
++	}
++	return end;
++}
++
++// The line's glyphs for the painter, line-local twips, baseline at y = 0.
++// *out is avm2_alloc'ed and owned by the caller.
++uint32_t avm2_textline_collect_glyphs(Avm2Context* ctx, Avm2Object* line, Avm2GlyphPlacement** out)
++{
++	*out = NULL;
++	Avm2TextLineExt* tl = textline_ext_of(line);
++	if (tl == NULL || !tl->box_valid || tl->end_index <= tl->begin_index) return 0;
++	const Avm2Cff4FontData* f = tl->face;
++	const Avm2String* text = tl->text;
++	if (f->outlines == NULL) return 0;
++	Avm2GlyphPlacement* gl = avm2_alloc(ctx, (tl->end_index - tl->begin_index) * sizeof(Avm2GlyphPlacement));
++	const double k = tl->size * 20.0 / f->units_per_em;
++	uint64_t units = 0;
++	uint32_t n = 0, i = u16_to_byte(text, tl->begin_index);
++	const uint32_t stop = u16_to_byte(text, tl->end_index);
++	while (i < stop)
++	{
++		const uint32_t cp = utf8_step(text, &i);
++		uint32_t a = 0, gi;
++		if (cp < 0x20 || !tl_face_advance(f, cp, &a)) continue;
++		if (glyph_index_of(f->outlines, cp, &gi))
++		{
++			gl[n].font = f->outlines;
++			gl[n].glyph = gi;
++			gl[n].x_twips = (int32_t) lrint((double) units * k);
++			gl[n].y_twips = 0;
++			gl[n].scale = (float) k;
++			gl[n].color = tl->color;
++			n++;
++		}
++		units += a;
++	}
++	*out = gl;
++	return n;
++}
++
+ static void tl_layout_box(Avm2Context* ctx, Avm2TextLineExt* tl,
+                           const Avm2String* text)
+ {
+@@ -8020,13 +8136,7 @@ static void tl_layout_box(Avm2Context* ctx, Avm2TextLineExt* tl,
+ 	uint32_t end = u16_to_byte(text, tl->end_index);
+ 	while (i < end && i < text->len)
+ 	{
+-		const unsigned char* b = (const unsigned char*) text->utf8 + i;
+-		uint32_t cp, n;
+-		if (b[0] < 0x80) { cp = b[0]; n = 1; }
+-		else if (b[0] < 0xE0) { cp = ((b[0] & 0x1Fu) << 6) | (b[1] & 0x3Fu); n = 2; }
+-		else if (b[0] < 0xF0) { cp = ((b[0] & 0x0Fu) << 12) | ((b[1] & 0x3Fu) << 6) | (b[2] & 0x3Fu); n = 3; }
+-		else { cp = ((b[0] & 0x07u) << 18) | ((b[1] & 0x3Fu) << 12) | ((b[2] & 0x3Fu) << 6) | (b[3] & 0x3Fu); n = 4; }
+-		i += n;
++		const uint32_t cp = utf8_step(text, &i);
+ 		if (cp < 0x20 || cp == 0x2028 || cp == 0x2029) continue;
+ 		uint32_t a;
+ 		if (!tl_face_advance(f, cp, &a)) return;
+@@ -8036,6 +8146,12 @@ static void tl_layout_box(Avm2Context* ctx, Avm2TextLineExt* tl,
+ 	tl->box_asc = tl_face_metric(f, size, 0) * 20.0;
+ 	tl->box_desc = tl_face_metric(f, size, 1) * 20.0;
+ 	tl->box_valid = 1;
++	Avm2Value c = avm2_get_public_property(ctx, avm2_object_value(tl->text_block), "content", 7, NULL);
++	Avm2Value ef = avm2_get_public_property(ctx, c, "elementFormat", 13, NULL);
++	tl->face = f;
++	tl->text = text;
++	tl->size = size;
++	tl->color = (uint32_t) avm2_coerce_to_number(ctx, avm2_get_public_property(ctx, ef, "color", 5, NULL)) & 0xFFFFFF;
+ }
+ int avm2_text_textline_box(Avm2Object* line, double* xmin, double* xmax,
+                            double* ymin, double* ymax)
+@@ -8064,6 +8180,18 @@ static Avm2Value tl_const_i0(Avm2Activation* act) { (void) act; return avm2_inte
+ static Avm2Value tl_const_im1(Avm2Activation* act) { (void) act; return avm2_integer(-1); }
+ static Avm2Value tl_noop(Avm2Activation* act) { (void) act; return avm2_undefined(); }
+ 
++// From the roman baseline, down: the typographic ascent and descent of a line
++// whose face we know (visual/definefont4: TLF puts its first line one ascent
++// below the top of the frame). The ideographic baselines still read 0.
++static Avm2Value tl_get_baseline_position(Avm2Activation* act)
++{
++	const Avm2TextLineExt* tl = this_tl(act);
++	const Avm2String* b = avm2_coerce_to_string(act->ctx, arg_or_undef(act, 0));
++	if (tl == NULL || !tl->box_valid) return avm2_number(0.0);
++	return avm2_number(tl_str_eq(b, "ascent") ? -tl->box_asc / 20.0
++	                 : tl_str_eq(b, "descent") ? tl->box_desc / 20.0 : 0.0);
++}
++
+ static Avm2Value tl_get_rotate0(Avm2Activation* act)
+ {
+ 	return avm2_string(fte_lit(act->ctx, "rotate0"));
+@@ -8442,9 +8570,9 @@ static Avm2Value tb_ctor(Avm2Activation* act)
+ }
+ 
+ // --- the layout core -------------------------------------------------------
+-// createTextLine splits on line separators and NOTHING else: `width` is
+-// recorded as specifiedWidth and never consulted for breaking, the break keeps
+-// its separator, and a trailing empty segment yields no line. No graded line
++// createTextLine splits on line separators, and at `width` only when the face is
++// an embedded DefineFont4 (tl_wrap; visual/definefont4 in FP32). A break keeps
++// its separator, and a trailing empty segment yields no line. No other graded line
+ // reads textWidth/ascent/atomCount, so no glyph or font resolution is
+ // involved — lines are created successfully against a font that cannot resolve.
+ 
+@@ -8640,6 +8768,7 @@ static Avm2Value tb_do_create_text_line(Avm2Activation* act, Avm2Object* prev,
+ 		tb->creation_result = fte_lit(ctx, "complete");
+ 		return avm2_null();
+ 	}
++	next = tl_wrap(ctx, self, text, pos, next, width);
+ 	Avm2Object* line = avm2_display_new_textline(ctx);
+ 	if (line == NULL) return avm2_null();
+ 	Avm2TextLineExt* tl = textline_ext_of(line);
+@@ -8788,6 +8917,7 @@ static Avm2Value tb_recreate_text_line(Avm2Activation* act)
+ 		if (tbx != NULL) tbx->creation_result = fte_lit(ctx, "complete");
+ 		return avm2_null();
+ 	}
++	next = tl_wrap(ctx, this_obj(act), text, pos, next, width);
+ 	tl_release(ctx, tlv.u.obj);
+ 	tl_reset_display_state(ctx, tlv.u.obj);
+ 	tl->validity = fte_lit(ctx, "valid");
+@@ -8911,7 +9041,7 @@ void avm2_text_init_textline_class(Avm2Context* ctx, Avm2Class* textline)
+ 	avm2_builtin_add_getter(ctx, textline, "hasGraphicElement", tl_const_false);
+ 	avm2_builtin_add_getter(ctx, textline, "hasTabs", tl_get_has_tabs);
+ 	avm2_builtin_add_getter(ctx, textline, "atomCount", tl_get_atom_count);
+-	avm2_builtin_add_method(ctx, textline, "getBaselinePosition", tl_const_0);
++	avm2_builtin_add_method(ctx, textline, "getBaselinePosition", tl_get_baseline_position);
+ 	avm2_builtin_add_method(ctx, textline, "getAtomIndexAtPoint", tl_const_im1);
+ 	avm2_builtin_add_method(ctx, textline, "getAtomIndexAtCharIndex",
+ 	                        tl_get_atom_index_at_char_index);
+diff --git a/SWFModernRuntime/src/libswf/ng_shared.c b/SWFModernRuntime/src/libswf/ng_shared.c
+index a67668c3..a7631de9 100644
+--- a/SWFModernRuntime/src/libswf/ng_shared.c
++++ b/SWFModernRuntime/src/libswf/ng_shared.c
+@@ -627,6 +627,16 @@ size_t ng_font_get_glyph_base(int font_idx)
+ // render glyph shapes must skip it (reading glyph_data at its glyph indices is
+ // out of bounds, e.g. for trace-only SWFs whose glyph_data is a 1-element
+ // placeholder).
++// Name and style of a font slot; the name stays valid until fonts are registered.
++int ng_font_get_style(int font_idx, const char** name, int* bold, int* italic)
++{
++	if (font_idx < 0 || (size_t) font_idx >= ng_font_count) return 0;
++	*name = ng_fonts[font_idx].name;
++	*bold = ng_fonts[font_idx].bold;
++	*italic = ng_fonts[font_idx].italic;
++	return 1;
++}
++
+ int ng_font_is_builtin(int font_idx)
+ {
+ 	if (font_idx < 0 || (size_t)font_idx >= ng_font_count) return 0;
+diff --git a/SWFModernRuntime/src/libswf/swf.c b/SWFModernRuntime/src/libswf/swf.c
+index 0786c0b0..377800e9 100644
+--- a/SWFModernRuntime/src/libswf/swf.c
++++ b/SWFModernRuntime/src/libswf/swf.c
+@@ -325,47 +325,6 @@ void ng_runPendingRootGotoFromEvent(SWFAppContext* app_context)
+ 	ng_runPendingRootGoto(app_context);
+ }
+ 
+-// The end of an inline root goto: queue the target frame's script (and the first
+-// scripts of the sprites on it) for the caller's drain.
+-static void ng_queueGotoTargetScript(SWFAppContext* app_context, size_t target)
+-{
+-	frame_func* funcs = g_frame_funcs;
+-	if (target >= g_frame_count || !funcs[target]) return;
+-	int saved_defer_phase_f = g_defer_sprite_init;
+-	g_defer_sprite_init = 0;
+-	ng_run_deferred_sprite_init_before(app_context, target);
+-	int saved_tag_skip_phase_e = g_tag_skip_mode;
+-	g_tag_skip_mode = 1;
+-	actionDrainSuppressEnter();
+-	{ extern int g_goto_inline_tagorder; extern size_t g_goto_inline_target;
+-	  int _sv_to = g_goto_inline_tagorder; size_t _sv_tt = g_goto_inline_target;
+-	  g_goto_inline_tagorder = 1; g_goto_inline_target = target;
+-	  funcs[target](app_context);
+-	  g_goto_inline_tagorder = _sv_to; g_goto_inline_target = _sv_tt; }
+-	actionDrainSuppressLeave();
+-	NG_NOTE_ROOT_DOACTION_RAN(target);
+-	g_tag_skip_mode = saved_tag_skip_phase_e;
+-	ng_run_deferred_sprite_init_on_or_after(app_context, target);
+-	g_defer_sprite_init = saved_defer_phase_f;
+-	g_goto_inlined_in_caller_frame = 1;
+-}
+-
+-// A second root goto in one script (`_root.gotoAndStop(2); _root.nextFrame();`): the
+-// first one, whose tags ng_executeGotoTagsOnly ran, still waits for the main loop, and
+-// the second would overwrite it. Flash runs the scripts of both targets, in order
+-// (FP32 regression/avm1_root_goto_enterframe, tick 16). Move the playhead and queue the
+-// first target's script now.
+-void ng_settlePendingRootGoto(SWFAppContext* app_context)
+-{
+-	if (!g_deferred_root_goto || !goto_from_action || !manual_next_frame) return;
+-	size_t target = next_frame;
+-	g_deferred_root_goto = 0;
+-	goto_from_action = 0;
+-	manual_next_frame = 0;
+-	current_frame = target;
+-	ng_queueGotoTargetScript(app_context, target);
+-}
+-
+ void ng_executeGotoCatchUp(SWFAppContext* app_context)
+ {
+ 	actionAQSettleLate();  // s31 w1-exec-order
+@@ -456,7 +415,26 @@ void ng_executeGotoCatchUp(SWFAppContext* app_context)
+ 
+ 	int skip_inline = g_skip_inline_target_script;
+ 	g_skip_inline_target_script = 0;
+-	if (!skip_inline) ng_queueGotoTargetScript(app_context, target);
++	if (!skip_inline && target < g_frame_count && funcs[target])
++	{
++		int saved_defer_phase_f = g_defer_sprite_init;
++		g_defer_sprite_init = 0;
++		ng_run_deferred_sprite_init_before(app_context, target);
++		int saved_tag_skip_phase_e = g_tag_skip_mode;
++		g_tag_skip_mode = 1;
++		actionDrainSuppressEnter();
++		{ extern int g_goto_inline_tagorder; extern size_t g_goto_inline_target;
++		  int _sv_to = g_goto_inline_tagorder; size_t _sv_tt = g_goto_inline_target;
++		  g_goto_inline_tagorder = 1; g_goto_inline_target = target;
++		  funcs[target](app_context);
++		  g_goto_inline_tagorder = _sv_to; g_goto_inline_target = _sv_tt; }
++		actionDrainSuppressLeave();
++		NG_NOTE_ROOT_DOACTION_RAN(target);
++		g_tag_skip_mode = saved_tag_skip_phase_e;
++		ng_run_deferred_sprite_init_on_or_after(app_context, target);
++		g_defer_sprite_init = saved_defer_phase_f;
++		g_goto_inlined_in_caller_frame = 1;
++	}
+ }
+ 
+ void ng_executeGotoTagsOnly(SWFAppContext* app_context)
+@@ -535,29 +513,6 @@ static int exec_order_nested_early(void)
+ 	return s_v;
+ }
+ 
+-// A root that plays ON its last frame after that frame's script ran: play() or
+-// gotoAndPlay() from a handler, or a goto that skipped the frame's own wrap (the
+-// recompiler emits `next_frame = 0` only for a root that is playing at that moment).
+-// Flash goes on to frame 1. quit_swf marks a movie whose last frame does not loop.
+-static int ng_lateRootWrap(void)
+-{
+-#ifdef SWF_BYTES_LOADED
+-	return 0;  // a root that is still loading never wraps
+-#else
+-	extern int g_force_quit;
+-	return is_playing && !manual_next_frame && !quit_swf && !g_force_quit
+-	    && g_frame_count > 1 && current_frame + 1 == g_frame_count;
+-#endif
+-}
+-
+-// 1 when a clip placed after the wrap's target frame is still on the stage.
+-static int ng_wrapLeavesStale(void)
+-{
+-	for (size_t d = 1; d <= max_depth && d < 16384; d++)
+-		if (display_list[d].char_id != 0 && display_list[d].placed_at_frame > next_frame) return 1;
+-	return 0;
+-}
+-
+ void tagMain(SWFAppContext* app_context)
+ {
+ 	frame_func* frame_funcs = app_context->frame_funcs;
+@@ -1502,7 +1457,15 @@ void tagMain(SWFAppContext* app_context)
+ 		    && current_frame + 1 == g_frame_count
+ 		    && !g_force_quit)
+ 		{
+-			if (ng_wrapLeavesStale()) {
++			int has_stale = 0;
++			for (size_t d = 1; d <= max_depth && d < 16384; d++) {
++				if (display_list[d].char_id != 0
++				    && display_list[d].placed_at_frame > next_frame) {
++					has_stale = 1;
++					break;
++				}
++			}
++			if (has_stale) {
+ 				// DEFERRED BY ONE TICK (see g_pending_natural_wrap_promote).
+ 				// Setting goto_from_action here made the catch-up loop below
+ 				// run frame_funcs[0] inside THIS tick, before
+@@ -1673,12 +1636,6 @@ void tagMain(SWFAppContext* app_context)
+ 			ng_promote_attached_playheads();
+ 		}
+ #endif
+-		if (ng_lateRootWrap())
+-		{
+-			next_frame = 0;
+-			manual_next_frame = 1;
+-			if (ng_wrapLeavesStale()) g_pending_natural_wrap_promote = 1;
+-		}
+ 		if (manual_next_frame)
+ 		{
+ 			// Natural backward wrap (recompiler-emitted at end of last frame
+diff --git a/SWFModernRuntime/src/libswf/swf_core.c b/SWFModernRuntime/src/libswf/swf_core.c
+index cf890477..9c771e8b 100644
+--- a/SWFModernRuntime/src/libswf/swf_core.c
++++ b/SWFModernRuntime/src/libswf/swf_core.c
+@@ -242,21 +242,6 @@ static int ng_naturalWrapNeedsRewind(void)
+ 	return 0;
+ }
+ 
+-// A root that plays ON its last frame after that frame's script ran: play() or
+-// gotoAndPlay() from a handler, or a goto that skipped the frame's own wrap (the
+-// recompiler emits `next_frame = 0` only for a root that is playing at that moment).
+-// Flash goes on to frame 1. quit_swf marks a movie whose last frame does not loop.
+-static int ng_lateRootWrap(void)
+-{
+-#ifdef SWF_BYTES_LOADED
+-	return 0;  // a root that is still loading never wraps
+-#else
+-	extern int g_force_quit;
+-	return is_playing && !manual_next_frame && !quit_swf && !g_force_quit
+-	    && g_frame_count > 1 && current_frame + 1 == g_frame_count;
+-#endif
+-}
+-
+ static void ng_beginNaturalWrap(SWFAppContext* app_context)
+ {
+ 	extern void actionRewindCleanup(SWFAppContext* app_context);
+@@ -286,64 +271,6 @@ void ng_runPendingRootGotoFromEvent(SWFAppContext* app_context)
+ 	ng_runPendingRootGoto(app_context, app_context->frame_funcs);
+ }
+ 
+-// The end of an inline root goto: queue the target frame's script (and the first
+-// scripts of the sprites on it) for the caller's drain.
+-static void ng_queueGotoTargetScript(SWFAppContext* app_context, size_t target)
+-{
+-	frame_func* funcs = g_frame_funcs;
+-	if (target >= g_frame_count || !funcs[target]) return;
+-	// Phase F (GOTO_FIFO_UNIFICATION_INCREMENTAL): wrap the inline target
+-	// script call with deferred sprite init so eager-init scripts queue
+-	// alongside the target frame's root script in proper FIFO order.
+-	//   Phase 1: sprites placed BEFORE target → queue first.
+-	//   Phase 2 (target script): queues "root <target>" via gate.
+-	//   Phase 3: sprites placed ON or AFTER target → queue last.
+-	// All entries land in AQ_KIND_SCRIPT and the outer (caller) drain
+-	// processes them in FIFO order. The drain-suppress wrap on the target
+-	// script call is preserved so funcs[target]'s own SHOW_FRAME drain
+-	// (if any) doesn't pre-drain entries the caller still owns.
+-	extern void ng_run_deferred_sprite_init_before(SWFAppContext*, size_t);
+-	extern void ng_run_deferred_sprite_init_on_or_after(SWFAppContext*, size_t);
+-	extern int g_defer_sprite_init;
+-	int saved_defer_phase_f = g_defer_sprite_init;
+-	g_defer_sprite_init = 0;
+-	ng_run_deferred_sprite_init_before(app_context, target);
+-	int saved_tag_skip_phase_e = g_tag_skip_mode;
+-	g_tag_skip_mode = 1;
+-	actionDrainSuppressEnter();
+-	{ extern int g_goto_inline_tagorder; extern size_t g_goto_inline_target;
+-	  int _sv_to = g_goto_inline_tagorder; size_t _sv_tt = g_goto_inline_target;
+-	  g_goto_inline_tagorder = 1; g_goto_inline_target = target;
+-	  funcs[target](app_context);
+-	  g_goto_inline_tagorder = _sv_to; g_goto_inline_target = _sv_tt; }
+-	actionDrainSuppressLeave();
+-	g_tag_skip_mode = saved_tag_skip_phase_e;
+-	ng_run_deferred_sprite_init_on_or_after(app_context, target);
+-	g_defer_sprite_init = saved_defer_phase_f;
+-	// Signal to the main loop that we inlined the target script while the
+-	// caller frame was running. The recompiler-emitted wrap-back at the end
+-	// of the LAST frame (next_frame=0; manual_next_frame=1) would otherwise
+-	// override the natural advance and loop the timeline back to frame 0
+-	// even though the script just gotoAndPlay'd to a specific target.
+-	g_goto_inlined_in_caller_frame = 1;
+-}
+-
+-// A second root goto in one script (`_root.gotoAndStop(2); _root.nextFrame();`): the
+-// first one, whose tags ng_executeGotoTagsOnly ran, still waits for the main loop, and
+-// the second would overwrite it. Flash runs the scripts of both targets, in order
+-// (FP32 regression/avm1_root_goto_enterframe, tick 16). Move the playhead and queue the
+-// first target's script now.
+-void ng_settlePendingRootGoto(SWFAppContext* app_context)
+-{
+-	if (!g_deferred_root_goto || !goto_from_action || !manual_next_frame) return;
+-	size_t target = next_frame;
+-	g_deferred_root_goto = 0;
+-	goto_from_action = 0;
+-	manual_next_frame = 0;
+-	current_frame = target;
+-	ng_queueGotoTargetScript(app_context, target);
+-}
+-
+ void ng_executeGotoCatchUp(SWFAppContext* app_context)
+ {
+ 	actionAQSettleLate();  // s31 w1-exec-order
+@@ -491,7 +418,43 @@ void ng_executeGotoCatchUp(SWFAppContext* app_context)
+ 	// longer needs the explicit Phase 1/3 calls.
+ 	int skip_inline = g_skip_inline_target_script;
+ 	g_skip_inline_target_script = 0;  // one-shot
+-	if (!skip_inline) ng_queueGotoTargetScript(app_context, target);
++	if (!skip_inline && target < g_frame_count && funcs[target])
++	{
++		// Phase F (GOTO_FIFO_UNIFICATION_INCREMENTAL): wrap the inline target
++		// script call with deferred sprite init so eager-init scripts queue
++		// alongside the target frame's root script in proper FIFO order.
++		//   Phase 1: sprites placed BEFORE target → queue first.
++		//   Phase 2 (target script): queues "root <target>" via gate.
++		//   Phase 3: sprites placed ON or AFTER target → queue last.
++		// All entries land in AQ_KIND_SCRIPT and the outer (caller) drain
++		// processes them in FIFO order. The drain-suppress wrap on the target
++		// script call is preserved so funcs[target]'s own SHOW_FRAME drain
++		// (if any) doesn't pre-drain entries the caller still owns.
++		extern void ng_run_deferred_sprite_init_before(SWFAppContext*, size_t);
++		extern void ng_run_deferred_sprite_init_on_or_after(SWFAppContext*, size_t);
++		extern int g_defer_sprite_init;
++		int saved_defer_phase_f = g_defer_sprite_init;
++		g_defer_sprite_init = 0;
++		ng_run_deferred_sprite_init_before(app_context, target);
++		int saved_tag_skip_phase_e = g_tag_skip_mode;
++		g_tag_skip_mode = 1;
++		actionDrainSuppressEnter();
++		{ extern int g_goto_inline_tagorder; extern size_t g_goto_inline_target;
++		  int _sv_to = g_goto_inline_tagorder; size_t _sv_tt = g_goto_inline_target;
++		  g_goto_inline_tagorder = 1; g_goto_inline_target = target;
++		  funcs[target](app_context);
++		  g_goto_inline_tagorder = _sv_to; g_goto_inline_target = _sv_tt; }
++		actionDrainSuppressLeave();
++		g_tag_skip_mode = saved_tag_skip_phase_e;
++		ng_run_deferred_sprite_init_on_or_after(app_context, target);
++		g_defer_sprite_init = saved_defer_phase_f;
++		// Signal to the main loop that we inlined the target script while the
++		// caller frame was running. The recompiler-emitted wrap-back at the end
++		// of the LAST frame (next_frame=0; manual_next_frame=1) would otherwise
++		// override the natural advance and loop the timeline back to frame 0
++		// even though the script just gotoAndPlay'd to a specific target.
++		g_goto_inlined_in_caller_frame = 1;
++	}
+ }
+ 
+ // Execute goto tags-only: processes intermediate frame tags (PlaceObject,
+@@ -1767,11 +1730,6 @@ void swfStart(SWFAppContext* app_context)
+ 		// IMPORTANT: Process manual_next_frame BEFORE checking is_playing
+ 		// This ensures that gotoFrame/gotoAndStop commands execute the target frame
+ 		// even when they stop playback
+-		if (ng_lateRootWrap())
+-		{
+-			next_frame = 0;
+-			manual_next_frame = 1;
+-		}
+ 		if (current_frame >= g_frame_count)
+ 		{
+ 			// Past the end of the frame list — only continue if events, timers, or handlers remain
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index 4b716d56..03b5dc25 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -19,6 +19,7 @@
+ 
+ #ifndef NO_GRAPHICS
+ #include <renderer.h>
++#include <rendering/device_freetype.h>
+ extern RenderContext* context;
+ #endif
+ 
+@@ -9268,11 +9269,20 @@ static s32 tf_kern_units(const TextFieldGlyphInfo* info, int run_idx, int kfont_
+ 
+ // Ruffle core/src/html/layout.rs newline(): the line pitch is max_ascent + max_descent
+ // + leading, each metric truncated to whole twips (core/src/font.rs FontMetrics).
++// 1 while a field's device text is drawn with FreeType: FP32 then lays its lines out
++// with FreeType's size metrics, the ascent and the descent each rounded up to a pixel
++// (regression/avm1_textfield_layout_v8: 12 px Liberation Serif lines are 14 px apart).
++static int g_tf_ft_lines = 0;
++static inline float tf_line_extent_twips(float em_units, float scale)
++{
++	const float t = (float)(s32)(em_units * scale);
++	return g_tf_ft_lines ? ceilf(t / 20.0f) * 20.0f : t;
++}
+ static inline float tf_line_pitch_twips(s16 ascent, s16 descent, int em_square,
+                                         u16 font_height, s32 leading_twips)
+ {
+ 	float s = (float)font_height / (float)em_square;
+-	return (float)((s32)((float)ascent * s) + (s32)((float)descent * s)) + (float)leading_twips;
++	return tf_line_extent_twips(ascent, s) + tf_line_extent_twips(descent, s) + (float)leading_twips;
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -9739,6 +9749,41 @@ static void tf_glyph_quarter_snap(float* xy, const TextFieldGlyphInfo* info,
+ #endif
+ }
+ 
++// The device glyphs of the field being drawn, in a build with FreeType device text.
++static DeviceFtGlyph* g_tf_ft;
++static u32 g_tf_ft_n, g_tf_ft_cap;
++
++// 0 = the face has no FreeType face, or the build has no FreeType.
++static int tf_ft_push(int font_idx, u16 cp, float em_twips, float x_twips, float y_twips, u32 rgb)
++{
++	if (device_ft_draw == NULL) return 0;
++	const char* name; int bold, italic;
++	if (!ng_font_get_style(font_idx, &name, &bold, &italic) || !device_ft_has_face(name, bold, italic)) return 0;
++	if (g_tf_ft_n == g_tf_ft_cap) {
++		const u32 cap = g_tf_ft_cap ? g_tf_ft_cap * 2 : 256;
++		DeviceFtGlyph* p = (DeviceFtGlyph*) realloc(g_tf_ft, cap * sizeof(*p));
++		if (p == NULL) return 0;
++		g_tf_ft = p;
++		g_tf_ft_cap = cap;
++	}
++	const float px = ((context != NULL && context->stage_scale > 0.0f) ? context->stage_scale : 1.0f) / 20.0f;
++	DeviceFtGlyph* g = &g_tf_ft[g_tf_ft_n++];
++	g->family = name; g->bold = bold; g->italic = italic;
++	g->code = cp;
++	g->size_px = em_twips * px;
++	g->x = device_ft_pen(x_twips * px);
++	g->y = device_ft_pen(y_twips * px);
++	g->rgb = rgb & 0xFFFFFFu;
++	return 1;
++}
++
++static void tf_ft_flush(void)
++{
++	if (g_tf_ft_n == 0) return;
++	device_ft_draw(g_tf_ft, g_tf_ft_n, (context != NULL && context->stage_scale > 0.0f) ? context->stage_scale : 1.0f, 0);
++	g_tf_ft_n = 0;
++}
++
+ static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void* user_data)
+ {
+ 	GEN_EXTERN_SHAPE_DATA;
+@@ -9896,7 +9941,7 @@ static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void*
+ 	}
+ 	float baseline_scale = (float)baseline_fh / (float)em_square;
+ 	// Ruffle FontMetrics::ascent truncates to whole twips (font.rs:280).
+-	float y_pos = info->y * 20.0f + bymin_off + (float)(s32)((float)ascent * baseline_scale) + gutter_twips;
++	float y_pos = info->y * 20.0f + bymin_off + tf_line_extent_twips(ascent, baseline_scale) + gutter_twips;
+ 	// Author-set vertical scroll (TextField.scroll, or a mouse-wheel notch):
+ 	// Ruffle draws the layout translated up by the top of line `scroll - 1`
+ 	// (edit_text.rs render_self, `scroll_offset`), clipped to the field box.
+@@ -9916,7 +9961,7 @@ static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void*
+ 	// s27 w2-avm1-text-layout: line 0's baseline and its ascent, so a glyph's
+ 	// pen position splits into Ruffle's three composed translations.
+ 	const float tf_y0_base = y_pos;
+-	const float tf_asc0 = (float)(s32)((float)ascent * baseline_scale);
++	const float tf_asc0 = tf_line_extent_twips(ascent, baseline_scale);
+ 
+ 	// Per-glyph vertex buffer. SWF glyphs are stored as triangulated fills in
+ 	// shape_data, and complex glyphs can hold many vertices (e.g. Bitstream
+@@ -10330,7 +10375,7 @@ static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void*
+ 	if (sb_n > 0) {
+ 		float pitch = tf_line_pitch_twips(ascent, descent, em_square, info->font_height, info->leading_twips);
+ 		float s_fh = (float)info->font_height / (float)em_square;
+-		float asc_desc = (float)((s32)((float)ascent * s_fh) + (s32)((float)descent * s_fh));
++		float asc_desc = tf_line_extent_twips(ascent, s_fh) + tf_line_extent_twips(descent, s_fh);
+ 		float target = info->h * 20.0f - 2.0f * gutter_twips;
+ 		for (int k = 1; pitch > 0.0f && k < 100000; k++) {
+ 			if ((float)k * pitch + asc_desc > target) { cull_from = hidden_lines + k; break; }
+@@ -10424,14 +10469,11 @@ static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void*
+ 		if (glyph_idx < 0) continue; // missing glyph — skip
+ 
+ 		float scale = (float)cur_fh / (float)run_em;
+-		// s24 w2-text-pitch: Ruffle colours glyphs with a colour
+-		// transform, set_mult_color -> Fixed8::from_f32(c / 255.0) (truncated
+-		// to 1/256), so 0x99 draws as 152 and 0xCC as 203 (font_like.rs:98).
+-#define TF_FIXED8_MULT(c) ((float)(s32)(((float)(c) / 255.0f) * 256.0f) / 256.0f)
+-		float r = TF_FIXED8_MULT((cur_color >> 16) & 0xFF);
+-		float g = TF_FIXED8_MULT((cur_color >> 8) & 0xFF);
+-		float b = TF_FIXED8_MULT(cur_color & 0xFF);
+-#undef TF_FIXED8_MULT
++		// Flash paints the exact colour byte (text/style_changes_in_html in FP32:
++		// 0xFF99CC is 255,153,204); Ruffle's Fixed8 multiply gives 152 and 203.
++		float r = (float)((cur_color >> 16) & 0xFF) / 255.0f;
++		float g = (float)((cur_color >> 8) & 0xFF) / 255.0f;
++		float b = (float)(cur_color & 0xFF) / 255.0f;
+ 		// Selected glyphs draw white over the black selection box (see the
+ 		// selection block above). caret_count was bumped for THIS char already.
+ 		if (sel_invert_lo >= 0 && (int)caret_count - 1 >= sel_invert_lo
+@@ -10448,6 +10490,17 @@ static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void*
+ 		//    global (the OFFSCREEN_RENDER layout turns that OOB into a SIGABRT).
+ 		// Bound-check against the actual glyph_data length (4 u32 per glyph).
+ 		// The pen still advances below for layout either way.
++		if (info->device_font && line_no >= hidden_lines && line_no < cull_from) {
++			const int white = (r == 1.0f && g == 1.0f && b == 1.0f);
++			float ft_x = x_pos, ft_y = y_pos, ft_em = (float)cur_fh;
++			if (tf_mm) {
++				const float lx = x_pos - tf_lx, ly = y_pos - tf_y0_base + tf_asc0;
++				ft_x = tf_m2[4] + tf_m2[0] * lx + tf_m2[2] * ly;
++				ft_y = tf_m2[5] + tf_m2[1] * lx + tf_m2[3] * ly;
++				ft_em *= tf_m2[3];
++			}
++			(void) tf_ft_push(run_font_idx, cp, ft_em, ft_x, ft_y, white ? 0xFFFFFFu : cur_color);
++		}
+ 		if (line_no >= hidden_lines && line_no < cull_from
+ 		    && !ng_font_is_builtin(run_font_idx) && (4 * global_idx + 1) < glyph_data_entries) {
+ 		// glyph_base is already a COMBINED glyph index (tagDefineFontGlyphBase
+@@ -10587,6 +10640,7 @@ static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void*
+ 		}
+ 	}
+ 	tf_cov_flush();   // s29 w2-text-coverage-land: the field's batched coverage runs
++	tf_ft_flush();
+ 	#undef MAX_TF_PARAGRAPHS_ROOM
+ #undef TF_RESOLVE_RUN_FONT
+ #undef TF_TAB_REF
+@@ -10655,9 +10709,14 @@ static void textfield_glyph_render_cb_impl(const TextFieldGlyphInfo* info, void*
+ // s30 w2-lowq-land: g_tf_low_adv_ceil_q lives for one field's layout only.
+ static void textfield_glyph_render_cb(const TextFieldGlyphInfo* info, void* user_data)
+ {
++	const char* name; int bold, italic;
+ 	g_tf_low_adv_ceil_q = 0.0f;
++	g_tf_ft_lines = device_ft_draw != NULL && info->device_font
++		&& ng_font_get_style(ng_find_font_with_metrics(info->font_id), &name, &bold, &italic)
++		&& device_ft_has_face(name, bold, italic);
+ 	textfield_glyph_render_cb_impl(info, user_data);
+ 	g_tf_low_adv_ceil_q = 0.0f;
++	g_tf_ft_lines = 0;
+ }
+ 
+ // Helper: render a single drawing path (fill + stroke), handling gradients
+diff --git a/SWFModernRuntime/src/rendering/device_freetype.c b/SWFModernRuntime/src/rendering/device_freetype.c
+new file mode 100644
+index 00000000..3784c79c
+--- /dev/null
++++ b/SWFModernRuntime/src/rendering/device_freetype.c
+@@ -0,0 +1,166 @@
++// Device text drawn the way Flash Player 32 on Linux draws it: FreeType's
++// default hinted, antialiased bitmap of each glyph (FT_LOAD_DEFAULT,
++// FT_RENDER_MODE_NORMAL), placed with its pen on a whole device pixel, at every
++// stage quality. FP32's captures of visual/fonts/device-font (Tinos, 30 px) and
++// from_shumway/flash_text_TextField (Liberation Sans, 12 px) hold these bitmaps
++// byte for byte.
++//
++// Graded builds only: verify_output.py adds this file, and links libfreetype, for
++// a test whose test.toml says `device_font_renderer = "freetype"`. Everywhere else
++// its functions are absent (weak references in rendering/device_freetype.h).
++//
++// SWF_DEVICE_FT_FONTS lists the faces of the test's [fonts.*] tables, one a line:
++// family TAB bold TAB italic TAB path.
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++
++#include <ft2build.h>
++#include FT_FREETYPE_H
++
++#include <common.h>
++#include <rendering/device_freetype.h>
++
++typedef struct { char family[128]; int bold, italic; FT_Face face; } DeviceFtFace;
++static FT_Library ft_lib;
++static DeviceFtFace ft_faces[32];
++static int ft_face_n = -1;
++
++static void ft_load_list(void)
++{
++	ft_face_n = 0;
++	const char* s = getenv("SWF_DEVICE_FT_FONTS");
++	if (s == NULL || FT_Init_FreeType(&ft_lib) != 0) return;
++	while (*s != 0 && ft_face_n < 32)
++	{
++		const char* end = strchr(s, '\n');
++		const size_t n = end != NULL ? (size_t) (end - s) : strlen(s);
++		char line[4096];
++		DeviceFtFace* f = &ft_faces[ft_face_n];
++		int at = 0;
++		if (n < sizeof(line))
++		{
++			memcpy(line, s, n);
++			line[n] = 0;
++			if (sscanf(line, "%127[^\t]\t%d\t%d\t%n", f->family, &f->bold, &f->italic, &at) == 3 && at > 0
++			    && FT_New_Face(ft_lib, line + at, 0, &f->face) == 0)
++				ft_face_n++;
++		}
++		s = end != NULL ? end + 1 : s + n;
++	}
++}
++
++static FT_Face ft_find(const char* family, int bold, int italic)
++{
++	if (ft_face_n < 0) ft_load_list();
++	for (int i = 0; i < ft_face_n; i++)
++		if (family != NULL && strcasecmp(ft_faces[i].family, family) == 0
++		    && ft_faces[i].bold == bold && ft_faces[i].italic == italic)
++			return ft_faces[i].face;
++	return NULL;
++}
++
++int device_ft_has_face(const char* family, int bold, int italic)
++{
++	return ft_find(family, bold, italic) != NULL;
++}
++
++static int ft_size(FT_Face face, float px)
++{
++	return FT_Set_Char_Size(face, (FT_F26Dot6) (px * 64.0f + 0.5f), 0, 0, 0) == 0;
++}
++
++int device_ft_advance(const char* family, int bold, int italic, uint32_t code, float size_px)
++{
++	FT_Face face = ft_find(family, bold, italic);
++	if (face == NULL || !ft_size(face, size_px)) return -1;
++	const FT_UInt gi = FT_Get_Char_Index(face, code);
++	if (gi == 0 || FT_Load_Glyph(face, gi, FT_LOAD_DEFAULT | FT_LOAD_NO_BITMAP) != 0) return -1;
++	return (int) ((face->glyph->advance.x + 32) >> 6);
++}
++
++#ifndef NO_GRAPHICS
++#include <rendering/renderer.h>
++extern RenderContext* context;
++
++// The run list of one colour: runs of equal coverage.
++static float* run_xywh;
++static u16* run_level;
++static u32 run_n, run_cap;
++
++static int run_push(float x, float y, float w, float h, int level)
++{
++	if (run_n == run_cap)
++	{
++		const u32 cap = run_cap != 0 ? run_cap * 2 : 4096;
++		float* a = (float*) realloc(run_xywh, (size_t) cap * 4 * sizeof(float));
++		if (a == NULL) return 0;
++		run_xywh = a;
++		u16* b = (u16*) realloc(run_level, (size_t) cap * sizeof(u16));
++		if (b == NULL) return 0;
++		run_level = b;
++		run_cap = cap;
++	}
++	float* r = &run_xywh[4 * (size_t) run_n];
++	r[0] = x; r[1] = y; r[2] = w; r[3] = h;
++	run_level[run_n++] = (u16) level;
++	return 1;
++}
++
++static void run_flush(uint32_t rgb, uint32_t cxid)
++{
++	// One palette entry for each level in use: a frame has room for 4,096.
++	static float pal[256][4];
++	u16 slot[256];
++	u32 n_pal = 0;
++	memset(slot, 0xFF, sizeof(slot));
++	for (u32 i = 0; i < run_n; i++)
++	{
++		const u16 a = run_level[i];
++		if (slot[a] == 0xFFFF)
++		{
++			pal[n_pal][0] = (float) ((rgb >> 16) & 0xFF) / 255.0f;
++			pal[n_pal][1] = (float) ((rgb >> 8) & 0xFF) / 255.0f;
++			pal[n_pal][2] = (float) (rgb & 0xFF) / 255.0f;
++			pal[n_pal][3] = (float) a / 255.0f;
++			slot[a] = (u16) n_pal++;
++		}
++		run_level[i] = slot[a];
++	}
++	if (run_n > 0) (void) renderer_draw_cov_runs(context, run_xywh, run_level, run_n, &pal[0][0], n_pal, 0, cxid);
++	run_n = 0;
++}
++
++void device_ft_draw(const DeviceFtGlyph* g, uint32_t n, float stage_scale, uint32_t cxid)
++{
++	const float q = 20.0f / stage_scale;   // one device px, in stage twips
++	run_n = 0;
++	for (uint32_t i = 0; i < n; i++)
++	{
++		FT_Face face = ft_find(g[i].family, g[i].bold, g[i].italic);
++		if (face == NULL) continue;
++		if (i > 0 && g[i].rgb != g[i - 1].rgb) run_flush(g[i - 1].rgb, cxid);
++		if (!ft_size(face, g[i].size_px)) continue;
++		const FT_UInt gi = FT_Get_Char_Index(face, g[i].code);
++		if (gi == 0 || FT_Load_Glyph(face, gi, FT_LOAD_DEFAULT | FT_LOAD_NO_BITMAP | FT_LOAD_RENDER) != 0) continue;
++		const FT_GlyphSlot s = face->glyph;
++		if (s->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY) continue;
++		for (unsigned r = 0; r < s->bitmap.rows; r++)
++		{
++			const unsigned char* row = s->bitmap.buffer + (long) r * s->bitmap.pitch;
++			for (unsigned c = 0; c < s->bitmap.width; )
++			{
++				unsigned e = c + 1;
++				while (e < s->bitmap.width && row[e] == row[c]) e++;
++				if (row[c] != 0)
++					run_push((float) (g[i].x + s->bitmap_left + (int) c) * q,
++					         (float) (g[i].y - s->bitmap_top + (int) r) * q,
++					         (float) (e - c) * q, q, row[c]);
++				c = e;
++			}
++		}
++	}
++	if (n > 0) run_flush(g[n - 1].rgb, cxid);
++}
++#endif
+diff --git a/ruffle-tests/render_canary_tests.txt b/ruffle-tests/render_canary_tests.txt
+index aa1bced1..d1b36e0f 100644
+--- a/ruffle-tests/render_canary_tests.txt
++++ b/ruffle-tests/render_canary_tests.txt
+@@ -1031,3 +1031,6 @@ regression/avm1_child_shapes_high                   # equal halves
+ regression/avm1_child_shapes_low                    # equal halves                  1 cmp
+ regression/avm2_child_shapes_high                   # equal halves                  1 cmp
+ regression/avm2_child_shapes_low                    # equal halves                  1 cmp
++# s33 w1-text-rows: TextLine of an embedded DefineFont4, LOW.
++# tier=2
++visual/definefont4                                  # TLF text: wrap, pen, glyphs   1 cmp
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_textfield_layout_v8/SerifMetricSubset.ttf b/ruffle-tests/tests/swfs/regression/avm1_textfield_layout_v8/SerifMetricSubset.ttf
+index 0b4e815be72c175658955e787b4622c03845864b..7be323a9288d3a487574db87c59c75030b9db14b 100644
+GIT binary patch
+literal 30244
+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
+
+delta 2145
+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
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_textfield_layout_v8/test.toml b/ruffle-tests/tests/swfs/regression/avm1_textfield_layout_v8/test.toml
+index 31e32fa3..aa29a559 100644
+--- a/ruffle-tests/tests/swfs/regression/avm1_textfield_layout_v8/test.toml
++++ b/ruffle-tests/tests/swfs/regression/avm1_textfield_layout_v8/test.toml
+@@ -1,17 +1,19 @@
+ num_frames = 10
+ 
+ [player_options]
++device_font_renderer = "freetype"
+ with_renderer = { optional = false, quality = "high" }
+ 
+ # Golden: FP32 (Linux). Guards the whole-pixel advances of the embedded SmallText
+-# font at HIGH. The budget is ours: 1,995 channels, nearly all from the device
+-# text, which we do not draw for a declared face; 2,274 with exact advances.
++# font at HIGH, and device text drawn with FreeType: the wrapped lines below the
++# first one (device text alone) match to 1 level. The budget is ours: 669 channels,
++# in the first line, where the embedded HIGH glyphs lie over each other.
+ [image_comparisons.output]
+ tolerance = 16
+-max_outliers = 2100
++max_outliers = 700
+ 
+ # The device lines need a face with the metrics of Times New Roman, which the
+-# capture used. This is Liberation Serif (SIL OFL 1.1) cut to ASCII and renamed.
++# capture used. This is Liberation Serif (SIL OFL 1.1) cut to ASCII and renamed, with its hinting.
+ [default_fonts]
+ serif = ["Times New Roman"]
+ 
+diff --git a/ruffle-tests/verify_output.py b/ruffle-tests/verify_output.py
+index 5cb9fda2..d6611a58 100644
+--- a/ruffle-tests/verify_output.py
++++ b/ruffle-tests/verify_output.py
+@@ -352,6 +352,8 @@ def _parse_subtest_image_comparisons(data, subtests, ignored_upstream):
+             cfg["png_name"] = cmp_name
+             cfg["subtest"] = sub_name
+             cfg["msaa"] = msaa if msaa is not None else 4
++            if isinstance(po, dict) and po.get("runtime") == "AIR":
++                cfg["air"] = True
+             # A subtest's OWN known_failure marks its comparisons (as a
+             # per-comparison known_failure does). A top-level known_failure is
+             # not propagated: for a non-subtest test it never marks the image
+@@ -1455,6 +1457,9 @@ def get_max_execution_duration(test_dir):
+     return 0
+ 
+ 
++RUNTIME_AIR_OVERRIDE = None  # set while rebuilding a [subtests] variant
++
++
+ def get_runtime_is_air(test_dir):
+     """True when test.toml sets `[player_options] runtime = "AIR"`.
+ 
+@@ -1465,11 +1470,45 @@ def get_runtime_is_air(test_dir):
+     unconditionally trades one test for the other, so the runtime gates on
+     -DSWF_RUNTIME_AIR.
+     """
++    if RUNTIME_AIR_OVERRIDE is not None:
++        return RUNTIME_AIR_OVERRIDE
+     toml_path = test_dir / "test.toml"
+     if not toml_path.exists():
+         return False
+-    return bool(re.search(r'^\s*runtime\s*=\s*"AIR"\s*$',
+-                          toml_path.read_text(), re.MULTILINE))
++    # The top-level table only: a `[subtests.X]` that asks for AIR says nothing
++    # about the other subtests (visual/edittext/edittext_selection_color).
++    try:
++        with open(toml_path, "rb") as f:
++            po = tomllib.load(f).get("player_options")
++    except Exception:
++        return False
++    return isinstance(po, dict) and po.get("runtime") == "AIR"
++
++
++def get_freetype_fonts(test_dir):
++    """The SWF_DEVICE_FT_FONTS value (src/rendering/device_freetype.c) of a test
++    whose top-level `[player_options]` says `device_font_renderer = "freetype"`:
++    its [fonts.*] faces, one a line. "" for every other test."""
++    try:
++        with open(test_dir / "test.toml", "rb") as f:
++            data = tomllib.load(f)
++    except Exception:
++        return ""
++    if (data.get("player_options") or {}).get("device_font_renderer") != "freetype":
++        return ""
++    faces = [(f["family"], int(bool(f.get("bold"))), int(bool(f.get("italic"))),
++              (test_dir / f["path"]).resolve())
++             for f in (data.get("fonts") or {}).values()
++             if isinstance(f, dict) and "family" in f and "path" in f]
++    # `_sans` and its like: the first declared family of the [default_fonts] list.
++    defaults = data.get("default_fonts") or {}
++    for key, alias in (("sans", "_sans"), ("serif", "_serif"), ("typewriter", "_typewriter")):
++        for family in defaults.get(key) or []:
++            rows = [f for f in faces if f[0].lower() == family.lower()]
++            faces += [(alias, *f[1:]) for f in rows]
++            if rows:
++                break
++    return "\n".join("\t".join(map(str, f)) for f in faces)
+ 
+ 
+ def get_player_mode_is_release(test_dir):
+@@ -3699,6 +3738,7 @@ def compile_native(test_dir, num_frames, build_dir, mode="no-graphics", has_imag
+     mode_defines = []
+     mode_includes = []
+     mode_libs = []
++    freetype_flags = []  # for device_freetype.c alone
+     if mode == "graphics":
+         # Full graphics native: NO_GRAPHICS NOT defined; OFFSCREEN_RENDER
+         # tells render_webgpu.c to skip SDL3 / browser paths.
+@@ -3761,6 +3801,24 @@ def compile_native(test_dir, num_frames, build_dir, mode="no-graphics", has_imag
+         if get_msaa_samples(test_dir) == 1:
+             early_defines.append("-DMSAA_SAMPLES=1")
+ 
++    # Flash-on-Linux device text. The file is added only for the tests that
++    # ask for it; the runtime refers to it weakly, so no other test's
++    # compile or link command changes.
++    if get_freetype_fonts(test_dir):
++        try:
++            ft_cflags = subprocess.check_output(
++                ["pkg-config", "--cflags", "freetype2"], stderr=subprocess.DEVNULL,
++            ).decode().split()
++            ft_libs = subprocess.check_output(
++                ["pkg-config", "--libs", "freetype2"], stderr=subprocess.DEVNULL,
++            ).decode().split()
++            shutil.copy2(SWFMODERN / "src/rendering/device_freetype.c", build_dir)
++            freetype_flags = ft_cflags
++            mode_libs.extend(ft_libs)
++        except (subprocess.CalledProcessError, FileNotFoundError):
++            print(f"WARNING: {test_dir.name} asks for FreeType device text; "
++                  "libfreetype-dev is not installed, drawing outlines")
++
+     # Archipelago (opt-in via WITH_AP=1): define WITH_AP + add APCpp include for
+     # the C sources, and collect the prebuilt static libs for the link step.
+     ap_includes = []
+@@ -3925,6 +3983,8 @@ def compile_native(test_dir, num_frames, build_dir, mode="no-graphics", has_imag
+                         and not (_browser and f == "-DHEADLESS_RENDER_ENABLED")),
+                       *(browser_flags if _browser else common_flags),
+                       *(f for f in extra_defines if _define_name(f) in _needed)]
++            if src.name == "device_freetype.c":
++                _flags = [*_flags, *freetype_flags]
+             # The Flex framework inside a `.swz` is ~20 MB of generated C in one
+             # file: 187 s at -O2, 45 s at -O0. The tests only look classes up.
+             if "_swz_" in src.name and src.name.endswith("_methods.c"):
+@@ -5002,27 +5062,41 @@ def _fmt_phases(pt):
+     return f" [{' '.join(parts)}]" if parts else ""
+ 
+ 
++def _main_build_key(test_dir):
++    """(MSAA, AIR) of the build the row's main run uses."""
++    return (get_msaa_samples(test_dir),
++            get_runtime_is_air(test_dir)
++            or bool((current_row_variant(test_dir) or {}).get("air")))
++
++
++def _comparison_build_key(cfg, main):
++    """(MSAA, AIR) a picture needs. Only a [subtests] picture can differ from
++    the main build."""
++    return (cfg.get("msaa", main[0]),
++            bool(cfg.get("air")) if "subtest" in cfg else main[1])
++
++
+ def _rerun_subtest_variants(test_dir, num_frames, build_dir, args,
+                             image_comparisons, run_env, event_file):
+-    """Rebuild + rerun once per [subtests] MSAA that differs from the main
+-    build, capturing only that variant's comparisons into build_dir."""
+-    global MSAA_OVERRIDE
+-    main_msaa = get_msaa_samples(test_dir)
+-    by_msaa = {}
++    """Rebuild + rerun once per [subtests] (MSAA, AIR) pair that differs from the
++    main build, capturing only that variant's comparisons into build_dir."""
++    global MSAA_OVERRIDE, RUNTIME_AIR_OVERRIDE
++    main = _main_build_key(test_dir)
++    by_key = {}
+     for cmp_name, cfg in image_comparisons.items():
+-        m = cfg.get("msaa", main_msaa)
+-        if m != main_msaa:
+-            by_msaa.setdefault(m, []).append(cmp_name)
+-    for msaa, names in sorted(by_msaa.items()):
+-        vdir = build_dir / f"variant_msaa{msaa}"
++        key = _comparison_build_key(cfg, main)
++        if key != main:
++            by_key.setdefault(key, []).append(cmp_name)
++    for (msaa, air), names in sorted(by_key.items()):
++        vdir = build_dir / f"variant_msaa{msaa}{'_air' if air else ''}"
+         vdir.mkdir(exist_ok=True)
+-        MSAA_OVERRIDE = msaa
++        MSAA_OVERRIDE, RUNTIME_AIR_OVERRIDE = msaa, air
+         try:
+             ok, _err = compile_native(test_dir, num_frames, vdir, mode=args.mode,
+                                       has_image_comparisons=True, asan=args.asan,
+                                       use_ccache=not args.no_ccache)
+         finally:
+-            MSAA_OVERRIDE = None
++            MSAA_OVERRIDE = RUNTIME_AIR_OVERRIDE = None
+         if not ok:
+             continue
+         env = dict(run_env)
+@@ -5452,11 +5526,13 @@ def main():
+             if shared_objects:
+                 prepare_so_store(test_dir, so_store, shared_objects)
+                 run_env["SWF_SO_STORE_DIR"] = str(so_store)
++            if ft_fonts := get_freetype_fonts(test_dir):
++                run_env["SWF_DEVICE_FT_FONTS"] = ft_fonts
+             if has_image_cmps and args.uses_dawn:
+                 triggers = []
+-                main_msaa = get_msaa_samples(test_dir)
++                main_key = _main_build_key(test_dir)
+                 for cmp_name, cmp_config in image_comparisons.items():
+-                    if cmp_config.get("msaa", main_msaa) != main_msaa:
++                    if _comparison_build_key(cmp_config, main_key) != main_key:
+                         continue  # captured by a rebuilt variant below
+                     trig = cmp_config["trigger"]
+                     if trig[0] == "last_frame":

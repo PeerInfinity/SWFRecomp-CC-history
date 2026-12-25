@@ -6,9 +6,39 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 |---|---|---|---|---|---|
 | 1 | w1-pixel-tail | `fdecd7f87` (merged by accident, see below) | new `regression/cached_button_low` | the same row, new, pass | `avm2_turned_vary_low` by 1 px |
 | 2 | w1-high-loaded-fills | `60b0a690e` | new, pass: `regression/avm{1,2}_child_shapes_{high,low}` | the same four, new, pass (goldens Flash LNX, budgets 3574, 342, 3288, 165) | `avm2_parent_child_render` 914 to 744 (limit 1000 to 800), `avm1_imports_avm1` |
+| 3 | w1-trace-small + coordinator's extension | `b45faa5e3` | new, pass: `regression/avm1_root_goto_enterframe`, `avm1_root_nav_handler`, `avm1_root_nav_past_end`, `avm1_sprite_nav_past_end`, `avm1_sprite_nav_past_end_prev`; other flips: the ledger in its report | none | |
+| 4 | w1-translucent | `b016b71bd` | new `regression/avm2_draw_translucent_gradient` | pass: `visual/filters/color_matrix`; `avm1/bitmapdata_applyfilter_colormatrix` against its new golden; the new row | the table in its report |
+| 5 | w1-turned-gradients | `53fc8a94a` (budget `4d7166fe6`) | new `regression/avm{1,2}_turned_gradient_ties` | pass: `avm1/movieclip_begin_gradient_fill`, `avm1/movieclip_line_gradient_style`, the 2 new rows | `avm2_draw_translucent_gradient` 59 to 44 |
+| 6 | w1-high-curves | `3a8fbcfd0` | new `regression/lowq_wide_joins_probe`, `avm1_stroke_turned_curves`, `avm1_stroke_turned_hinting` | pass: `visual/simple_shapes/strokes/scale`, `from_shumway/acid/acid-blend-2` #10, `visual/cache_as_bitmap/avm2_button`, the 3 new rows | 97 pictures, all closer |
+| 7 | w1-high-masks | `a921213d9` | new `regression/avm{1,2}_mask_edges_high` | the 2 new rows, pass | with #6: `acid-mask` 01 40 over (limit 20), still fails; `acid-clip-2` within 1 |
+| 8 | browser-loaded-clicks, branch 1 (loaded movies) | `f01e785ea` | new `regression/avm1_loaded_movie_{input,keys,outer_goto}` | none | |
+| 9 | browser-loaded-clicks, branch 2 (bare properties in `tellTarget`) | `d57c4b43f` | new `regression/avm1_clip_state_reads` | none | reaches every AVM1 row that writes a bare property; a moved AVM1 trace row is first suspected here |
+| 10 | w1-text-rows | `62f86f0c2` | none | pass: `text/style_changes_in_html` (new golden); 8 `air` pictures of `visual/edittext/edittext_selection_color`, missing before | `visual/definefont4` 15,975 to 3,474; `from_shumway/captions` 6,528 to 8,820 until its swap |
+
+**Not landed yet:** `w1-avm2-ops` (delivered; no status moves expected). Its open point: clang does up to 12 % more work for the generated code. Time the browser build and the frame on a real GPU before deciding on the inline `add`.
 
 **The accident:** the watcher's `git fetch` and a `git pull` ran at once and shared FETCH_HEAD, so the pull merged the slot branch. The code is that slot's final patch; the reports were deleted from main again. The watcher now fetches with `--no-write-fetch-head`, and the coordinator uses `git fetch origin master && git merge origin/master`, never a bare `git pull`.
 
 **Changed while landing #2:** the fixtures crashed the real Flash Player (a morph with only FillStyle1; FileAttributes not first). The generator was corrected and the SWFs regenerated. Flash's two halves: 0 channels apart at HIGH, 12 and 9 at LOW.
 
 ## Interim gradings
+
+- #1: run 51757031786 (graphics, full, images) on `e30d52b7d`: landings 1 and 2. Pictures 712 pass / 70 fail, 0 regressions, gain `regression/avm2_turned_vary_low`. Trace: one move, `from_shumway/as3-loader/bug1157243/empty` pass to output_mismatch; it also failed at `57908c1e2` and then passed, and passes locally: a row that is not deterministic, cause not found.
+- After #1: three rows get a picture golden, all pass: `regression/avm2_graphics_runtime` (20), `avm2_morph` (0), `avm2_timeline_solid` (604).
+- #2: graphics (full, images) 51765437653 and no-graphics (full) 51765450802, both on `3a8fbcfd0`: landings 3 to 6. NOT GRADED YET.
+- #3 will hold landings 7 to 10 and what follows.
+
+## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
+
+- **Turned gradients, reflect and repeat; wide ramps** (`w1-turned-gradients/`): the landed rule is right in most cells but not all. `spread_ties`: 5 of 42 cells wrong per spread (12, 15, 25, 28, 29; 19 to 61 of 1,152 pixels each). `wide_ties`: cases 1, 2, 3, 4, 5 and 7, mostly 2 to 20 of 2,800 pixels, but 164 to 168 in case 2 with reflect or repeat. Always one ramp entry. Refit in wave 2; `*.ours-diff.txt` has the lines.
+- **Round-join arcs, turned widths, `shape_test` at HIGH** (`w1-high-curves/`): captured, not analysed.
+- **`avm1_partial_line`** (`w1-text-rows/`): captured, trace and picture, not compared.
+- **KeyEventOrder:** with a, b, a, b typed, Flash gives the golden exactly. **DefineTextTest:** with its mouse steps started after the first "Click" line, Flash gives the golden exactly. **ButtonPropertiesTest:** not replayed (three lines, the player had no window to click); open.
+- **AVM2 operator edges** (`w1-avm2-ops/`): Flash rejects the movie, `VerifyError #1107`; the ABC written by `make_edges.py` is faulty. Fix the generator first.
+
+## Questions for the maintainer, for the closeout
+
+- Goldens that are not Flash's, with Linux evidence only (ours = Flash LNX, 0 channels): `visual/filters/drop_shadow_scales_with_screen` (1,200 off), `avm2/loader_events` (188 off). The Windows player's stage cannot be read without copying the desktop.
+- Device text: `visual/fonts/device-font`, `visual/fonts/font_lookup_as3`, `from_shumway/{flash_text_TextField,hardwrap,MaskTest-2,stylesheet,captions}` match Flash on Linux once golden and `test.toml` are swapped (`w1-text-rows/flash_fixes/`). `flash_fixes/README.md` rule 4 leaves goldens that depend on the host's fonts alone.
+- Corrected `input.json` for gnash `KeyEventOrder` and `DefineTextTest` (`w1-trace-small-inputs/`); `ButtonPropertiesTest` only once Flash was replayed.
+- Linux goldens for gnash `argstest-v6` and `-v7`; a golden for `avm2/bitmapdata_applyfilter_colormatrix` (178,775 channels off Linux, and the two systems differ).
