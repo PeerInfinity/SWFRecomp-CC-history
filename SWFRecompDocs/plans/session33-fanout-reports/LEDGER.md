@@ -39,7 +39,10 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 - #2: graphics (full, images) 51765437653 and no-graphics (full) 51765450802, both on `3a8fbcfd0`: landings 3 to 6 (results `bf8c0f10f`, `f2e3b6e56`, merged). **0 regressions on both axes, every predicted flip there.**
   Trace: graphics 5,255 pass / 85 / 74 of 5,414, no-graphics 5,253 / 85 / 76. One old row gained (`avm2/sprite_dropTarget`); `bug1157243/empty` passes again. Pictures: 726 pass / 64 fail.
   Failing pictures that moved: `acid-mask` 01, 05, 10 by -76 %; `shape_test` -16 %; `fills_and_lines` +4 % and `acid-color-0` +3 %, whose goldens are not Flash's.
-- #3: graphics (full, images) 51771155180 and no-graphics (full) 51771157730, both on `0b350c182`: landings 7 to 13. NOT GRADED YET. (Check which id is which mode.)
+- #3: graphics (full, images) 51771155180 and no-graphics (full) 51771157730, both on `0b350c182`: landings 7 to 13 (results `faeb4005a`, `7ca341f0a`, merged). **Ledger-exact.**
+  Trace: graphics 5,264 pass / 85 / 74 of 5,423, no-graphics 5,262 / 85 / 76; no old row moved, 9 new rows pass. Pictures: 741 pass / 55 fail / 9 ignored of 805 old ones, and 5 new ones pass.
+  Pictures gained: `stage3d_raytrace`, `text/style_changes_in_html`, the 8 `air` pictures of `edittext_selection_color`. Lost, as predicted: `visual/filters/displacement_map_scales_with_screen` (ours is Flash's; golden swap asked for).
+  Failing pictures that moved: `away3d` 1,065,300 to 3,466; `stage3d_fractal` 1,104,060 to 46,338; `acid-mask` 01, 05, 10 to 20, 84, 208; `definefont4` 15,975 to 3,474; `captions` 6,528 to 8,820.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 
