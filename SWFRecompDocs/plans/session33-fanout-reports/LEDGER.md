@@ -27,6 +27,9 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 20 | coordinator: selection box and letters are one shape at HIGH | `cfe44c85a` | none | **gives back** the 16 pictures of `visual/edittext/edittext_selection_color` that landing 14 lost | none |
 | 21 | w2-gradient-spread, third delivery | `113df143b` | `regression/avm2_gradient_radial_spread` fail to pass (it is new since #4); new `regression/avm2_gradient_focal_steps`: **output_mismatch in both modes** (1 of 81,920 pixels, kept: it alone covers `draw` placement at LOW) | none | `displacement_map` 56 to 54 outliers, `avm2_draw_translucent_gradient` 44 to 14 channels |
 | 22 | w2-stage3d-tail | `046472452` | new `regression/avm2_draw_blurred_brush`, `regression/avm2_system_memory_getters`, both pass | the first of them passes (0 off); no other flips | `avm2/bitmapdata_draw` 503 to 480 and 4,663 to 2,645, `bitmapdata_drawwithquality` 2,917 to 2,034, `acid-bitmapData-draw` to 0, `acid-bitmap-draw_quality_high` 32,475 to 1,490, shallow water 3,866 to 3,082; **away from its golden:** `avm2/stage3d_bitmap` 177 to 1,320 (failed before; the golden is Ruffle's). Merged by hand with #21 in `grad_color` and `bd_draw` |
+| 23 | w2-clip-tables | `4568598b5` | none | none | none: its 15 headline rows as before, in both modes (the picture row in graphics only) |
+| 24 | coordinator: `targetPath()` wrote into a 17-byte buffer (found by w2-clip-tables' AddressSanitizer run) | `4250a33db` | none | none | none. Fixture `avm1_target_path_long` waits: Flash also resolves `eval("_level0.a.b")` inside a function, which we refuse |
+| 25 | w1-avm2-ops | `dc42ae19b` | none | none | none. Landed for its speed on a real GPU: Seedling 11.8 to 10.3 ms, Robot Wants Kitty 13.3 to 10.5 ms per frame (`gpu-timing-2026-12-25/`). Its price: clang does up to 12 % more work on the generated C |
 
 **Not landed yet:** `w1-avm2-ops` (delivered; no status moves expected). Its open point: clang does up to 12 % more work for the generated code. Time the browser build and the frame on a real GPU before deciding on the inline `add`.
 
@@ -60,6 +63,7 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
   Cause: the soft edge of the selection box now goes through the scan, whose edges are exact over the stage's colour only and up to one level off over anything else; here it lies over the field's magenta border (204, ours 50, golden 51).
   The golden rounds where Flash cuts (217, 64 over white), so it looks like Ruffle's; not captured. To finish it: draw the field's border and background in the same group as the box and the letters, so that their sub-pixels add up.
   Failing pictures that moved: `definefont4` 3,474 to 24, `acid-color-0` 25,188 to 25,214.
+- #6: running, on `97eb01fd0`: landings 21 to 25. Graphics (full, images) 51799063774, no-graphics (full) 51799083878; baseline `c36662918`.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 
