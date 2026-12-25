@@ -12,23 +12,27 @@ Then check the live state yourself (`git log`, `gh run list`, `git branch -r | g
 
 ## State
 
-- Interim runs #1 to #4 are graded and merged. **Next: dispatch interim #5** on current master (landings 17 to 20; `mode=graphics categories=full images=true`).
+- Interim runs #1 to #4 are graded and merged. **Interim #5 is running**: 51788589729 (graphics, full, images; landings 17 to 20).
   Baseline `799846d9f`. Predicted: `edittext_selection_color` 16 pictures back; new red row `regression/avm2_gradient_radial_spread` (30 pixels, kept on purpose until the third delivery of `w2-gradient-spread`).
 - **Delivered, not landed:**
   - `w2-stage3d-tail`: final, on `c373b97fa`. No status moves; two new regression rows; needs a no-graphics leg. Its README rows are not in the patch, take them from the branch.
     `avm2/stage3d_bitmap` moves away from its golden, which is Ruffle's. Not archived yet.
   - `w2-definefont4` second delivery: **do not land it**; a capture showed its kerning rule wrong. A THIRD delivery was asked for (kerning, then `cff` mode).
   - `w1-avm2-ops`: no status should move; decided by the GPU slot below.
-- **Asked for again:** `w1-high-scan-cost` SECOND (on a master with HIGH text; tell it that landing 20 changed `hqs_text_flush` too), `w2-gradient-spread` THIRD, `w2-definefont4` THIRD.
+- **Asked for again** (`w2-gradient-spread THIRD` has just arrived, not read): `w1-high-scan-cost` SECOND (on a master with HIGH text; tell it that landing 20 changed `hqs_text_flush` too), `w2-gradient-spread` THIRD, `w2-definefont4` THIRD.
 - **Waiting on a human in the cloud** (permission prompts; only the maintainer can answer; liaison and maintainer were told): `w1-clip-masks` session_018CoDi3RWwChZqfSoS8qnva,
   `w2-enterframe-goto` session_018CoDi4NWt8Z1Er57BASp9E, `w2-loaded-spawn` session_018CoDi5iYS3nrj8pTj6VstA. Look at them with `list_events` first; they may have moved on.
 - **Still working:** `w2-clip-tables` session_018CoDi7dzeXdmgjbsicZp5b.
+
+- **Joint quiet window with `seedling-js-planning-79`** (uds:/run/user/1000/cc-socks/2109685.sock), agreed 2026-12-25 about 13:00 UTC: from about 14:00 UTC at the earliest it takes 30 minutes for its browser timing, and our 30 minutes of GPU timing follow directly.
+  It sends its notice (10 minutes ahead), START and END LINE to you. From the notice to its END LINE start no local build, browser or test row. Cloud sessions and CI may go on. Then send our own START and END.
+- The upload timing pages are being built by `s33-coordinator-2` (`coord-scripts/build_up.sh`, arms `upold` = `c373b97fa`, `upnew` = landing 20) into `/tmp/claude-1000/s/606223037741/scratchpad/web/{upold,upnew}/web/`. It stays until they are done and then ends. Its scratchpad also holds the worktrees and `bench_up/`.
 
 ## Next steps
 
 1. Copy `coord-scripts/` to your scratchpad: `slugs-2` as `slugs`, `delivered-2` as `delivered`, `again-2` as `again`, `again.done-2` as `again.done`. **The scripts hold the old scratchpad path in `S=`: replace it.**
    Start `tools/coord/watch_reports.sh` (see the last brief, step 1) and `watch_again.sh`, both in the background; each exits at a delivery.
-2. Interim #5, then land the deliveries one at a time.
+2. Grade interim #5, then land the deliveries one at a time.
 3. **Real-GPU timing** (box lock; ask `seedling-js-planning-79` about 15 minutes ahead, send start and END lines). Before and after: `w1-avm2-ops`, `w1-frame-loop`, `w1-gpu-uploads`; HIGH scan `HIGH_SCAN=0/2`; mips `SWF_BITMAP_MIP=0`.
    - Built: `docs2/examples/avm2/ab_{rwk,seedling}_{base,ops}`, `docs2/examples/fl/{prefl,base}_{timeline,place,attach}`.
    - Upload movies: `coord-scripts/build_up.sh <upold|upnew> <movies>` needs worktrees at `c373b97fa` and `241729ad5`. A `gen_*` directory that is empty makes the build skip its first step ("out.h not found"): delete it first.
