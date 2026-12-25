@@ -103,3 +103,7 @@ Each folder has the source, the SWF, the picture at LOW and HIGH (`{low,high}.ln
 | `draw_grad` | `BitmapData.draw` of linear, radial and focal gradients, opaque and translucent, 12 cells. LOW equals HIGH, trace and picture. After `9f8562f4c` ours equals the six opaque lines; the translucent ones are 1 level off |
 | `turned_more` | requests 1, 2, 4, 5, 6 and 7 of `w2-3d-layers-report.md`, 27 cells; `ours.{low,high}.png` is our picture at `9f8562f4c` |
 | `turned_vary` | 42 variants of the cells of `turned_more` that we get wrong, to fit on and to hold out |
+
+## `w3-avm1-children/` and `w3-avm1-small/` (taken by s32-coordinator-4, 2026-12-24, Linux)
+
+Traces of the probes these two workers had pushed by 18:20 PT, built with their own scripts, one run each. The three mouse probes ran with `run_trace.py --mouse --type-after ready`. `child_goto` is cut by the time limit after 583 lines.
