@@ -110,11 +110,21 @@ Coordinator follow-ups:
 - **Runs:** graphics 51704416806, no-graphics 51704419591, at `2ef4a2be8`.
 - **Mouse replay works** (`--type-after` a line that appears once the window is there): `loadMovieTest` and `ButtonEventsTest` differ from their goldens only in trailing blanks (Linux only: the replay does not run on Windows, so a ruling is needed).
 
-### To do by the coordinator, after w2-filters has landed
+### Landed after interim 4 started (graded by interim 5)
 
-- **Painted alpha 0 erases at HIGH too:** `wave-1-captures/after-interim-3/layer_alpha.high.screen.png` shows the same erased letter as LOW. `fs_alpha_mark` / `fs_alpha` in `render_webgpu.c` are compiled for `MSAA_SAMPLES == 1` only;
-  open them for HIGH and add the capture as a `regression/` row.
-- **Oracle requests still open:** items 1 to 7 of `w2-3d-layers-report.md` (item 3 is with w3-lowq-residues), item 1 of `w1-lowq-scenes-report.md`.
+| Slot | Commit | Expected trace | Expected pictures | Notes |
+|---|---|---|---|---|
+| w2-filters | `37efbe90c` | no change | no status change | three goldens replaced (`glow_pass_scaling`, `displacement_map_through_filters`, `blur_pass_scaling`) and two regression goldens, all Linux == Windows; ours equals all five exactly. AVM2 rendering changed: `categories=full` |
+| coordinator | `fb31d2ccd` | +2 new rows | +2 new (`avm2_layer_group_alpha_high`, `_erase_high`) | painted alpha 0 erases an ALPHA layer's group at HIGH too |
+
+- **Watch `avm2/away3d_advanced_shallow_water_demo`:** w2-filters makes it slower, about 18 s expected on CI against the 30 s limit. A timeout there would be a trace loss. It was not run locally after the merge.
+- **Checked locally after the merge:** 41 filter, blend, cached-bitmap, text and turned-object rows for w2-filters, then 18 layer and blend rows for the HIGH rule (`$R/ptimg.sh`). The rows that fail are failures the w2-filters
+  report lists, plus `avm2/blend_scroll`, which has the same 391 channels as in interim 3 and the same picture without the HIGH rule.
+- **The two `_high` rows pass on a budget** of 4,226 and 3,828 channels, which is what we differ by today, at edges. Without the rule the alpha row has 6,334; the erase row does not change.
+
+### Open
+
+- **Oracle requests still open:** items 1 to 7 of `w2-3d-layers-report.md` (item 3 is with w3-lowq-residues), item 1 of `w1-lowq-scenes-report.md`, items 2 and 3 of `w2-filters-report.md` (item 1 is done).
 
 ## Flash captures
 
