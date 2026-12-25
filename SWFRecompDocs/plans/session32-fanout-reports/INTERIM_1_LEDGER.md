@@ -84,6 +84,30 @@ The loss: `avm1/get_variable_in_scope` prints the "Parameters of primitive types
 |---|---|---|---|---|
 | Flash captures of w2-avm2-rules | Timer frames, OVERLAY on a transparent source, compiled weak-keys fixture | +2 new rows (`avm2_timer_stack_trace`, `avm2_blend_transparent_ends`) | none | `categories=full` |
 
+### Interim 4 (graded together; base = interim 3, `ac363c83e`)
+
+Interim 3: graphics 5,173 of 5,345 pass (93 rm, 79 mismatch); no-graphics 5,171 (93, 81); pictures 649 pass, 106 fail. One trace loss, `avm1/get_variable_in_scope`.
+
+| Slot | Commit | Expected trace | Expected pictures | Notes |
+|---|---|---|---|---|
+| w2-embedded-text | `ff5d1ff5c` | +4: gnash `TextFormat-v7`, `-v8`, `avm2/edittext_device_transform_layout`, `from_shumway/flash_text_TextField2`; +3 new rows | new `avm1_textfield_layout_v8` | |
+| w2-input-picks | `e2d395c6f` | no status change; `DefineTextTest` 13 of 16 lines | none | recompiler change |
+| w2-avm2-loaders | `e3150f545` | +2: `from_shumway/avm1movie`, `mixed_avm/avm2_loads_avm1_events`; +1 new row; `avm2_loads_avm1` stays a pass with its corrected golden | none | its render canary was still running; CI grades every picture |
+| w2-global-instances | `345a831b3` | +1: `avm1/global_instance_decls`; gnash `argstest-v6` to `-v8` mismatch to rm; +7 new rows | none | |
+| w2-3d-layers | `3385d5134` | +2 new rows | the same two; `avm2_turned_paint` and `_text` move by a few bytes | |
+| w1-lowq-scenes | `82cd3e5ae` | +2 new rows | +18 (14 `blend_modes`, two `avm2_layer_group_*`, `symbol_class_conflict`, `displayobject_scrollrect`); +2 new | recompiler change |
+| coordinator | after `82cd3e5ae` | +2 new rows (`avm2_localconnection_no_listener`, `_from_complete`) | none | see below |
+
+Expected in all, with the two rows of the table above: graphics trace 5,199 of 5,364, pictures 672 pass.
+
+Coordinator follow-ups:
+
+- **LocalConnection:** Flash refutes "a send from the I/O poll is checked at delivery". No listener at the send is an error, from a `complete` handler too. Only an AVM1 child
+  that connects in the tick after `complete` still gets the message. The unstable Linux line was the player's shared memory, which a killed player leaves behind: run such captures under `unshare -Ur --ipc`.
+- **`avm1/get_variable_in_scope`:** Flash 32 prints the primitive warning twice, the golden (an older recording) not at all, ours once. `SetVariable`'s own target counts now, so ours equals Flash.
+  The golden needs a ruling, like `getvariable-v6` to `-v8`.
+- **Mouse replay works** (`--type-after` a line that appears once the window is there): `loadMovieTest` and `ButtonEventsTest` differ from their goldens only in trailing blanks (Linux only: the replay does not run on Windows, so a ruling is needed).
+
 ## Flash captures
 
 **Done 2026-12-24, results in `wave-1-captures/README.md`:** 1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 16 (traces only), 21, 22. **Not done:** 4, 13, 14, 15, 16 (picture), 17, 18, 19, 20, and

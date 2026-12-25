@@ -77,5 +77,16 @@ The hand-assembled SWF of `regression/avm2_weak_dictionary_keys` lost its keys i
 `w2-lowq-strokes/lowq_limits.low.lnx.png`: ours differs in 230 px. Rows 0 to 3 (halving limit): 6 px, both in column 5 of row 1 and 3 (bend 10, shifted control). Rows 4 and 5 (halves that turn
 by 95 to 110 degrees): columns 0 to 3 and 10, 11 wrong, so the second-halving limit is not a plain angle. Three-arc joins: 14 of 96 cells wrong by 1 to 10 px. Row 14 (cubics): exact, so 12 px holds.
 
-Mouse replay (`run_trace.py --mouse`) of `loadMovieTest`, `ButtonEventsTest` and `avm2_loads_avm1`: not done yet. The first tries sent no click, because the local `xgrab` binary was older than its
-source and took `--mouse` for an output file name. Rebuild it (`tools/flash-oracle/README.md`) and run them again.
+## `after-interim-3/` (2026-12-24)
+
+| file | what it shows |
+|---|---|
+| `get_variable_in_scope.{lnx,win}` | identical; two warning lines that the golden lacks |
+| `avm2_loads_avm1.mouse.lnx` | equals the corrected golden, its mouse click included |
+| `loadMovieTest.mouse.lnx`, `ButtonEventsTest.mouse.lnx` | equal their goldens but for trailing blanks (9 and 3 lines) |
+| `localconnection.{lnx,win}`, `localconnection_loader.{lnx,win}` | identical on both (`localconnection`: 3 Windows, 2 clean Linux runs; `_loader`: 1 Windows, 2 Linux); every send without a listener gives `error` |
+| `avm2_loads_avm1_v{9,10}.lnx` | 3 runs each in a private IPC namespace: all equal the goldens |
+| `unload.lnx` | cut after `33 end`; the interval timers of the unloaded children go on |
+| `gi_probe_v*.lnx` | native instances, one file for each SWF version |
+
+A killed Linux player leaves its LocalConnection names in shared memory, and the next run finds them "already connected". Run these captures with `unshare -Ur --ipc`, which also makes parallel runs safe.
