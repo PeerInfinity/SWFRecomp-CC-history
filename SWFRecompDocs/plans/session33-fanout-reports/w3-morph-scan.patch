@@ -1,0 +1,1971 @@
+diff --git a/SWFModernRuntime/include/libswf/swf.h b/SWFModernRuntime/include/libswf/swf.h
+index e8618c8b..22791f75 100644
+--- a/SWFModernRuntime/include/libswf/swf.h
++++ b/SWFModernRuntime/include/libswf/swf.h
+@@ -703,6 +703,10 @@ typedef struct MovieEntry {
+ 	size_t       glyph_low_count;
+ 	const u32*   glyph_path_index_ptr;    // u32[glyph_low_count][2], NULL in a build without scan
+ 	const float* glyph_path_data_ptr;     // float[][3], the same
++	// Morph shapes for the scan (render_webgpu.c morph_scan_find), the same.
++	const u32*   morph_run_data_ptr;      // u32[morph_run_count][9]
++	size_t       morph_run_count;
++	const s32*   morph_paint_data_ptr;
+ } MovieEntry;
+ 
+ // Find a pre-compiled movie entry by filename (defined in movie_registry.c when HAS_CHILD_MOVIES)
+diff --git a/SWFModernRuntime/include/morph_lerp.h b/SWFModernRuntime/include/morph_lerp.h
+new file mode 100644
+index 00000000..81c585d9
+--- /dev/null
++++ b/SWFModernRuntime/include/morph_lerp.h
+@@ -0,0 +1,19 @@
++#pragma once
++// DefineMorphShape: one value between its two ends. Flash Player 32 takes the
++// ratio as 16.16 and ROUNDS: 255 -> 0 and 0 -> 255 at 32768 are both 128
++// (regression/avm2_morph; the four middle frames of from_gnash morph_test1).
++// Ruffle cuts colours (core/src/display_object/morph_shape.rs lerp_color), so
++// its own golden of visual/cache_as_bitmap/morph has one level less than Flash.
++#include <math.h>
++
++static inline double morph_lerp(double start, double end, unsigned ratio)
++{
++	if (ratio >= 65535u) return floor(end + 0.5);
++	return floor((start * (65536.0 - ratio) + end * ratio) / 65536.0 + 0.5);
++}
++
++// A colour kept as u8 / 255.
++static inline float morph_lerp_unorm(float start, float end, unsigned ratio)
++{
++	return (float) (morph_lerp(floor(start * 255.0 + 0.5), floor(end * 255.0 + 0.5), ratio) / 255.0);
++}
+diff --git a/SWFModernRuntime/include/morph_paths.h b/SWFModernRuntime/include/morph_paths.h
+new file mode 100644
+index 00000000..7ecd0f8f
+--- /dev/null
++++ b/SWFModernRuntime/include/morph_paths.h
+@@ -0,0 +1,152 @@
++#pragma once
++// The paths of a DefineMorphShape at one ratio, for the scans of render_webgpu.c.
++// `rows` is the character's part of path_data: commands as for a plain shape, each
++// point and each line width followed by {9, end value} (SWFRecomp/src/swf.cpp).
++// The results are plain contour lists that begin with a MoveTo, as the drawing API
++// hands them over.
++#include <stdlib.h>
++#include <string.h>
++#include <morph_lerp.h>
++
++typedef struct { float (*v)[3]; unsigned n; } MorphPath;
++typedef struct { unsigned from, to; int back, used; } MorphPiece;   // rows of the scratch list
++
++static void morph_path_put(MorphPath* p, float cmd, const float* at)
++{
++	p->v[p->n][0] = cmd; p->v[p->n][1] = at[0]; p->v[p->n][2] = at[1];
++	p->n++;
++}
++
++// The edges that `id` paints, cut at each style change: every piece is a MoveTo and
++// the edges after it. `stroke`: id is a line style, else a fill style, and
++// `back` says that the fill is on the FillStyle0 side only.
++static unsigned morph_pieces(const float (*rows)[3], unsigned n, int stroke, int id, unsigned ratio,
++                             MorphPath* out, MorphPiece* piece)
++{
++	int f0 = 0, f1 = 0, line = 0, open = 0;
++	unsigned pieces = 0;
++	float pen[2] = { 0.0f, 0.0f };
++	for (unsigned i = 0; i < n; i++)
++	{
++		const float cmd = rows[i][0];
++		if (cmd == 0.0f) break;
++		if (cmd == 1.0f) { f0 = (int) rows[i][1]; f1 = (int) rows[i][2]; if (!stroke) open = 0; continue; }
++		if (cmd == 1.5f) { line = (int) rows[i][1]; if (stroke) open = 0; continue; }
++		if (cmd == 9.0f) continue;
++		const float* e = i + 1 < n && rows[i + 1][0] == 9.0f ? rows[i + 1] : rows[i];
++		const float at[2] = { (float) morph_lerp(rows[i][1], e[1], ratio), (float) morph_lerp(rows[i][2], e[2], ratio) };
++		if (cmd != 5.0f && (stroke ? line == id : (f0 == id) != (f1 == id)))
++		{
++			if (!open)
++			{
++				piece[pieces].from = out->n;
++				piece[pieces].back = !stroke && f0 == id;
++				piece[pieces].used = 0;
++				pieces++;
++				morph_path_put(out, 5.0f, pen);
++				open = 1;
++			}
++			morph_path_put(out, cmd, at);
++			piece[pieces - 1].to = out->n;
++		}
++		if (cmd == 5.0f) open = 0;
++		if (cmd != 3.0f) { pen[0] = at[0]; pen[1] = at[1]; }
++	}
++	return pieces;
++}
++
++// Appends the edges of a piece; `turn` walks it from its last point to its first.
++static void morph_piece_edges(const MorphPath* from, const MorphPiece* p, int turn, MorphPath* out)
++{
++	if (!turn)
++	{
++		for (unsigned i = p->from + 1; i < p->to; i++) morph_path_put(out, from->v[i][0], &from->v[i][1]);
++		return;
++	}
++	for (unsigned i = p->to - 1; i > p->from; i--)
++	{
++		// from->v[i] ends an edge; its start is the row before the edge.
++		const int curve = from->v[i][0] == 4.0f;
++		if (curve) { i--; morph_path_put(out, 3.0f, &from->v[i][1]); }
++		morph_path_put(out, curve ? 4.0f : 2.0f, &from->v[i - 1][1]);
++	}
++}
++
++static int morph_same(const float* a, const float* b) { return a[0] == b[0] && a[1] == b[1]; }
++
++// A fill: its pieces joined to closed contours, all with the fill on one side.
++static void morph_fill_contours(const MorphPath* from, MorphPiece* piece, unsigned pieces, MorphPath* out)
++{
++	int mixed = 0;
++	for (unsigned i = 1; i < pieces; i++) mixed |= piece[i].back != piece[0].back;
++	for (unsigned i = 0; i < pieces; i++)
++	{
++		if (piece[i].used) continue;
++		unsigned k = i;
++		const float* start = NULL;
++		do
++		{
++			const int turn = mixed && piece[k].back;
++			const float* a = &from->v[turn ? piece[k].to - 1 : piece[k].from][1];
++			const float* b = &from->v[turn ? piece[k].from : piece[k].to - 1][1];
++			if (start == NULL) { start = a; morph_path_put(out, 5.0f, a); }
++			morph_piece_edges(from, &piece[k], turn, out);
++			piece[k].used = 1;
++			if (morph_same(b, start)) break;
++			unsigned j = i + 1;
++			for (; j < pieces; j++)
++			{
++				if (piece[j].used) continue;
++				const int t = mixed && piece[j].back;
++				if (morph_same(&from->v[t ? piece[j].to - 1 : piece[j].from][1], b)) break;
++			}
++			k = j;
++		} while (k < pieces);
++	}
++}
++
++// A stroke: a piece that goes on where the last one ended belongs to its contour,
++// unless that one is closed.
++static void morph_stroke_contours(const MorphPath* from, const MorphPiece* piece, unsigned pieces, MorphPath* out)
++{
++	const float* start = NULL; const float* end = NULL;
++	for (unsigned i = 0; i < pieces; i++)
++	{
++		const float* a = &from->v[piece[i].from][1];
++		if (start == NULL || !morph_same(a, end) || morph_same(start, end)) { start = a; morph_path_put(out, 5.0f, a); }
++		morph_piece_edges(from, &piece[i], 0, out);
++		end = &from->v[piece[i].to - 1][1];
++	}
++}
++
++// The path of one fill or line style. 0 = no memory. The caller frees out->v.
++static int morph_run_path(const float (*rows)[3], unsigned n, int stroke, int id, unsigned ratio, MorphPath* out)
++{
++	MorphPath cut = { malloc((2 * (size_t) n + 2) * sizeof(*cut.v)), 0 };
++	MorphPiece* piece = malloc(((size_t) n + 1) * sizeof(*piece));
++	out->v = malloc((2 * (size_t) n + 2) * sizeof(*out->v));
++	out->n = 0;
++	const int ok = cut.v != NULL && piece != NULL && out->v != NULL;
++	if (ok)
++	{
++		const unsigned pieces = morph_pieces(rows, n, stroke, id, ratio, &cut, piece);
++		if (stroke) morph_stroke_contours(&cut, piece, pieces, out);
++		else morph_fill_contours(&cut, piece, pieces, out);
++	}
++	else { free(out->v); out->v = NULL; }
++	free(cut.v);
++	free(piece);
++	return ok;
++}
++
++// A matrix a, b, c, d (16.16), tx, ty of morph_paint_data.
++static void morph_matrix(const int* start, const int* end, unsigned ratio, double m[6])
++{
++	for (int i = 0; i < 6; i++) m[i] = morph_lerp(start[i], end[i], ratio) / (i < 4 ? 65536.0 : 1.0);
++}
++
++static void morph_color(int start, int end, unsigned ratio, unsigned char out[4])
++{
++	for (int i = 0; i < 4; i++)
++		out[i] = (unsigned char) morph_lerp(((unsigned) start >> (8 * i)) & 0xFFu, ((unsigned) end >> (8 * i)) & 0xFFu, ratio);
++}
+diff --git a/SWFModernRuntime/include/rendering/render_webgpu.h b/SWFModernRuntime/include/rendering/render_webgpu.h
+index 54c662bf..49648eba 100644
+--- a/SWFModernRuntime/include/rendering/render_webgpu.h
++++ b/SWFModernRuntime/include/rendering/render_webgpu.h
+@@ -446,6 +446,7 @@ void render_webgpu_upload_cxform_id(WebGPURenderContext* context, u32 cxform_id)
+ void render_webgpu_upload_cxform(WebGPURenderContext* context, float* cxform);
+ void render_webgpu_draw_shape(WebGPURenderContext* context, size_t offset, size_t num_verts, u32 transform_id, u32 cxform_id);
+ void render_webgpu_draw_morph(WebGPURenderContext* context, size_t start_offset, size_t num_verts, const u32* start_verts, const float* end_xy, float t, u32 color_start, u32 color_count, const float* interp_colors, u32 transform_id, u32 cxform_id);
++int render_webgpu_draw_morph_paths(WebGPURenderContext* context, u32 vert, u32 n, const u32* start, const float* end, u32 ratio, u32 transform_id, u32 cxform_id);
+ void render_webgpu_draw_rect(WebGPURenderContext* context, float x, float y, float w, float h, float r, float g, float b, float a, u32 transform_id, u32 cxform_id);
+ // style_flags OR into the vertices' style word: 0x1000u = no LOWQ vertex
+ // y rule; 0x8000u = Flash LOW outward rect fill (render_webgpu.c LOWQ notes).
+diff --git a/SWFModernRuntime/include/rendering/renderer.h b/SWFModernRuntime/include/rendering/renderer.h
+index 88cdad22..f45ec87a 100644
+--- a/SWFModernRuntime/include/rendering/renderer.h
++++ b/SWFModernRuntime/include/rendering/renderer.h
+@@ -22,6 +22,7 @@ typedef WebGPURenderContext RenderContext;
+ #define renderer_upload_stage_transform(ctx, m)    render_webgpu_upload_stage_transform(ctx, m)
+ #define renderer_draw_shape(ctx, o, n, t, c)       render_webgpu_draw_shape(ctx, o, n, t, c)
+ #define renderer_draw_morph(ctx, o, n, sv, ev, tt, cs, cc, ic, t, c) render_webgpu_draw_morph(ctx, o, n, sv, ev, tt, cs, cc, ic, t, c)
++#define renderer_draw_morph_paths(ctx, o, n, sv, ev, r, t, c) render_webgpu_draw_morph_paths(ctx, o, n, sv, ev, r, t, c)
+ #define renderer_draw_rect(ctx, x, y, w, h, r, g, b, a, t, c) render_webgpu_draw_rect(ctx, x, y, w, h, r, g, b, a, t, c)
+ #define renderer_draw_rect_centre(ctx, x, y, w, h, r, g, b, a, t, c) render_webgpu_draw_rect_ex(ctx, x, y, w, h, r, g, b, a, t, c, 0x9000u)
+ #define renderer_draw_rect_nolowq(ctx, x, y, w, h, r, g, b, a, t, c) render_webgpu_draw_rect_ex(ctx, x, y, w, h, r, g, b, a, t, c, 0x1000u)
+@@ -129,6 +130,7 @@ typedef FlashbangContext RenderContext;
+ #define renderer_upload_stage_transform(ctx, m)    ((void)0)
+ #define renderer_draw_shape(ctx, o, n, t, c)       flashbang_draw_shape(ctx, o, n, t, c)
+ #define renderer_draw_morph(ctx, o, n, sv, ev, tt, cs, cc, ic, t, c) flashbang_draw_shape(ctx, o, n, t, c)
++#define renderer_draw_morph_paths(ctx, o, n, sv, ev, r, t, c) (0)
+ #define renderer_draw_rect(ctx, x, y, w, h, r, g, b, a, t, c) ((void)0)
+ #define renderer_draw_rect_centre(ctx, x, y, w, h, r, g, b, a, t, c) ((void)0)
+ #define renderer_draw_rect_nolowq(ctx, x, y, w, h, r, g, b, a, t, c) ((void)0)
+diff --git a/SWFModernRuntime/src/avm2/avm2_display.c b/SWFModernRuntime/src/avm2/avm2_display.c
+index 75f87d14..92abee0a 100644
+--- a/SWFModernRuntime/src/avm2/avm2_display.c
++++ b/SWFModernRuntime/src/avm2/avm2_display.c
+@@ -21439,6 +21439,7 @@ int avm2_draw_turned(Avm2Context* ctx, Avm2Object* obj, int own, const double wo
+ // see none of this.
+ #if defined(OFFSCREEN_RENDER) || (defined(__EMSCRIPTEN__) && !defined(NO_GRAPHICS))
+ 
++#include <morph_lerp.h>
+ #include <renderer.h>
+ #include <rendering/device_freetype.h>
+ #include <libswf/swf.h>
+@@ -21838,7 +21839,8 @@ static inline float avm2_bits_to_f(uint32_t u)
+ // through the runtime-tris path (renderer_draw_tris) T4 built, NOT the static
+ // renderer_draw_shape. Solid fills lerp colour too; consecutive same-style
+ // triangles are batched into one draw (the recompiler emits each fill's tris
+-// contiguously). Gradient / stroke morph is deferred (skipped). CPU twin:
++// contiguously). A build that scans draws the paths instead, with every kind of
++// fill and stroke (renderer_draw_morph_paths). CPU twin:
+ // avm2_cpu_raster_morph.
+ static void avm2_render_morph(Avm2Context* ctx, Avm2Object* obj,
+                               const Mat* world, double alpha)
+@@ -21850,8 +21852,6 @@ static void avm2_render_morph(Avm2Context* ctx, Avm2Object* obj,
+ 	double b_w = ratio, a_w = 1.0 - ratio;  // Ruffle: b weights END, a START
+ 
+ 	uint32_t n = ext->shape_vert_count;
+-	float* verts = (float*) malloc((size_t) n * 2 * sizeof(float));
+-	if (verts == NULL) return;
+ 	// Combined tables when a child movie contributed geometry; the generated
+ 	// symbol is only the ROOT's prefix then (see shape_contains_local).
+ 	const u32 (*sd)[4] = ng_combinedShapeData();
+@@ -21862,24 +21862,13 @@ static void avm2_render_morph(Avm2Context* ctx, Avm2Object* obj,
+ 	if (cd == NULL) cd = (const float (*)[4]) color_data;
+ 	const float (*mecd)[4] = ng_combinedMorphEndColorData();
+ 	if (mecd == NULL) mecd = (const float (*)[4]) morph_end_color_data;
+-	for (uint32_t i = 0; i < n; i++)
+-	{
+-		uint32_t si = ext->shape_vert_offset + i;
+-		uint32_t ei = ext->morph_end_offset + i;
+-		double sxs = (double) avm2_bits_to_f(sd[si][0]);
+-		double sys = (double) avm2_bits_to_f(sd[si][1]);
+-		double sxe = (double) med[ei][0];
+-		double sye = (double) med[ei][1];
+-		// Ruffle core/src/display_object/morph_shape.rs lerp_twips: round(start*a + end*b) to integer twips.
+-		verts[i * 2]     = (float) floor(sxs * a_w + sxe * b_w + 0.5);
+-		verts[i * 2 + 1] = (float) floor(sys * a_w + sye * b_w + 0.5);
+-	}
+ 
+ 	uint32_t xid = 0;
+ 	if (g_avm2_xform_next < context->xform_slot_count)
+ 	{
+ 		float m16[16];
+ 		avm2_world_to_mat16(world, m16);
++		AVM2_LOWQ_TSNAP_SLOT(m16);
+ 		xid = g_avm2_xform_next++;
+ 		renderer_write_transform(context, xid, m16);
+ 	}
+@@ -21888,6 +21877,24 @@ static void avm2_render_morph(Avm2Context* ctx, Avm2Object* obj,
+ 	(void) alpha;
+ 	uint32_t cxid = avm2_alloc_cx_slot();
+ 
++	if (renderer_draw_morph_paths(context, ext->shape_vert_offset, n, sd[ext->shape_vert_offset],
++	                              med[ext->morph_end_offset], ext->ratio, xid, cxid)) return;
++
++	float* verts = (float*) malloc((size_t) n * 2 * sizeof(float));
++	if (verts == NULL) return;
++	for (uint32_t i = 0; i < n; i++)
++	{
++		uint32_t si = ext->shape_vert_offset + i;
++		uint32_t ei = ext->morph_end_offset + i;
++		double sxs = (double) avm2_bits_to_f(sd[si][0]);
++		double sys = (double) avm2_bits_to_f(sd[si][1]);
++		double sxe = (double) med[ei][0];
++		double sye = (double) med[ei][1];
++		// Ruffle core/src/display_object/morph_shape.rs lerp_twips: round(start*a + end*b) to integer twips.
++		verts[i * 2]     = (float) floor(sxs * a_w + sxe * b_w + 0.5);
++		verts[i * 2 + 1] = (float) floor(sys * a_w + sye * b_w + 0.5);
++	}
++
+ 	uint32_t t = 0;
+ 	while (t + 3 <= n)
+ 	{
+@@ -21905,18 +21912,12 @@ static void avm2_render_morph(Avm2Context* ctx, Avm2Object* obj,
+ 
+ 		if (style_type == 0x00u)
+ 		{
+-			// Ruffle lerp_color: (a*start + b*end) as u8 (truncation), per
+-			// channel. color_data holds u8/255; recover u8, lerp, re-normalise.
+ 			uint32_t sid = style_index & 0xFFFFu;
+ 			uint32_t eid = (style_index >> 16) & 0xFFFFu;
+-			uint32_t sr = (uint32_t)(cd[sid][0]*255.0f+0.5f), er = (uint32_t)(mecd[eid][0]*255.0f+0.5f);
+-			uint32_t sg = (uint32_t)(cd[sid][1]*255.0f+0.5f), eg = (uint32_t)(mecd[eid][1]*255.0f+0.5f);
+-			uint32_t sb = (uint32_t)(cd[sid][2]*255.0f+0.5f), eb = (uint32_t)(mecd[eid][2]*255.0f+0.5f);
+-			uint32_t sa = (uint32_t)(cd[sid][3]*255.0f+0.5f), ea = (uint32_t)(mecd[eid][3]*255.0f+0.5f);
+-			float r = (float)(uint32_t)(a_w * sr + b_w * er) / 255.0f;
+-			float g = (float)(uint32_t)(a_w * sg + b_w * eg) / 255.0f;
+-			float b = (float)(uint32_t)(a_w * sb + b_w * eb) / 255.0f;
+-			float a = (float)(uint32_t)(a_w * sa + b_w * ea) / 255.0f;
++			float r = morph_lerp_unorm(cd[sid][0], mecd[eid][0], ext->ratio);
++			float g = morph_lerp_unorm(cd[sid][1], mecd[eid][1], ext->ratio);
++			float b = morph_lerp_unorm(cd[sid][2], mecd[eid][2], ext->ratio);
++			float a = morph_lerp_unorm(cd[sid][3], mecd[eid][3], ext->ratio);
+ 			renderer_draw_tris(context, &verts[t * 2], run_end - t,
+ 			                   r, g, b, a, xid, cxid);
+ 		}
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index 2976a1f0..f6fbed9f 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -18,6 +18,7 @@
+ #endif
+ 
+ #ifndef NO_GRAPHICS
++#include <morph_lerp.h>
+ #include <renderer.h>
+ #include <rendering/device_freetype.h>
+ extern RenderContext* context;
+@@ -3901,22 +3902,6 @@ static int root_entry_runtime_cxform(SWFAppContext* app_context,
+ 	return 1;
+ }
+ 
+-// Ruffle lerp_color: (a*start + b*end) as u8 — TRUNCATION on the u8 scale, per
+-// channel. color_data / morph_end_color_data hold the SWF u8 channel divided by
+-// 255; recover the u8, lerp in double, truncate, re-normalise. Lerping in
+-// normalised float and letting the unorm8 write round to nearest is one unit
+-// HIGH whenever the exact product lands just above an integer: ratio 43691
+-// morphing RED->BLUE gives a*255 = 84.998, ruffle 84, round-to-nearest 85
+-// (visual/cache_as_bitmap/morph, all 2832 outliers). The AVM2 twins already do
+-// it this way — avm2_display.c avm2_render_morph, avm2_cpu_raster.c.
+-static inline float morph_lerp_color_u8(float start, float end, float t)
+-{
+-	double a_w = 1.0 - (double) t, b_w = (double) t;
+-	u32 su = (u32) (start * 255.0f + 0.5f);
+-	u32 eu = (u32) (end   * 255.0f + 0.5f);
+-	return (float) (u32) (a_w * su + b_w * eu) / 255.0f;
+-}
+-
+ // Draw one morph-shape instance at ITS ratio (renderer_draw_morph lerps into
+ // per-frame dynamic vertices/colour slots). The compose passes used to lerp
+ // into the character's single shared vertex region, so two instances of one
+@@ -3925,9 +3910,11 @@ static inline float morph_lerp_color_u8(float start, float end, float t)
+ static void draw_morph_instance(SWFAppContext* app_context, const Character* ch,
+ 	u16 ratio, u32 transform_id, u32 cxform_id)
+ {
+-	float t = (float) ratio / 65535.0f;
+ 	const u32* start = (const u32*) (app_context->shape_data + ch->morph_start_offset * 4 * sizeof(u32));
+ 	const float* end = (const float*) (app_context->morph_end_shape_data + ch->morph_end_offset * 2 * sizeof(float));
++	if (renderer_draw_morph_paths(context, (u32) ch->morph_start_offset, (u32) ch->morph_start_size,
++	                              start, end, ratio, transform_id, cxform_id)) return;
++	float t = (float) ratio / 65535.0f;
+ 	float colors_stack[16 * 4];
+ 	float* colors = colors_stack;
+ 	u32 ncol = (u32) ch->morph_color_count;
+@@ -3939,7 +3926,7 @@ static void draw_morph_instance(SWFAppContext* app_context, const Character* ch,
+ 		const float* sc = (const float*) (app_context->color_data) + (ch->morph_color_start + c) * 4;
+ 		const float* ec = (const float*) (app_context->morph_end_color_data) + (ch->morph_end_color_start + c) * 4;
+ 		for (int k = 0; k < 4; k++)
+-			colors[c * 4 + k] = morph_lerp_color_u8(sc[k], ec[k], t);
++			colors[c * 4 + k] = morph_lerp_unorm(sc[k], ec[k], ratio);
+ 	}
+ 	renderer_draw_morph(context, ch->morph_start_offset, ch->morph_start_size,
+ 		start, end, t, (u32) ch->morph_color_start, ncol, colors,
+@@ -11723,6 +11710,11 @@ void tagRerenderFrame(SWFAppContext* app_context)
+ 				renderer_draw_shape(context, ch->shape_offset, ch->size, obj->transform_id, obj->cxform_id);
+ 				renderer_end_clip_mask(context);
+ 				active_clip_depth = obj->clip_depth;
++			} else if (ch->type == CHAR_TYPE_MORPH_SHAPE) {
++				renderer_begin_clip_mask(context);
++				draw_morph_instance(app_context, ch, obj->ratio, obj->transform_id, obj->cxform_id);
++				renderer_end_clip_mask(context);
++				active_clip_depth = obj->clip_depth;
+ 			} else if (ch->type == CHAR_TYPE_SPRITE) {
+ 				// Sprite clip mask: render sprite content + Drawing API into stencil
+ 				renderer_begin_clip_mask(context);
+@@ -12869,6 +12861,13 @@ void tagShowFrame(SWFAppContext* app_context)
+ 				renderer_end_clip_mask(context);
+ 				active_clip_depth = obj->clip_depth;
+ 			}
++			else if (ch->type == CHAR_TYPE_MORPH_SHAPE)
++			{
++				renderer_begin_clip_mask(context);
++				draw_morph_instance(app_context, ch, obj->ratio, obj->transform_id, obj->cxform_id);
++				renderer_end_clip_mask(context);
++				active_clip_depth = obj->clip_depth;
++			}
+ 			else if (ch->type == CHAR_TYPE_SPRITE)
+ 			{
+ 				// Sprite clip mask: render sprite content + Drawing API into stencil
+diff --git a/SWFModernRuntime/src/rendering/render_webgpu.c b/SWFModernRuntime/src/rendering/render_webgpu.c
+index 36cc5417..494d30d4 100644
+--- a/SWFModernRuntime/src/rendering/render_webgpu.c
++++ b/SWFModernRuntime/src/rendering/render_webgpu.c
+@@ -3127,6 +3127,10 @@ extern u32 __attribute__((weak)) fill_run_count;
+ extern u32 __attribute__((weak)) fill_run_data[][6];
+ extern float __attribute__((weak)) path_data[][3];
+ extern u32 __attribute__((weak)) stroke_path_data[][5];
++// The same for morph shapes (morph_scan_find).
++extern u32 __attribute__((weak)) morph_run_count;
++extern u32 __attribute__((weak)) morph_run_data[][9];
++extern s32 __attribute__((weak)) morph_paint_data[];
+ #endif
+ // What the scans read: the tables above, or their joined copy when loaded movies
+ // have shapes too (scan_tables_init). NULL = this build has none.
+@@ -3862,6 +3866,14 @@ static void create_textures(WebGPURenderContext* ctx)
+ 	// out-of-range textureLoad returns.
+ 	u32 grad_rows_max = ctx->max_texture_dimension_2d ? ctx->max_texture_dimension_2d : 8192;
+ 	u32 static_grad_rows = (u32)num_gradients;
++	// A gradient's id is also its matrix's, and bitmap fills have matrices too: the
++	// dynamic ids start after both, or they overwrite the last bitmap matrices.
++	const size_t static_mats = ctx->uninv_mat_data_size / (16 * sizeof(float));
++	if (static_mats > num_gradients && static_mats + MAX_DYNAMIC_GRADIENTS <= grad_rows_max)
++	{
++		ctx->static_gradient_count = (u32) static_mats;
++		total_gradient_layers = (u32) static_mats + MAX_DYNAMIC_GRADIENTS;
++	}
+ 	if (total_gradient_layers > grad_rows_max)
+ 	{
+ 		total_gradient_layers = grad_rows_max;
+@@ -8475,6 +8487,7 @@ static HqsPath* hqs_paths = NULL;
+ static size_t hqs_path_cap = 0;
+ 
+ // Scans path i of the waiting object into hqs_items[i].
++static int hqs_apart = 0;   // the paths are the fills of ONE shape: none lies over another (morphs)
+ static int hqs_scan_path(const WebGPURenderContext* ctx, u32 i)
+ {
+ 	const HqsPath* p = &hqs_paths[i];
+@@ -8488,7 +8501,7 @@ static int hqs_scan_path(const WebGPURenderContext* ctx, u32 i)
+ 		hqs_begin(ctx);
+ 		if (!lqs_path(p->path, p->n, -1, 0, g_hqs.k) || !lqs_fill(p->nonzero)) return 0;
+ 	}
+-	hqs_items[i] = hqs_item(ctx, a, lqs_span_n, p->sx, p->sy, g_hqs.cxform_id, 1);
++	hqs_items[i] = hqs_item(ctx, a, lqs_span_n, p->sx, p->sy, g_hqs.cxform_id, p->stroke || !hqs_apart);
+ 	hqs_paths[i].done = 1;
+ 	return 1;
+ }
+@@ -8816,7 +8829,7 @@ static int hqs_dynamic(WebGPURenderContext* ctx, size_t offset, size_t num_verts
+ 		memcpy(g_hqs.k, k, sizeof(k));
+ 	}
+ 	uint64_t h[2] = { 5, 6 };
+-	const u32 what[5] = { p.n, p.style, (u32) p.stroke, (u32) p.nonzero, (u32) p.hinted };
++	const u32 what[5] = { p.n, p.style, (u32) p.stroke, (u32) p.nonzero, (u32) p.hinted | (u32) hqs_apart << 1 };
+ 	hqs_hash(h, what, sizeof(what));
+ 	hqs_hash(h, &p.w_px, sizeof(p.w_px));
+ 	hqs_hash(h, path, (size_t) p.n * sizeof(*path));
+@@ -10970,6 +10983,201 @@ void render_webgpu_draw_bitmap_tris(WebGPURenderContext* ctx,
+ 	restore_draw_pipeline(ctx);
+ }
+ 
++// ---------------------------------------------------------------------------
++// render_webgpu_draw_morph_paths: a morph shape at one ratio, each fill and each
++// line style as one path (morph_paths.h) that the scans take like a drawing's.
++// `start` / `end`: the character's triangles at both ends, drawn at the ratio
++// where a scan declines. 0 = nothing is drawn: the caller draws the triangles
++// (a build without scan, a movie without run tables, or no room this frame).
++// ---------------------------------------------------------------------------
++#if (MSAA_SAMPLES == 1 || HIGH_SCAN) && !defined(DYNAMIC_HOST)
++#define MORPH_SCAN 1
++#include <gradient_ramp.h>
++#include <morph_paths.h>
++
++typedef struct { const u32 (*runs)[9]; u32 n; const float (*paths)[3]; const s32* paint; u32 vert_base, bitmap_base; } MorphMovie;
++
++// The runs of the morph whose first vertex in the joined vertex table is `vert`.
++static u32 morph_runs_of(MorphMovie* m, u32 vert)
++{
++	u32 lo = 0, hi = m->n;
++	if (m->runs == NULL || m->paths == NULL || m->paint == NULL || vert < m->vert_base) return 0;
++	vert -= m->vert_base;
++	while (lo < hi)
++	{
++		const u32 mid = lo + (hi - lo) / 2;
++		if (m->runs[mid][0] < vert) lo = mid + 1;
++		else hi = mid;
++	}
++	for (hi = lo; hi < m->n && m->runs[hi][0] == vert; ) hi++;
++	m->runs += lo;
++	return hi - lo;
++}
++
++static u32 morph_scan_find(u32 vert, MorphMovie* m)
++{
++	u32 n;
++	memset(m, 0, sizeof(*m));
++	if (&morph_run_count != NULL && path_data != NULL)
++	{
++		m->runs = (const u32 (*)[9]) morph_run_data; m->n = morph_run_count;
++		m->paths = (const float (*)[3]) path_data; m->paint = morph_paint_data;
++		if ((n = morph_runs_of(m, vert)) != 0) return n;
++	}
++	if (!ng_movieRenderTablesActive()) return 0;
++	for (int i = 0; ; i++)
++	{
++		const MovieEntry* e = getMovieEntryAt(i);
++		if (e == NULL) return 0;
++		if (e->movie_id == 0) continue;
++		const MorphMovie q = { (const u32 (*)[9]) e->morph_run_data_ptr, (u32) e->morph_run_count,
++		                       (const float (*)[3]) e->path_data_ptr, e->morph_paint_data_ptr,
++		                       e->shape_vert_base, e->bitmap_base };
++		*m = q;
++		if ((n = morph_runs_of(m, vert)) != 0) return n;
++	}
++}
++
++// The triangles of run d at the ratio: those with the style words of its first
++// vertex. A run without triangles gets an empty one, so that its path is drawn.
++static u32 morph_run_soup(const MorphMovie* m, const u32* d, u32 vert, u32 n, const u32* start, const float* end,
++                          unsigned ratio, float* xy)
++{
++	const u32 at = d[1] + m->vert_base - vert;
++	const double t = ratio / 65535.0;
++	u32 o = 0;
++	for (u32 i = 0; d[1] != 0xFFFFFFFFu && at < n && i + 3 <= n; i += 3)
++	{
++		if (start[i * 4 + 2] != start[at * 4 + 2] || start[i * 4 + 3] != start[at * 4 + 3]) continue;
++		for (u32 v = i; v < i + 3; v++, o++)
++		{
++			float s[2];
++			memcpy(s, start + v * 4, sizeof(s));
++			xy[o * 2] = (float) (s[0] + t * (end[v * 2] - s[0]));
++			xy[o * 2 + 1] = (float) (s[1] + t * (end[v * 2 + 1] - s[1]));
++		}
++	}
++	if (o == 0) { memset(xy, 0, 6 * sizeof(float)); o = 3; }
++	return o;
++}
++
++// A bitmap fill: the static bitmap, with a matrix of this draw's own in the slot of
++// a dynamic gradient.
++static void morph_draw_bitmap(WebGPURenderContext* ctx, const float* xy, u32 n, u32 type, u32 slot, const double m[6],
++                              u32 transform_id, u32 cxform_id)
++{
++	const float fwd[16] = { (float) m[0], (float) m[1], 0, 0, (float) m[2], (float) m[3], 0, 0, 0, 0, 1, 0,
++	                        (float) m[4], (float) m[5], 0, 1 };
++	float inv[16];
++	if (ctx->dynamic_vertex_used + n > MAX_DYNAMIC_VERTICES) return;
++	const u32 mat = ctx->static_gradient_count + ctx->dynamic_gradient_used++;
++	if (!invert_4x4_matrix(fwd, inv))
++		for (int i = 0; i < 16; i++) inv[i] = (i % 5 == 0) ? 1.0f : 0.0f;
++	wgpuQueueWriteBuffer(ctx->queue, ctx->inv_mat_buffer, (uint64_t) mat * sizeof(inv), inv, sizeof(inv));
++	const u32 vert_base = ctx->dynamic_vertex_base + ctx->dynamic_vertex_used;
++	ctx->dynamic_vertex_used += n;
++	stage_dyn_soup(ctx, vert_base, xy, n, type, (slot & 0xFFFFu) | mat << 16);
++#if MSAA_SAMPLES != 1
++	g_hqs.defer = 1;
++#endif
++	render_webgpu_draw_shape(ctx, vert_base, n, transform_id, cxform_id);
++}
++
++static void morph_draw_gradient(WebGPURenderContext* ctx, const float* xy, u32 n, const s32* p, unsigned ratio,
++                                u32 transform_id, u32 cxform_id)
++{
++	GradientRampStop stops[15];
++	unsigned char ramp[256 * 4];
++	double m[6];
++	for (int i = 0; i < p[1]; i++)
++	{
++		const s32* q = p + 16 + 3 * i;
++		unsigned char c[4];
++		morph_color(q[1], q[2], ratio, c);
++		const GradientRampStop s = { (unsigned char) morph_lerp(q[0] & 0xFF, (q[0] >> 8) & 0xFF, ratio), c[0], c[1], c[2], c[3] };
++		stops[i] = s;
++	}
++	gradient_ramp_build(stops, p[1], GRADIENT_RAMP_SRGB, GRADIENT_RAMP_TRUNC, ramp);
++	morph_matrix(p + 4, p + 10, ratio, m);
++	const float fwd[16] = { (float) m[0], (float) m[1], 0, 0, (float) m[2], (float) m[3], 0, 0, 0, 0, 1, 0,
++	                        (float) m[4], (float) m[5], 0, 1 };
++	render_webgpu_draw_gradient_tris(ctx, xy, n, (u8) p[0], 0, 0, (float) (morph_lerp(p[2], p[3], ratio) / 256.0),
++	                                 ramp, fwd, transform_id, cxform_id);
++}
++
++int render_webgpu_draw_morph_paths(WebGPURenderContext* ctx, u32 vert, u32 n, const u32* start, const float* end,
++                                   u32 ratio, u32 transform_id, u32 cxform_id)
++{
++	MorphMovie m;
++	u32 runs, paints = 0;
++	if (!ctx->renderer_ok || n == 0) return 0;
++#if MSAA_SAMPLES == 1
++	if (!lowq_scan_on()) return 0;
++#else
++	if (!hqs_on()) return 0;
++#endif
++	if ((runs = morph_scan_find(vert, &m)) == 0) return 0;
++	for (u32 i = 0; i < runs; i++) paints += m.paint[m.runs[i][5]] != 0;
++	if (ctx->dynamic_gradient_used + paints > ctx->dynamic_gradient_capacity
++	    || ctx->dynamic_rect_count + runs > MAX_DYNAMIC_RECTS
++	    || ctx->dynamic_vertex_used + (size_t) n + 3 * runs > MAX_DYNAMIC_VERTICES) return 0;
++	float* xy = malloc(((size_t) n + 3) * 2 * sizeof(float));
++	MorphPath* path = calloc(runs, sizeof(*path));   // the scans read them until the group ends
++	int ok = xy != NULL && path != NULL;
++	for (u32 i = 0; ok && i < runs; i++)
++	{
++		const u32* d = m.runs[i];
++		ok = morph_run_path(m.paths + d[2], d[3], d[4] >> 31, (int) (d[4] & 0x3FFFFFFFu), ratio, &path[i]);
++	}
++	if (ok) render_webgpu_hq_group(ctx, 1);
++#if MSAA_SAMPLES != 1
++	hqs_apart = 1;
++#endif
++	for (u32 i = 0; ok && i < runs; i++)
++	{
++		const u32* d = m.runs[i];
++		const s32* p = m.paint + d[5];
++		const int stroke = d[4] >> 31;
++		// A mask is the masker's fills alone (mask_stencil_vert_count).
++		if (path[i].n == 0 || (stroke && ctx->mask_capture_depth > 0)) continue;
++		const u32 count = morph_run_soup(&m, d, vert, n, start, end, ratio, xy);
++		if (stroke)
++			render_webgpu_lowq_stroke_path(ctx, (const float (*)[3]) path[i].v, path[i].n,
++			                               morph_lerp(d[6] & 0xFFFFu, d[6] >> 16, ratio), d[8], d[7], count);
++		else render_webgpu_lowq_fill_path(ctx, (const float (*)[3]) path[i].v, path[i].n, (d[4] >> 30) & 1u, count);
++		if (p[0] == 0)
++		{
++			unsigned char c[4];
++			morph_color(p[1], p[2], ratio, c);
++			render_webgpu_draw_tris(ctx, xy, count, c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f, c[3] / 255.0f,
++			                        transform_id, cxform_id);
++		}
++		else if (p[0] < 0x40) morph_draw_gradient(ctx, xy, count, p, ratio, transform_id, cxform_id);
++		else
++		{
++			double mat[6];
++			morph_matrix(p + 1, p + 7, ratio, mat);
++			morph_draw_bitmap(ctx, xy, count, (u32) p[0], d[6] + m.bitmap_base, mat, transform_id, cxform_id);
++		}
++	}
++	if (ok) render_webgpu_hq_group(ctx, 0);
++#if MSAA_SAMPLES != 1
++	hqs_apart = 0;
++#endif
++	for (u32 i = 0; path != NULL && i < runs; i++) free(path[i].v);
++	free(path);
++	free(xy);
++	return ok;
++}
++#else
++int render_webgpu_draw_morph_paths(WebGPURenderContext* ctx, u32 vert, u32 n, const u32* start, const float* end,
++                                   u32 ratio, u32 transform_id, u32 cxform_id)
++{
++	(void) ctx; (void) vert; (void) n; (void) start; (void) end; (void) ratio; (void) transform_id; (void) cxform_id;
++	return 0;
++}
++#endif
++
+ // ---------------------------------------------------------------------------
+ // Clip mask control: stencil-based clipping for PlaceObject2 clipDepth
+ // ---------------------------------------------------------------------------
+diff --git a/SWFRecomp/include/swf.hpp b/SWFRecomp/include/swf.hpp
+index 13750988..e438daca 100644
+--- a/SWFRecomp/include/swf.hpp
++++ b/SWFRecomp/include/swf.hpp
+@@ -155,6 +155,7 @@ namespace SWFRecomp
+ 		// for this fill's END colour (parallels `index` into color_data for the
+ 		// START colour). 0 for non-morph fills.
+ 		size_t morph_end_index = 0;
++		size_t morph_paint = 0;   // its record in morph_paint_data
+ 		u8 r;
+ 		u8 g;
+ 		u8 b;
+@@ -193,6 +194,7 @@ namespace SWFRecomp
+ 		// NoVScaleFlag (bit 2). Read by the runtime's device-space stroke
+ 		// pass (stroke_run_flags; s28 n-stroke-snap). 0 before DefineShape4.
+ 		u8 scale_flags = 0;
++		size_t morph_paint = 0;   // morph strokes: record in morph_paint_data
+ 	};
+ 	
+ 	class SWFHeader
+@@ -311,6 +313,18 @@ namespace SWFRecomp
+ 		std::stringstream stroke_path_data;
+ 		size_t current_stroke_centre = 0;
+ 
++		// Morph shapes for the scan (render_webgpu.c morph_scan_*). One run per
++		// fill and per line style that has edges, fills first, in drawing order:
++		// {the character's first vertex, one vertex of the run or ~0, path_start,
++		// path_count, stroke << 31 | nonzero << 30 | style id, paint, bitmap slot
++		// or start width | end width << 16, cap / join codes as in
++		// stroke_path_data, LineStyle::scale_flags}. `paint` indexes
++		// morph_paint_data (SWF::morphPaint*), which has both ends of each colour,
++		// gradient and matrix.
++		std::stringstream morph_run_data;
++		size_t current_morph_run = 0;
++		std::vector<s32> morph_paint_data;
++
+ 		std::stringstream morph_end_shape_data;
+ 		size_t current_morph_end_vertex;
+ 		std::stringstream morph_end_color_data;
+@@ -557,6 +571,8 @@ namespace SWFRecomp
+ 		void recompileGradientMatrix(MATRIX matrix, std::stringstream& out);
+ 		FillStyle* parseFillStyles(u16 fill_style_count);
+ 		FillStyle* parseMorphFillStyles(u16 fill_style_count);
++		static s32 morphPaintColor(u8 r, u8 g, u8 b, u8 a);
++		void morphPaintMatrix(const MATRIX& m);
+ 		LineStyle* parseLineStyles(u16 line_style_count);
+ 		LineStyle* parseMorphLineStyles(u16 line_style_count);
+ 		LineStyle* parseLineStyles2(u16 line_style_count);
+diff --git a/SWFRecomp/src/swf.cpp b/SWFRecomp/src/swf.cpp
+index dcca1dc9..181154fe 100644
+--- a/SWFRecomp/src/swf.cpp
++++ b/SWFRecomp/src/swf.cpp
+@@ -1629,7 +1629,19 @@ namespace SWFRecomp
+ 		context.out_draws << "u32 stroke_path_data[" << to_string(current_stroke_run ? current_stroke_run : 1) << "][5] =" << endl
+ 						  << "{" << endl
+ 						  << (current_stroke_run ? stroke_path_data.str() : "\t{0}\n")
+-						  << "};" << endl << "#endif" << endl;
++						  << "};" << endl;
++		if (current_morph_run)
++		{
++			context.out_draws << "u32 morph_run_count = " << to_string(current_morph_run) << ";" << endl
++							  << "u32 morph_run_data[" << to_string(current_morph_run) << "][9] =" << endl
++							  << "{" << endl << morph_run_data.str() << "};" << endl
++							  << "s32 morph_paint_data[" << to_string(morph_paint_data.size()) << "] =" << endl
++							  << "{";
++			for (size_t i = 0; i < morph_paint_data.size(); i++)
++				context.out_draws << (i % 12 ? " " : "\n\t") << to_string(morph_paint_data[i]) << ",";
++			context.out_draws << endl << "};" << endl;
++		}
++		context.out_draws << "#endif" << endl;
+ 		context.out_draws << "u32 stroke_run_flags[" << to_string(current_stroke_run ? current_stroke_run : 1) << "] =" << endl
+ 						  << "{" << endl
+ 						  << (current_stroke_run ? stroke_run_flags.str() : "\t0\n")
+@@ -8579,6 +8591,26 @@ namespace SWFRecomp
+ 		return line_styles;
+ 	}
+ 
++	// morph_paint_data: {fill type, ...}. A colour is r | g << 8 | b << 16 | a << 24,
++	// a matrix a, b, c, d (16.16) and tx, ty (twips).
++	//   solid     start colour, end colour
++	//   gradient  number of stops, start focal, end focal (8.8), start matrix, end
++	//             matrix, then per stop: start ratio | end ratio << 8, start colour,
++	//             end colour
++	//   bitmap    start matrix, end matrix
++	s32 SWF::morphPaintColor(u8 r, u8 g, u8 b, u8 a)
++	{
++		return (s32) ((u32) r | ((u32) g << 8) | ((u32) b << 16) | ((u32) a << 24));
++	}
++
++	void SWF::morphPaintMatrix(const MATRIX& m)
++	{
++		for (float v : { m.scale_x, m.rotateskew_0, m.rotateskew_1, m.scale_y })
++			morph_paint_data.push_back((s32) llround((double) v * 65536.0));
++		morph_paint_data.push_back(m.translate_x);
++		morph_paint_data.push_back(m.translate_y);
++	}
++
+ 	FillStyle* SWF::parseMorphFillStyles(u16 fill_style_count)
+ 	{
+ 		SWFTag fill_data;
+@@ -8607,6 +8639,9 @@ namespace SWFRecomp
+ 				fill_styles[i].type |= 0x02;
+ 			}
+ 
++			fill_styles[i].morph_paint = morph_paint_data.size();
++			morph_paint_data.push_back(fill_styles[i].type);
++
+ 			switch (fill_styles[i].type)
+ 			{
+ 				case FILL_SOLID:
+@@ -8649,6 +8684,9 @@ namespace SWFRecomp
+ 
+ 					current_morph_end_color += 1;
+ 
++					morph_paint_data.push_back(morphPaintColor(fill_styles[i].r, fill_styles[i].g, fill_styles[i].b, fill_styles[i].a));
++					morph_paint_data.push_back(morphPaintColor(end_r, end_g, end_b, end_a));
++
+ 					break;
+ 				}
+ 
+@@ -8663,10 +8701,15 @@ namespace SWFRecomp
+ 					recompileGradientMatrix(matrix, uninv_mat_data);
+ 					current_uninv += 1;
+ 
+-					// Skip EndGradientMatrix
++					// The triangles keep the start matrix; the scan has both.
+ 					MATRIX end_matrix;
+ 					parseMatrix(end_matrix);
+ 
++					const size_t head = morph_paint_data.size();
++					morph_paint_data.insert(morph_paint_data.end(), 3, 0);
++					morphPaintMatrix(matrix);
++					morphPaintMatrix(end_matrix);
++
+ 					// Morph gradient count is a plain UI8 (no spread/interp mode bits)
+ 					fill_data.clearFields();
+ 					fill_data.setFieldCount(1);
+@@ -8706,14 +8749,30 @@ namespace SWFRecomp
+ 							fill_styles[i].gradient.records[j].a = (u8) RGBA.fields[3].value;
+ 						}
+ 
+-						// Skip EndRatio (1 byte) + EndColor (4 bytes) = 5 bytes
+-						cur_pos += 5;
++						const s32 start_color = morphPaintColor((u8) RGBA.fields[0].value, (u8) RGBA.fields[1].value,
++						                                        (u8) RGBA.fields[2].value, (u8) RGBA.fields[3].value);
++
++						// EndRatio (UI8), EndColor (RGBA)
++						fill_data.clearFields();
++						fill_data.setFieldCount(1);
++						fill_data.configureNextField(SWF_FIELD_UI8);
++						fill_data.parseFields(cur_pos);
++						RGBA.parseFields(cur_pos);
++
++						if (j < 15)
++						{
++							morph_paint_data.push_back(start_ratio | ((s32) (u8) fill_data.fields[0].value << 8));
++							morph_paint_data.push_back(start_color);
++							morph_paint_data.push_back(morphPaintColor((u8) RGBA.fields[0].value, (u8) RGBA.fields[1].value,
++							                                           (u8) RGBA.fields[2].value, (u8) RGBA.fields[3].value));
++						}
+ 					}
+ 
+ 					if (fill_styles[i].gradient.num_grads > 15)
+ 					{
+ 						fill_styles[i].gradient.num_grads = 15;
+ 					}
++					morph_paint_data[head] = fill_styles[i].gradient.num_grads;
+ 
+ 					// Bake the start ramp with the same Ruffle CommonGradient walk
+ 					// (render/wgpu/src/mesh.rs) as
+@@ -8770,6 +8829,14 @@ namespace SWFRecomp
+ 
+ 						u16 focal_encoded = (u16) (focal_point * 16384.0f + 32768.0f);
+ 						fill_styles[i].index |= ((size_t) focal_encoded << 16);
++
++						// EndFocalPoint (FIXED8)
++						fill_data.clearFields();
++						fill_data.setFieldCount(1);
++						fill_data.configureNextField(SWF_FIELD_UI16);
++						fill_data.parseFields(cur_pos);
++						morph_paint_data[head + 1] = focal_fixed8;
++						morph_paint_data[head + 2] = (s16) fill_data.fields[0].value;
+ 					}
+ 
+ 					current_gradient += 1;
+@@ -8800,9 +8867,11 @@ namespace SWFRecomp
+ 					recompileMatrix(matrix, uninv_mat_data);
+ 					current_uninv += 1;
+ 
+-					// Skip EndBitmapMatrix
++					// The triangles keep the start matrix; the scan has both.
+ 					MATRIX end_matrix;
+ 					parseMatrix(end_matrix);
++					morphPaintMatrix(matrix);
++					morphPaintMatrix(end_matrix);
+ 
+ 					break;
+ 				}
+@@ -8866,12 +8935,20 @@ namespace SWFRecomp
+ 				u8 join_style = (flags1 >> 4) & 0x03;
+ 				bool has_fill = (flags1 >> 3) & 0x01;
+ 
++				line_styles[i].start_cap = (flags1 >> 6) & 0x03;
++				line_styles[i].line_join = join_style;
++				line_styles[i].scale_flags = (u8) ((flags1 & 0x01)          // pixelHinting
++				                                 | (((flags1 >> 2) & 1) << 1)  // noHScale
++				                                 | (((flags1 >> 1) & 1) << 2)); // noVScale
++
+ 				// Reserved(UB5), NoClose(UB1), EndCapStyle(UB2)
+ 				line_data.clearFields();
+ 				line_data.setFieldCount(1);
+ 				line_data.configureNextField(SWF_FIELD_UI8, 8);
+ 				line_data.parseFields(cur_pos);
+ 
++				line_styles[i].end_cap = ((u8) line_data.fields[0].value) & 0x03;
++
+ 				// MiterLimitFactor: FIXED8 (only if JoinStyle == 2)
+ 				if (join_style == 2)
+ 				{
+@@ -8879,51 +8956,34 @@ namespace SWFRecomp
+ 					line_data.setFieldCount(1);
+ 					line_data.configureNextField(SWF_FIELD_UI16, 16);
+ 					line_data.parseFields(cur_pos);
++					line_styles[i].miter_limit = ((double) (u16) line_data.fields[0].value) / 256.0;
+ 				}
+ 
+ 				if (has_fill)
+ 				{
+-					// StartFillType — parse as a single fill style (reuse parseFillStyles for 1 entry)
+-					// For simplicity, skip it — extract solid color equivalent
+-					// FillStyleType (UI8) + color/gradient/bitmap data
+-					line_data.clearFields();
+-					line_data.setFieldCount(1);
+-					line_data.configureNextField(SWF_FIELD_UI8, 8);
+-					line_data.parseFields(cur_pos);
++					// MORPHFILLSTYLE: one type for both ends.
++					FillStyle* fill = parseMorphFillStyles(1);
+ 
+-					u8 fill_type = (u8) line_data.fields[0].value;
+-					if (fill_type == 0x00)
++					line_styles[i].morph_paint = fill->morph_paint;
++					if (fill->type == FILL_SOLID)
+ 					{
+-						// Solid fill: StartColor (RGBA)
+-						RGBA.parseFields(cur_pos);
+-						line_styles[i].r = (u8) RGBA.fields[0].value;
+-						line_styles[i].g = (u8) RGBA.fields[1].value;
+-						line_styles[i].b = (u8) RGBA.fields[2].value;
+-						line_styles[i].a = (u8) RGBA.fields[3].value;
+-
+-						// EndFillType: same structure — read EndColor (RGBA)
+-						line_data.clearFields();
+-						line_data.setFieldCount(1);
+-						line_data.configureNextField(SWF_FIELD_UI8, 8);
+-						line_data.parseFields(cur_pos);
+-
+-						RGBA.parseFields(cur_pos);
+-						end_r = (u8) RGBA.fields[0].value;
+-						end_g = (u8) RGBA.fields[1].value;
+-						end_b = (u8) RGBA.fields[2].value;
+-						end_a = (u8) RGBA.fields[3].value;
+-						have_end_color = true;
++						// parseMorphFillStyles has written the pair of colours.
++						line_styles[i].r = fill->r;
++						line_styles[i].g = fill->g;
++						line_styles[i].b = fill->b;
++						line_styles[i].a = fill->a;
++						line_styles[i].index = fill->index;
++						delete[] fill;
++						continue;
+ 					}
+-					else
++					if (fill->type == FILL_GRAD_LINEAR || fill->type == FILL_GRAD_RADIAL || fill->type == FILL_GRAD_FOCAL)
+ 					{
+-						// Non-solid fill in morph line — not commonly used, fall back to black
+-						line_styles[i].r = 0;
+-						line_styles[i].g = 0;
+-						line_styles[i].b = 0;
+-						line_styles[i].a = 255;
+-						// Skip remaining fill data — advance to next line style is imprecise
+-						// This should be handled more thoroughly if needed
++						line_styles[i].fill_type = fill->type;
++						line_styles[i].fill_index = fill->index;
+ 					}
++					// The triangles of a bitmap stroke stay black.
++					line_styles[i].a = 255;
++					delete[] fill;
+ 				}
+ 				else
+ 				{
+@@ -8969,6 +9029,14 @@ namespace SWFRecomp
+ 				end_a = line_styles[i].a;
+ 			}
+ 
++			if (have_end_color)
++			{
++				line_styles[i].morph_paint = morph_paint_data.size();
++				morph_paint_data.push_back(FILL_SOLID);
++				morph_paint_data.push_back(morphPaintColor(line_styles[i].r, line_styles[i].g, line_styles[i].b, line_styles[i].a));
++				morph_paint_data.push_back(morphPaintColor(end_r, end_g, end_b, end_a));
++			}
++
+ 			line_styles[i].index = current_color;
+ 
+ 			color_data << "\t" << "{ "
+@@ -10435,6 +10503,15 @@ namespace SWFRecomp
+ 							float my = (float)(FRAME_HEIGHT - last_y);
+ 							emitPath(5.0f, mx, my);
+ 						}
++						else if (is_morph && path_recording && line_style_change)
++						{
++							// The pen stays; only the line style changes.
++							const bool known = line_style != 0 && line_style <= line_style_count
++							                   && current_line_style_list < all_line_styles.size();
++							const LineStyle* ls = known ? &all_line_styles[current_line_style_list][line_style - 1] : nullptr;
++							emitPath(1.5f, (float) line_style, ls ? (float) ls->width : 0.0f);
++							morph_end_widths_buf.push_back(ls ? (float) ls->end_width : 0.0f);
++						}
+ 						else if (is_font && state_move_to)
+ 							emitPath(5.0f, (float) last_x, (float) (FRAME_HEIGHT - last_y));
+ 						current_path->path_entry = current_path_entry;
+@@ -11263,6 +11340,8 @@ namespace SWFRecomp
+ 				// recorded into avm2_shape_geom).
+ 				bool shape_has_bitmap_fill = false;
+ 				size_t morph_end_start_vertex = current_morph_end_vertex;
++				// Morphs: the first vertex of each fill, and of each line style (| 1 << 31).
++				std::map<u32, size_t> morph_run_vertex;
+ 
+ 				// Non-morph fills, grouped per (layer, fill id) by the directed-edge
+ 				// fill model below and emitted by the stroke loop further down, so
+@@ -11305,6 +11384,8 @@ namespace SWFRecomp
+ 
+ 							fillShape(shapes[i], tris);
+ 
++							if (!tris.empty())
++								morph_run_vertex.emplace(shapes[i].inner_fill, 3*(current_tri + tris_size));
+ 							tris_size += tris.size();
+ 
+ 							for (Tri t : tris)
+@@ -11672,6 +11753,8 @@ namespace SWFRecomp
+ 
+ 						drawLines(paths[i], line_style, tris, 1.0, want_seam_caps ? &seam_owner : nullptr);
+ 
++						if (is_morph && !tris.empty())
++							morph_run_vertex.emplace(0x80000000u | line_style_i, 3*(current_tri + tris_size));
+ 						tris_size += tris.size();
+ 
+ 						// The same stroke with every offset collapsed (offset_scale
+@@ -11919,6 +12002,19 @@ namespace SWFRecomp
+ 				// shape with no paths in its last layers) still draw.
+ 				emit_layer_fills(UINT32_MAX);
+ 
++				// A morph that starts with no area has no triangles, and nothing is
++				// drawn for a character without vertices. One empty triangle keeps it.
++				if (is_morph && !is_font && tris_size == 0 && !morph_start_buf.empty())
++				{
++					for (int j = 0; j < 3; ++j)
++					{
++						shape_data << "\t{ 0x0, 0x0, 0x0, 0x0 }," << endl;
++						morph_end_shape_data << "\t{ 0.0f, 0.0f }," << endl;
++					}
++					current_morph_end_vertex += 3;
++					tris_size = 1;
++				}
++
+ 				// Lockstep assertion for the morph tables: this character's
+ 				// morph_end_shape_data run must be exactly as long as its
+ 				// shape_data run, or morph_end_offset + k walks off the end.
+@@ -12035,6 +12131,38 @@ namespace SWFRecomp
+ 								}
+ 							}
+ 						}
++
++						// One run per fill, then one per line style (morph_run_data).
++						std::set<u32> used;
++						u32 fill0 = 0, fill1 = 0, line = 0;
++						for (auto& entry : morph_start_buf)
++						{
++							if (entry[0] == 1.0f) { fill0 = (u32) entry[1]; fill1 = (u32) entry[2]; }
++							else if (entry[0] == 1.5f) line = (u32) entry[1];
++							if (entry[0] != 2.0f && entry[0] != 4.0f) continue;
++							if (fill0 != fill1) { used.insert(fill0); used.insert(fill1); }
++							used.insert(0x80000000u | line);
++						}
++						for (u32 key : used)
++						{
++							const bool stroke = (key & 0x80000000u) != 0;
++							const u32 id = key & 0x7FFFFFFFu;
++							if (id == 0 || id > (stroke ? all_line_style_counts[0] : all_fill_style_counts[0])) continue;
++							const FillStyle* f = stroke ? nullptr : &all_fill_styles[0][id - 1];
++							const LineStyle* l = stroke ? &all_line_styles[0][id - 1] : nullptr;
++							const size_t paint = stroke ? l->morph_paint : f->morph_paint;
++							const auto at = morph_run_vertex.find(key);
++							morph_run_data << "\t{ " << std::dec << 3*current_tri << "u, "
++							               << (at == morph_run_vertex.end() ? 0xFFFFFFFFu : (u32) at->second) << "u, "
++							               << path_start << "u, " << (current_path_entry - path_start) << "u, "
++							               << (key | (shape_uses_nonzero_winding ? 0x40000000u : 0u)) << "u, "
++							               << paint << "u, "
++							               << (stroke ? (l->width | ((u32) l->end_width << 16)) : ((u32) f->index & 0xFFFFu)) << "u, "
++							               << (stroke ? (l->start_cap | (l->end_cap << 2) | (l->line_join << 4)
++							                             | ((u32) (l->miter_limit * 256.0) << 16)) : 0u) << "u, "
++							               << (stroke ? (u32) l->scale_flags : 0u) << "u }," << endl;
++							current_morph_run += 1;
++						}
+ 					}
+ 
+ 					// Record path data offset/size for vector-path hit testing
+diff --git a/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md b/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md
+index 537a08d3..d6620a78 100644
+--- a/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md
++++ b/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md
+@@ -2575,3 +2575,12 @@ One order for all three kinds. Code: `gradient_ramp.h` `gradient_place`; WGSL: `
+   2 pixels of the probe's focal cell are one entry off, and more would be far from the middle of a ramp. AVM1's `draw` keeps the exact formula too, its goldens are Windows recordings.
+ - **Unverified:** the snap on the stage at HIGH, and whether a `draw` at LOW also cuts the place of the SHAPE's edges (the captures show its gradient only; ours rounds the edges to the nearest px).
+ - **Decision:** match Flash.
++
++## s33 A morph's colour is rounded, not cut (2026-12-25)
++
++- **Flash:** a channel between the two ends is `(start * (65536 - ratio) + end * ratio) / 65536`, rounded to the nearest whole number. Red to blue at ratio 43691 is (85, 0, 170).
++- **Ruffle:** cuts it (`lerp_color`, `as u8`): (84, 0, 170), which is its golden for `visual/cache_as_bitmap/morph`.
++- **Evidence (FP32, Linux):** `SWFRecomp-CC-history:SWFRecompDocs/plans/session27-fanout-reports/golden-provenance/visual__cache_as_bitmap__morph__output.png`: ours is equal to it in every channel, Ruffle's golden is off by 1 in 2,832.
++  `regression/avm2_morph` (3,600 channels off by 1 before, now 0) and `from_gnash/misc-ming.all/morph_test1` frames 2 to 5 (10,201 each before, now 0) have Flash goldens and agree.
++- **Code:** `morph_lerp.h`.
++- **Decision:** match Flash. The image of `visual/cache_as_bitmap/morph` fails against Ruffle's golden (tolerance 0) until `flash_fixes` carries the capture.
+diff --git a/ruffle-tests/tests/swfs/regression/README.md b/ruffle-tests/tests/swfs/regression/README.md
+index 3119dca6..8581fb25 100644
+--- a/ruffle-tests/tests/swfs/regression/README.md
++++ b/ruffle-tests/tests/swfs/regression/README.md
+@@ -370,3 +370,7 @@ arms cannot be reached any other way.
+ | `avm1_turned_widths_high` | **Width and direction of a turned stroke, at HIGH** (s33 `w2-arc-joins`; `stroke_scaled_px`, `LqsSeg` `mid`): squares with outlines of 40, 60, 100 and 200 twips turned by 0 to 87 degrees, without and with pixelHinting. Budget = the measured residual, tips of 3 px corners. **Golden = FP32 LNX** (`SWFRecomp-CC-history:SWFRecompDocs/plans/session33-fanout-reports/wave-1-captures/w1-high-curves/turned_widths.high.png`) |
+ | `avm2_draw_blurred_brush` | **`BitmapData.draw` scans as the stage does, at the quality the movie has set** (s33 `w2-stage3d-tail`; `avm2_cpu_raster.c` `cpu_high_flush`, `render_webgpu.c` `draw_scan_*`): a radial-gradient disc, plain and with five blurs, at LOW and at HIGH, colour and alpha of every pixel. **Golden = made of the pixels FP32 LNX traced** (`SWFRecomp-CC-history:SWFRecompDocs/plans/session33-fanout-reports/wave-2-captures/blur_brush/`) for the same twelve draws, 0 channels off. |
+ | `avm2_system_memory_getters` | Types and signs of `System.totalMemory`, `totalMemoryNumber`, `freeMemory`, `privateMemory` (trace). **Golden = FP32 LNX** (`SWFRecomp-CC-history:SWFRecompDocs/plans/session33-fanout-reports/wave-2-captures/memory_getters/`) |
++| `avm1_morph_shapes_high`, `_low` | **A morph is scanned from its interpolated paths** (s33 `w3-morph-scan`; `morph_paths.h`, `render_webgpu.c` `render_webgpu_draw_morph_paths`; `_lib/morph_scan.py`): fills, a hole, two sides, curves against lines and strokes at the ratios 0, 1/3, 1/2 and 1. The trace is graded; **no golden picture yet:** the Flash captures are asked for |
++| `avm1_morph_paints_high`, `_low`, `avm2_morph_paints_high`, `_low` | The same for linear, radial, focal and bitmap fills: matrix, stops, colours and focal point are interpolated. AVM2 drew none of them before. No golden picture yet |
++| `avm1_morph_masks_high`, `_low` | A morph as a clip mask on the root (it did not clip) and a stroke that must not clip. No golden picture yet |
++| `avm1_morph_ties_high`, `_low` | Interpolated edges at 47 to 53 twips: at LOW 50 is a tie, and Flash seems to round a MoveTo there unlike a LineTo. No golden picture yet |
+diff --git a/ruffle-tests/tests/swfs/regression/_lib/child_shapes.py b/ruffle-tests/tests/swfs/regression/_lib/child_shapes.py
+index d02b6c36..1ce72ba5 100644
+--- a/ruffle-tests/tests/swfs/regression/_lib/child_shapes.py
++++ b/ruffle-tests/tests/swfs/regression/_lib/child_shapes.py
+@@ -295,17 +295,22 @@ def halves(path):
+     return sum(a != b for a, b in zip(left, right))
+ 
+ 
+-if sys.argv[1:2] == ['--halves']:
+-    counts = [halves(p) for p in sys.argv[2:]]
+-    for p, n in zip(sys.argv[2:], counts):
+-        print(p, n)
+-    sys.exit(any(counts))
+-
+-for quality in ('high', 'low'):
+-    for vm in (1, 2):
+-        out = DIR / f'avm{vm}_child_shapes_{quality}'
+-        out.mkdir(exist_ok=True)
+-        if vm == 1:
+-            avm1(out)
+-        else:
+-            avm2(out, quality)
++def main():
++    if sys.argv[1:2] == ['--halves']:
++        counts = [halves(p) for p in sys.argv[2:]]
++        for p, n in zip(sys.argv[2:], counts):
++            print(p, n)
++        sys.exit(any(counts))
++
++    for quality in ('high', 'low'):
++        for vm in (1, 2):
++            out = DIR / f'avm{vm}_child_shapes_{quality}'
++            out.mkdir(exist_ok=True)
++            if vm == 1:
++                avm1(out)
++            else:
++                avm2(out, quality)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/ruffle-tests/tests/swfs/regression/_lib/morph_scan.py b/ruffle-tests/tests/swfs/regression/_lib/morph_scan.py
+new file mode 100644
+index 00000000..add324f0
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/_lib/morph_scan.py
+@@ -0,0 +1,251 @@
++#!/usr/bin/env python3
++"""Writes regression/avm1_morph_{shapes,masks,ties}_{high,low} and avm{1,2}_morph_paints_{high,low}.
++
++usage: python3 _lib/morph_scan.py
++
++Morph shapes at the ratios 0, 21845 (1/3), 32768 (1/2) and 65535, one column each,
++480 x 400 px. What they ask of Flash Player 32:
++
++shapes, row 1  two fills that share an edge, all coordinates odd twips; one edge is
++               straight at one end and a curve at the other; colour and alpha change
++        row 2  a shape of about 50 twips at scale 12: is a point between the two ends
++               a whole twip or not?
++        row 3  a round stroke whose width changes, and one of 3 to 11 twips at scale
++               20: is the width a whole twip?
++        row 4  DefineMorphShape2: a mitred stroke without caps; one square at 12
++               ratios: how is a colour rounded?
++paints, row 1  a linear gradient: matrix, stops and colours change
++        row 2  a radial gradient with alpha
++        row 3  a focal gradient (DefineMorphShape2)
++        row 4  a repeated bitmap and a clipped one
++masks          the same morphs as clip masks on the root; one has a stroke, which must
++               not clip
++ties           squares whose left and top edge end up 50 + k twips from the origin,
++               k = -3 .. 3 from left to right: 50 is a tie at LOW. Rows: the ratios 1/3,
++               1/2, 2/3 with the contour starting at the upper left corner, then the same
++               three with it starting at the lower right one. avm{1,2}_child_shapes_low
++               has a MoveTo at such a tie that Flash rounds up, and a LineTo that it
++               rounds to even.
++"""
++import struct
++import sys
++import zlib
++from pathlib import Path
++
++LIB = Path(__file__).resolve().parent
++sys.path.insert(0, str(LIB))
++import abcasm  # noqa: E402
++import avm1asm as a1  # noqa: E402
++import child_shapes as cs  # noqa: E402
++
++DIR = LIB.parent
++W, H = 480, 400
++RATIOS = (0, 21845, 32768, 65535)
++
++
++def records(paths, end=False):
++    """paths: (fill0, fill1, line, points); a point is (x, y) or (cx, cy, x, y), twips."""
++    b = a1.Bits().u(0 if end else 2, 4).u(0 if end else 1, 4)
++    for f0, f1, line, pts in paths:
++        x, y = pts[0]
++        n = cs.nb(x, y)
++        k = 0 if end else 1
++        b.u(0, 1).u(0, 1).u(k, 1).u(k, 1).u(k, 1).u(1, 1).u(n, 5).s(x, n).s(y, n)
++        if not end:
++            b.u(f0, 2).u(f1, 2).u(line, 1)
++        for p in pts[1:]:
++            d, px, py = [], x, y
++            for i in range(0, len(p), 2):
++                d += [p[i] - px, p[i + 1] - py]
++                px, py = p[i], p[i + 1]
++            n = max(2, cs.nb(*d))
++            b.u(1, 1).u(1 if len(p) == 2 else 0, 1).u(n - 2, 4)
++            if len(p) == 2:
++                b.u(1, 1)
++            for v in d:
++                b.s(v, n)
++            x, y = px, py
++    return b.u(0, 6).bytes()
++
++
++def morph(cid, start, end, fills=(), lines=(), two=False, pad=200):
++    def box(paths, by):
++        return cs.bounds([(0, 0, p[3]) for p in paths], by)
++    d = struct.pack('<H', cid) + box(start, pad) + box(end, pad)
++    if two:
++        d += box(start, 0) + box(end, 0) + b'\x01'   # UsesScalingStrokes
++    s = bytes([len(fills)]) + b''.join(fills) + bytes([len(lines)]) + b''.join(lines)
++    a = records(start)
++    return cs.tag(84 if two else 46, d + struct.pack('<I', len(s) + len(a)) + s + a + records(end, True))
++
++
++def solid(c0, c1):
++    return b'\0' + bytes(c0) + bytes(c1)
++
++
++def line(w0, w1, c0, c1):
++    return struct.pack('<HH', w0, w1) + bytes(c0) + bytes(c1)
++
++
++def line2(w0, w1, c0, c1, cap, join, miter):
++    f = bytes([cap << 6 | join << 4, cap])
++    return struct.pack('<HH', w0, w1) + f + (struct.pack('<H', miter * 256) if join == 2 else b'') + bytes(c0) + bytes(c1)
++
++
++def gradient(kind, m0, m1, stops, focal=None):
++    d = bytes([kind]) + cs.matrix(*m0) + cs.matrix(*m1) + bytes([len(stops)])
++    for r0, c0, r1, c1 in stops:
++        d += bytes([r0]) + bytes(c0) + bytes([r1]) + bytes(c1)
++    return d + (struct.pack('<hh', *focal) if focal else b'')
++
++
++def bitmap_tag(cid):
++    """12 x 10 px, every pixel its own colour."""
++    px = b''.join(bytes([255, 20 * x, 25 * y, 255 if (x + y) % 3 else 0]) for y in range(10) for x in range(12))
++    return cs.tag(36, struct.pack('<HBHH', cid, 5, 12, 10) + zlib.compress(px, 9))
++
++
++def poly(*pts):
++    return list(pts) + [pts[0]]
++
++
++def shapes():
++    out = b''
++    edge0, edge1 = [(711, 33), (903, 1207)], [(1009, 107), (1307, 611, 677, 1501)]
++    left0 = [(33, 111), (711, 33), (903, 1207), (207, 1103), (33, 111)]
++    left1 = [(203, 9), (1009, 107), (1307, 611, 677, 1501), (51, 1007), (203, 9)]
++    right0 = [edge0[1], (1601, 977), (1553, 1201 - 900, 1301, 77), edge0[0]]
++    right1 = [edge1[1][2:], (2003, 1333), (1777, 205), edge1[0]]
++    # The common edge has a fill on both sides; the other edges are drawn once.
++    start = [(1, 2, 0, edge0), (1, 0, 0, left0[2:]), (1, 0, 0, left0[:2]), (0, 2, 0, right0)]
++    end = [(0, 0, 0, edge1), (0, 0, 0, [left1[2][2:]] + left1[3:]), (0, 0, 0, left1[:2]), (0, 0, 0, right1)]
++    out += morph(1, start, end, [solid((250, 31, 7, 255), (9, 200, 113, 255)),
++                                 solid((20, 60, 230, 255), (240, 170, 11, 101))])
++    out += morph(2, [(1, 0, 0, [(0, 3), (40, 0), (47, 31, 30, 44), (7, 38), (0, 3)]),
++                     (1, 0, 0, poly((13, 11), (29, 14), (22, 30)))],
++                 [(0, 0, 0, [(5, 0), (55, 8), (60, 40, 41, 65), (0, 53), (5, 0)]),
++                  (0, 0, 0, poly((11, 16), (43, 12), (27, 47)))],
++                 [solid((0, 90, 160, 255), (0, 90, 160, 255))])
++    out += morph(3, [(0, 0, 1, [(107, 311), (811, 57, 1009, 903), (1303, 211)])],
++                 [(0, 0, 1, [(311, 1101), (607, 1303, 1211, 407), (1409, 1207)])],
++                 lines=[line(20, 167, (0, 0, 0, 255), (200, 0, 90, 255))])
++    out += morph(4, [(0, 0, 1, [(5, 9), (22, 12)])], [(0, 0, 1, [(8, 31), (23, 20)])],
++                 lines=[line(3, 11, (0, 120, 60, 255), (0, 120, 60, 128))], pad=20)
++    out += morph(5, [(0, 0, 1, [(107, 107), (1003, 203), (301, 709), (411, 1101)])],
++                 [(0, 0, 1, [(203, 301), (1301, 101), (707, 611), (1211, 1207)])],
++                 lines=[line2(61, 203, (90, 90, 200, 255), (10, 200, 90, 255), 1, 2, 3)], two=True, pad=700)
++    out += morph(6, [(1, 0, 0, poly((0, 0), (300, 0), (300, 300), (0, 300)))],
++                 [(0, 0, 0, poly((0, 0), (300, 0), (300, 300), (0, 300)))],
++                 [solid((0, 37, 255, 255), (255, 200, 4, 255))])
++    d = 0
++    for i, r in enumerate(RATIOS):
++        x = 2400 * i
++        for cid, m in ((1, (1, 0, 0, 1, x + 107, 53)), (2, (12, 0, 0, 12, x + 151, 2011)),
++                       (3, (1, 0, 0, 1, x + 33, 3703)), (4, (20, 0, 0, 20, x + 1753, 3907)),
++                       (5, (1, 0, 0, 1, x + 203, 5507))):
++            d += 1
++            out += cs.place(d, cid, cs.matrix(*m), ratio=r)
++    for i, r in enumerate((1, 127, 128, 129, 257, 13107, 21845, 32767, 32768, 43691, 65407, 65534)):
++        d += 1
++        out += cs.place(d, 6, cs.matrix(1, 0, 0, 1, 400 * i + 4000, 7620), ratio=r)
++    return out
++
++
++def paints():
++    box0 = [(1, 0, 0, poly((33, 47), (1901, 211), (1703, 1609), (207, 1407)))]
++    box1 = [(0, 0, 0, poly((203, 9), (2009, 107), (2101, 1501), (51, 1711)))]
++    k = 1 / 16.384   # a gradient of 100 px at scale 1
++    out = morph(1, box0, box1, [gradient(
++        0x10, (.9 * k, .13 * k, -.2 * k, .7 * k, 903, 811), (.4 * k, -.3 * k, .35 * k, .5 * k, 1211, 707),
++        [(0, (255, 9, 7, 255), 30, (0, 40, 255, 255)), (101, (20, 250, 33, 255), 183, (255, 255, 0, 255)),
++         (255, (3, 7, 240, 255), 240, (90, 0, 91, 255))])])
++    out += morph(2, box0, box1, [gradient(
++        0x12, (.9 * k, 0, 0, .7 * k, 903, 811), (.5 * k, .2 * k, -.2 * k, 1.1 * k, 1211, 707),
++        [(7, (255, 200, 7, 255), 0, (0, 40, 255, 60)), (180, (20, 50, 233, 100), 255, (255, 0, 0, 255))])])
++    out += morph(3, box0, box1, [gradient(
++        0x13, (.9 * k, 0, 0, .7 * k, 903, 811), (.7 * k, .2 * k, -.2 * k, .8 * k, 1211, 707),
++        [(0, (255, 255, 255, 255), 20, (255, 240, 0, 255)), (255, (0, 0, 130, 255), 230, (120, 0, 0, 255))],
++        focal=(-90, 201))], two=True)
++    out += bitmap_tag(9)
++    half0 = [(1, 0, 0, poly((33, 47), (901, 111), (903, 1609), (107, 1407)))]
++    half1 = [(0, 0, 0, poly((103, 9), (1009, 107), (951, 1501), (51, 1711)))]
++    m0, m1 = (31.7, 4.1, -3.3, 27.9, 233, 411), (55.3, -9.7, 13.1, 61.9, 407, 177)
++    for cid, kind in ((4, 0x40), (5, 0x43)):
++        out += morph(cid, half0, half1, [bytes([kind]) + struct.pack('<H', 9) + cs.matrix(*m0) + cs.matrix(*m1)])
++    d = 0
++    for i, r in enumerate(RATIOS):
++        x = 2400 * i
++        for cid, tx, ty in ((1, 107, 107), (2, 107, 2107), (3, 107, 4107), (4, 107, 6107), (5, 1207, 6107)):
++            d += 1
++            out += cs.place(d, cid, cs.matrix(1, 0, 0, 1, x + tx, ty), ratio=r)
++    return out
++
++
++def masks():
++    out = morph(1, [(1, 0, 0, poly((711, 33), (903, 1207), (207, 1103), (33, 111)))],
++                [(0, 0, 0, [(1009, 107), (1307, 611, 677, 1501), (51, 1007), (203, 9), (1009, 107)])],
++                [solid((1, 2, 3, 255), (9, 200, 113, 100))])
++    out += morph(2, [(1, 0, 1, poly((101, 33), (903, 157), (207, 1103)))],
++                 [(0, 0, 0, poly((509, 107), (1307, 611), (203, 909)))],
++                 [solid((1, 2, 3, 255), (9, 200, 113, 255))], [line(60, 300, (0, 0, 0, 255), (0, 0, 0, 255))])
++    square = [(1, 0, 0, poly((0, 0), (2300, 0), (2300, 2300), (0, 2300)))]
++    out += cs.tag(32, struct.pack('<H', 3) + cs.bounds([(0, 0, square[0][3])], 0)
++                  + b'\x01\0\x20\x90\xd0\xff\0' + records(square))
++    d = 0
++    for i, r in enumerate(RATIOS):
++        for y, cid in ((0, 1), (3000, 2)):
++            m = cs.matrix(1, 0, 0, 1, 2400 * i + 107, y + 53)
++            out += cs.tag(26, struct.pack('<BHH', 0x56, d + 1, cid) + m + struct.pack('<HH', r, d + 2))
++            out += cs.place(d + 2, 3, cs.matrix(1, 0, 0, 1, 2400 * i, y))
++            d += 2
++    return out
++
++
++def ties():
++    out, cid = b'', 0
++    for row in range(6):
++        r, a, b = ((21845, 20, 40), (32768, 30, 30), (43691, 40, 20))[row % 3]
++        for k in range(-3, 4):
++            def square(o):
++                c = [(o, o), (o + 400, o), (o + 400, o + 400), (o, o + 400)]
++                return [(1, 0, 0, poly(*(c if row < 3 else c[2:] + c[:2])))]
++            cid += 1
++            out += morph(cid, square(50 + k - a), square(50 + k + b), [solid((0, 60, 140, 255), (0, 60, 140, 255))])
++            out += cs.place(cid, cid, cs.matrix(1, 0, 0, 1, 800 * (k + 4), 1000 * row + 400), ratio=r)
++    return out
++
++
++def header(version, tags, attrs=b''):
++    b = a1.stage_rect(W, H) + struct.pack('<HH', 24 << 8, 1) + attrs + cs.tag(9, b'\xff\xff\xff') + tags
++    return b'FWS' + bytes([version]) + struct.pack('<I', len(b) + 8) + b
++
++
++def avm1(tags):
++    act = a1.trace_str('morphs are there') + a1.STOP + b'\0'
++    return header(8, tags + cs.tag(12, act) + cs.tag(1, b'') + cs.tag(0, b''))
++
++
++def avm2(tags, quality):
++    m = abcasm.Movie(version=15, base='flash.display.MovieClip', name='Test')
++    c = m.iinit
++    c.get(0).op('getproperty', 'stage').push(quality).op('setproperty', 'quality')
++    c.trace('morphs are there')
++    tags += cs.tag(82, struct.pack('<I', 1) + b'\0' + m.abc())
++    tags += cs.tag(76, struct.pack('<HH', 1, 0) + b'Test\0') + cs.tag(1, b'') + cs.tag(0, b'')
++    return header(15, tags, cs.tag(69, struct.pack('<I', 8)))
++
++
++def main():
++    for quality in ('high', 'low'):
++        for name, swf in ((f'avm1_morph_shapes_{quality}', avm1(shapes())),
++                          (f'avm1_morph_paints_{quality}', avm1(paints())),
++                          (f'avm1_morph_masks_{quality}', avm1(masks())),
++                          (f'avm1_morph_ties_{quality}', avm1(ties())),
++                          (f'avm2_morph_paints_{quality}', avm2(paints(), quality))):
++            out = DIR / name
++            out.mkdir(exist_ok=True)
++            (out / 'test.swf').write_bytes(swf)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_child_shapes_high/test.toml b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_high/test.toml
+index fc2ad56c..208c7595 100644
+--- a/ruffle-tests/tests/swfs/regression/avm1_child_shapes_high/test.toml
++++ b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_high/test.toml
+@@ -2,9 +2,9 @@ num_ticks = 12
+ 
+ [image_comparisons.output]
+ # Golden: Flash Player 32 (Linux, direct_shot.py). The budget is the distance on 2026-12-25; both
+-# halves are equally far off (morph edges, and at HIGH curves and text). Lower it when they get closer.
++# halves are equally far off (curves and text; at LOW one point of the morph). Lower it when they get closer.
+ tolerance = 2
+-max_outliers = 2720
++max_outliers = 492
+ 
+ [player_options]
+ with_renderer = { optional = false, quality = "high" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_child_shapes_low/test.toml b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_low/test.toml
+index 6f0fe23b..7024b722 100644
+--- a/ruffle-tests/tests/swfs/regression/avm1_child_shapes_low/test.toml
++++ b/ruffle-tests/tests/swfs/regression/avm1_child_shapes_low/test.toml
+@@ -2,9 +2,9 @@ num_ticks = 12
+ 
+ [image_comparisons.output]
+ # Golden: Flash Player 32 (Linux, direct_shot.py). The budget is the distance on 2026-12-25; both
+-# halves are equally far off (morph edges, and at HIGH curves and text). Lower it when they get closer.
++# halves are equally far off (curves and text; at LOW one point of the morph). Lower it when they get closer.
+ tolerance = 2
+-max_outliers = 342
++max_outliers = 294
+ 
+ [player_options]
+ with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_masks_high/output.txt b/ruffle-tests/tests/swfs/regression/avm1_morph_masks_high/output.txt
+new file mode 100644
+index 00000000..679d4469
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_masks_high/output.txt
+@@ -0,0 +1 @@
++morphs are there
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_masks_high/test.swf b/ruffle-tests/tests/swfs/regression/avm1_morph_masks_high/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab2322706f3d428aa11657f9d12c469b65b84d76
+GIT binary patch
+literal 660
+zcmZ<@59XM{#K2I&z_NjXfqwx5g9IZ(Jrgqn1H=FS|MzqI02z!7>1!6%uUY*ged~Jp
+z1zR-~!D5U|%>Ox06s9mJ+GfiLEMAeIvfXOpGs~|Uj%S0b6&M&;^N*Nb^6Ed@l^^q_
+zOz4@K!gVtriH7~$zChhf4C&{9Ca&0#z_?!i;-VEA$R_@0v|-R;1d99zVMSY>C7RDp
+zG(WeR@MhPatuKKF`@gt;wqL$)dxC1r$tm|3>^anc3Yi%)7zBSXu+#yat1#ihe+ESx
+zCF{i>7-SDH^q>3A!oXg@5F@~_pG^p;HjELd=p+M!1B0T#wJeZx_OtN<#o3sE#z4eD
+zLLwlg%s^R)kQCe2Zw(9#EI=6nkYX0NVkrjJJ23UEaHFN>Y>;XQ4P}F=XG5r;2GkEV
+zpB-WT9H9B3p&T&v97yUB=5xZ$mzf#Cwt%653#Oh6u3iSod~Ue;GBYD<f$Di+>UogV
+zGnT{L!;3Kg3DEri|M_6*`4H+KBHYi9F#ieA{Qv(!fea2G0VMT6^X-`>fV!pu!#_8_
+ds34<QA+ab`p(G=<D3w8touM8m$G~6@CIN@`n%)2a
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_masks_high/test.toml b/ruffle-tests/tests/swfs/regression/avm1_morph_masks_high/test.toml
+new file mode 100644
+index 00000000..bfece299
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_masks_high/test.toml
+@@ -0,0 +1,4 @@
++num_ticks = 2
++
++[player_options]
++with_renderer = { optional = false, quality = "high" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_masks_low/output.txt b/ruffle-tests/tests/swfs/regression/avm1_morph_masks_low/output.txt
+new file mode 100644
+index 00000000..679d4469
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_masks_low/output.txt
+@@ -0,0 +1 @@
++morphs are there
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_masks_low/test.swf b/ruffle-tests/tests/swfs/regression/avm1_morph_masks_low/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab2322706f3d428aa11657f9d12c469b65b84d76
+GIT binary patch
+literal 660
+zcmZ<@59XM{#K2I&z_NjXfqwx5g9IZ(Jrgqn1H=FS|MzqI02z!7>1!6%uUY*ged~Jp
+z1zR-~!D5U|%>Ox06s9mJ+GfiLEMAeIvfXOpGs~|Uj%S0b6&M&;^N*Nb^6Ed@l^^q_
+zOz4@K!gVtriH7~$zChhf4C&{9Ca&0#z_?!i;-VEA$R_@0v|-R;1d99zVMSY>C7RDp
+zG(WeR@MhPatuKKF`@gt;wqL$)dxC1r$tm|3>^anc3Yi%)7zBSXu+#yat1#ihe+ESx
+zCF{i>7-SDH^q>3A!oXg@5F@~_pG^p;HjELd=p+M!1B0T#wJeZx_OtN<#o3sE#z4eD
+zLLwlg%s^R)kQCe2Zw(9#EI=6nkYX0NVkrjJJ23UEaHFN>Y>;XQ4P}F=XG5r;2GkEV
+zpB-WT9H9B3p&T&v97yUB=5xZ$mzf#Cwt%653#Oh6u3iSod~Ue;GBYD<f$Di+>UogV
+zGnT{L!;3Kg3DEri|M_6*`4H+KBHYi9F#ieA{Qv(!fea2G0VMT6^X-`>fV!pu!#_8_
+ds34<QA+ab`p(G=<D3w8touM8m$G~6@CIN@`n%)2a
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_masks_low/test.toml b/ruffle-tests/tests/swfs/regression/avm1_morph_masks_low/test.toml
+new file mode 100644
+index 00000000..4ad44e85
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_masks_low/test.toml
+@@ -0,0 +1,4 @@
++num_ticks = 2
++
++[player_options]
++with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_paints_high/output.txt b/ruffle-tests/tests/swfs/regression/avm1_morph_paints_high/output.txt
+new file mode 100644
+index 00000000..679d4469
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_paints_high/output.txt
+@@ -0,0 +1 @@
++morphs are there
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_paints_high/test.swf b/ruffle-tests/tests/swfs/regression/avm1_morph_paints_high/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..d11eb495b6a3080fd1170a0d885f069bff38c38a
+GIT binary patch
+literal 1358
+zcmb`{dq`7J90%~<p4aJC)2)*7H6aa*RYnD-`3Nm~EG=rLY0F%$OsCFl4#b;AO+yom
+zXthL*EX>SGX>F2PK`&B!Sy>6v62;1u71o5)xoP(X^^ed$_g=pDa6aevJLldQ<t7&e
+z4?qvxCV=VH0G=!;WOD!jA=Kt(zz;0Y_Qa-t(-}!^?<40IiH%fHskr5)tK%Y9!L#IT
+zxm@8J^&nPxXzt4$BnOayKt3=JA+_{}3|&JA&&44e$dLev2xOsy$}<=0c!AqPl$p(O
+z18)k}Gyw4CH*HW(<IAfpjY%WpB6-cCpa^Jl%fu4<FF%U%Jt+TR;$gMQQovmolqxw;
+zk{7RH6X-610PCU6(%_*~jKh@7@EJvTcFtd>N^H~2y0Tg$?A`;FN|F^rtwBPsp(R;J
+zUaU~?sSdEI-XSS+;5$GO8qni4)S-JYmD<AvPq82Xo)BC?-z(~_abGDD^ZSGR1H41M
+z*At7Rk?tpQ$@02l&r*y3!b={XOHL<sydJ+*VjMN<<kF<;HNzc}wSn5(qh_Kp&3tpl
+z`u#p94B08e`g~NX%Z_|jw){|4YlT7A`XS$Tv^Hp2ZkRr0$X=%T_%_&@75(HiQI~9f
+z5wfDM@O^(#{ha;6uzcCqfwA7veZJAk%t3?W_TzhVKIwd)clk7GtfTEuk4O?%8Afyq
+z<mau~ce*QQZPb>(s(MvGuVlnI&LYn(IM(L26IaHCw1(Qks}^Hg%h|4Kn<a$mXM_M=
+zIu|efZfcG+HC$aB_xK_C#=0xLZ&$`%)5%Asv%&9-6FoeY>f#+C$h+RD$awytz8#+*
+zVSniB*p%V1`|mneh~(9~e;pqR;{6L+`F|n47(+8z_*21~904+MPY*yF--Alo_yA9&
+zv-!>5B%O2cA)Cm(I0-BjopW((=-kQVJY30SKG*t3&ZpJc=B6d&=FO8X!MJAZ(zy%c
+zDzHoE0>)J&IGNm)akH>Xk9VV8FH^io1>~eFq+Ku5R)WbzjBBFm{XKpf<C?Hb=hGS2
+zM%DX!yqIzA*u{UTi9WkCt{uB{?!mZr?9#b}aqZZpb1Cim6mPrn0-<n@C*H^7cr!D!
+bIawN=-;Nx$U#>=-qlN$i3h_ID@L$)T>_^xY
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_paints_high/test.toml b/ruffle-tests/tests/swfs/regression/avm1_morph_paints_high/test.toml
+new file mode 100644
+index 00000000..bfece299
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_paints_high/test.toml
+@@ -0,0 +1,4 @@
++num_ticks = 2
++
++[player_options]
++with_renderer = { optional = false, quality = "high" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_paints_low/output.txt b/ruffle-tests/tests/swfs/regression/avm1_morph_paints_low/output.txt
+new file mode 100644
+index 00000000..679d4469
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_paints_low/output.txt
+@@ -0,0 +1 @@
++morphs are there
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_paints_low/test.swf b/ruffle-tests/tests/swfs/regression/avm1_morph_paints_low/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..d11eb495b6a3080fd1170a0d885f069bff38c38a
+GIT binary patch
+literal 1358
+zcmb`{dq`7J90%~<p4aJC)2)*7H6aa*RYnD-`3Nm~EG=rLY0F%$OsCFl4#b;AO+yom
+zXthL*EX>SGX>F2PK`&B!Sy>6v62;1u71o5)xoP(X^^ed$_g=pDa6aevJLldQ<t7&e
+z4?qvxCV=VH0G=!;WOD!jA=Kt(zz;0Y_Qa-t(-}!^?<40IiH%fHskr5)tK%Y9!L#IT
+zxm@8J^&nPxXzt4$BnOayKt3=JA+_{}3|&JA&&44e$dLev2xOsy$}<=0c!AqPl$p(O
+z18)k}Gyw4CH*HW(<IAfpjY%WpB6-cCpa^Jl%fu4<FF%U%Jt+TR;$gMQQovmolqxw;
+zk{7RH6X-610PCU6(%_*~jKh@7@EJvTcFtd>N^H~2y0Tg$?A`;FN|F^rtwBPsp(R;J
+zUaU~?sSdEI-XSS+;5$GO8qni4)S-JYmD<AvPq82Xo)BC?-z(~_abGDD^ZSGR1H41M
+z*At7Rk?tpQ$@02l&r*y3!b={XOHL<sydJ+*VjMN<<kF<;HNzc}wSn5(qh_Kp&3tpl
+z`u#p94B08e`g~NX%Z_|jw){|4YlT7A`XS$Tv^Hp2ZkRr0$X=%T_%_&@75(HiQI~9f
+z5wfDM@O^(#{ha;6uzcCqfwA7veZJAk%t3?W_TzhVKIwd)clk7GtfTEuk4O?%8Afyq
+z<mau~ce*QQZPb>(s(MvGuVlnI&LYn(IM(L26IaHCw1(Qks}^Hg%h|4Kn<a$mXM_M=
+zIu|efZfcG+HC$aB_xK_C#=0xLZ&$`%)5%Asv%&9-6FoeY>f#+C$h+RD$awytz8#+*
+zVSniB*p%V1`|mneh~(9~e;pqR;{6L+`F|n47(+8z_*21~904+MPY*yF--Alo_yA9&
+zv-!>5B%O2cA)Cm(I0-BjopW((=-kQVJY30SKG*t3&ZpJc=B6d&=FO8X!MJAZ(zy%c
+zDzHoE0>)J&IGNm)akH>Xk9VV8FH^io1>~eFq+Ku5R)WbzjBBFm{XKpf<C?Hb=hGS2
+zM%DX!yqIzA*u{UTi9WkCt{uB{?!mZr?9#b}aqZZpb1Cim6mPrn0-<n@C*H^7cr!D!
+bIawN=-;Nx$U#>=-qlN$i3h_ID@L$)T>_^xY
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_paints_low/test.toml b/ruffle-tests/tests/swfs/regression/avm1_morph_paints_low/test.toml
+new file mode 100644
+index 00000000..4ad44e85
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_paints_low/test.toml
+@@ -0,0 +1,4 @@
++num_ticks = 2
++
++[player_options]
++with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_high/output.txt b/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_high/output.txt
+new file mode 100644
+index 00000000..679d4469
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_high/output.txt
+@@ -0,0 +1 @@
++morphs are there
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_high/test.swf b/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_high/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..c30cac699e68c26d29d0d73f18de81ec4efe3fc1
+GIT binary patch
+literal 1363
+zcmYk5eMl2=7{{O6ZM)ermzu5XQkQ8F7F1YPvkjt>k~EhZSHbzmnk{@ujly1bR)1tK
+zMiE+|WrpQ@>wRD-g~6g%L(?LnQY<N}KN3Qy>$!8gUw_<fe16~O`TTy*-L1`W7#uo)
+zeW3LMgw+9<De!1$0FWf9%UFSbC~&p<(py`87ryOT_A4S&T!T;p<1vgB;@>Snq;**O
+z*=%%zC1n?9y45Jmx$!Nz^xnD^XNH%L&9j#ow)Q-8?2j8L8Y$T5{(8#sYyM~L5I0)g
+z3!p3PPI|Te^rPd2c5hS8-rCBC+q%11U7|OAX_~n_H?#dm*21yM&Xf}F3v&^=j1I+|
+z_VGt@8Dtk7b{SF=lnnx3Cn=Z3ntO#meRIm6;gM@?hYBucx3L*v>GO8Je+i&H&b~36
+zn;&|0Pya}3qBo6aUmoax5M5)z#;dUn4X&Pc$ydKmSavhj)&4sM8BmdMP5zbqz)O~t
+z)qDY)&1lTeR$fSG67c|s3o34(Ek9R1hgo#ekBt^!RtvUi+cUtnMwlT+$;A{6Mx3!#
+z!b`MR8&XT_%^2&p)sA5_2NOEj(SK)Ezc1CrbXN9uoEMTVZAq%n6P%5WiyM4YoYEx)
+zo`66B&GUX~l3(6VXnyYS2bx)N^pNk=Q#-a<%Wv%qzdu;pZhQCQ;bz<qLeS%^#$91`
+z6Zct2D1dl;zJ9F)7VGTf29YsQiGyz7?8Xe-*xX1je1iCzd^>%NazmHigf&qVmOTcr
+zgT?gP4M@Xfs=-&GPlU+;M}-ZY11hI+o)c+SGkv8f^9VVw#qqqc<AK4#=2u@<7L-Oh
+zWD^CPp7#oBBfY9+YrL$Ol@$;(MC?BJ;;zaKM0_5_GFQYQM9h^x{vxOalZbc|idAk@
+z#oUE0`Z^E;jV2Ruv3qb-loyl}gsNt)I^_8WwP4DB=BH>@3&M!GMm}<|k%^dx(2O7A
+z#1W<vb4eAN<psqYPRyUstQJHNbM%R!GP7C`Nz9+otnz92vIHK&LE0x$_|z0Z6yX&|
+ze4;1FrxRX<c`?Y%gx6!fJjiDdeqHWQ1^TmucVK?Wk^rAcxF7TCv*8Hu#k}MR<Yy87
+z5%cOqqX{3yd`oj6A4B*!<~_lI#;QE}i2Zx)U&%(}7YkK5jQqmlqP&vW++t^JX`Zv#
+O2?-2%a1Fqw-2Va90(5%-
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_high/test.toml b/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_high/test.toml
+new file mode 100644
+index 00000000..bfece299
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_high/test.toml
+@@ -0,0 +1,4 @@
++num_ticks = 2
++
++[player_options]
++with_renderer = { optional = false, quality = "high" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_low/output.txt b/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_low/output.txt
+new file mode 100644
+index 00000000..679d4469
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_low/output.txt
+@@ -0,0 +1 @@
++morphs are there
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_low/test.swf b/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_low/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..c30cac699e68c26d29d0d73f18de81ec4efe3fc1
+GIT binary patch
+literal 1363
+zcmYk5eMl2=7{{O6ZM)ermzu5XQkQ8F7F1YPvkjt>k~EhZSHbzmnk{@ujly1bR)1tK
+zMiE+|WrpQ@>wRD-g~6g%L(?LnQY<N}KN3Qy>$!8gUw_<fe16~O`TTy*-L1`W7#uo)
+zeW3LMgw+9<De!1$0FWf9%UFSbC~&p<(py`87ryOT_A4S&T!T;p<1vgB;@>Snq;**O
+z*=%%zC1n?9y45Jmx$!Nz^xnD^XNH%L&9j#ow)Q-8?2j8L8Y$T5{(8#sYyM~L5I0)g
+z3!p3PPI|Te^rPd2c5hS8-rCBC+q%11U7|OAX_~n_H?#dm*21yM&Xf}F3v&^=j1I+|
+z_VGt@8Dtk7b{SF=lnnx3Cn=Z3ntO#meRIm6;gM@?hYBucx3L*v>GO8Je+i&H&b~36
+zn;&|0Pya}3qBo6aUmoax5M5)z#;dUn4X&Pc$ydKmSavhj)&4sM8BmdMP5zbqz)O~t
+z)qDY)&1lTeR$fSG67c|s3o34(Ek9R1hgo#ekBt^!RtvUi+cUtnMwlT+$;A{6Mx3!#
+z!b`MR8&XT_%^2&p)sA5_2NOEj(SK)Ezc1CrbXN9uoEMTVZAq%n6P%5WiyM4YoYEx)
+zo`66B&GUX~l3(6VXnyYS2bx)N^pNk=Q#-a<%Wv%qzdu;pZhQCQ;bz<qLeS%^#$91`
+z6Zct2D1dl;zJ9F)7VGTf29YsQiGyz7?8Xe-*xX1je1iCzd^>%NazmHigf&qVmOTcr
+zgT?gP4M@Xfs=-&GPlU+;M}-ZY11hI+o)c+SGkv8f^9VVw#qqqc<AK4#=2u@<7L-Oh
+zWD^CPp7#oBBfY9+YrL$Ol@$;(MC?BJ;;zaKM0_5_GFQYQM9h^x{vxOalZbc|idAk@
+z#oUE0`Z^E;jV2Ruv3qb-loyl}gsNt)I^_8WwP4DB=BH>@3&M!GMm}<|k%^dx(2O7A
+z#1W<vb4eAN<psqYPRyUstQJHNbM%R!GP7C`Nz9+otnz92vIHK&LE0x$_|z0Z6yX&|
+ze4;1FrxRX<c`?Y%gx6!fJjiDdeqHWQ1^TmucVK?Wk^rAcxF7TCv*8Hu#k}MR<Yy87
+z5%cOqqX{3yd`oj6A4B*!<~_lI#;QE}i2Zx)U&%(}7YkK5jQqmlqP&vW++t^JX`Zv#
+O2?-2%a1Fqw-2Va90(5%-
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_low/test.toml b/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_low/test.toml
+new file mode 100644
+index 00000000..4ad44e85
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_shapes_low/test.toml
+@@ -0,0 +1,4 @@
++num_ticks = 2
++
++[player_options]
++with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_ties_high/output.txt b/ruffle-tests/tests/swfs/regression/avm1_morph_ties_high/output.txt
+new file mode 100644
+index 00000000..679d4469
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_ties_high/output.txt
+@@ -0,0 +1 @@
++morphs are there
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_ties_high/test.swf b/ruffle-tests/tests/swfs/regression/avm1_morph_ties_high/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..cef590fc81c73f61e006bb0ff781277d2272b12f
+GIT binary patch
+literal 4268
+zcmZwJYiyHM90u^G?Ygb)?l;=4+qx^;7z*V!SO?=Wl&u$_mtD9Vfh{2rBNsoIK;bn;
+zK}Qg8{o-bf7-bBsO5z7$putPWB8wr$7{CztG9@M&;|J%)eB1SmllOl<bZOpY=a=Wa
+z|DE$}?DVH!$N^qJ%BMi~`+!x4<9Y*tnVFeumNxZ^4$SWjdsZs!_28qHPNgjI46ai%
+ziBE;=hc8YyD!Omb+jJ9YIr;;D(fs>VHw-5cJ2-$WN6I~1OU+gPtVpM>HVU+&q9~T3
+z1cS4J9xUJ;+_DPnOsH&a7l?4Pi3k>pT`K6IPYTwU!NCOsSkOBXT&1u#LaW=lXoj0#
+zQelBhE9Av97+^>W#Sz57i4?Gq_ilGH*qfo9o4RR;aTg^zwo8c=q;Mi85Js?0@AQsl
+zg}oIz=IN#>#;;Oh|4}Jngpm`I0+9;V<tyFg0((33-j*JkVj`!i-+_a$Wi5%n^8xi`
+zTlxp2L@H8~ggpZ1+(xB=b^BWSTnc+9bT!yRQ%r0=ONiksQX&m$oQMiUI@l&pOU+V+
+zy&Sk&xRnyI56DKDh6s@u*>t2Q32U$UPbjk^YXWQc?5JM`_DbMao1gB}Xf+i^?`T6L
+z1QSeLh&>j}U>%<D!et6O5qMPUrx`{+qQY-eS|KsAW|)&gaYTOwJcI?z?HOFW9PDJU
+ztRg@|+^8dj*=&~*7FakD6Nn5jk7s1ra)rGbTwN2ODQ=vnM1xC8WFUhRlLC<m=JniN
+zxdQC9;LiFWO)=I;iT3SMA`_WOLLJ%Y+(u=A`8?AtD-_lrJhm`MQ;dB=iG4?<L>96*
+z5fzARur(c1(@!ewh(G*?hZ3hJ?#EznO<jNLp8D@MUp<M8>3iiwHnRCfIn{H0`26h5
+z=76=jOLdFDj`|1x^3shux31}P^#s?QdC;Uvrmy0}$pLAK9OQ7KS0Hl1*1B7aixd|2
+zkNo4MDTdl9aqfzg$VDzEA_9>Iw$8o7v>5D||L(s&n&SLcO2qC+i9F<SA|?>|VC&uC
+z%*6^j?w_9a(G<fyl$e;368XsI#H2tJfNgLO<~qTYK$&hcO>tp2AxtK_lqf(!lCVc~
+zjdQQN5UkBTQs`9Ji-Fa~%{0ZueUzwoNr^%faw3`}o{Havnrcw4KGWfGHE8i{3!R?5
+zCz6ypQoiQ#?+&0z$v;uliu>xRt(JqtDOIGdH(L&hov9xt?u$4wPty)4vZsq8>wlCZ
+z^VIc{NUwlcH3fkp`+F$TaZ8R^VdY3fKx~?dK#{}SDdPW0j@V%1NK8PAH6?)}M|M(V
+z+s|^O7{wf!6p#{4O`yn2&roE~FLI;=B}qgb;Gww}Z`TwBiuCWM$o|`M#11=0q5@K?
+zsR|UatRsl`;bl2eic*f)^tFlmBR;}qnzlfZ{0$WOdqj?usq4*-u-z#j<(k4kk&=xR
+z`R|$>DMvX+It0X_sSFgUdYT|U!`E`e0S8BV1*Ae#8Yr@$og$X&a-;$k90?0ZrKUDe
+zWQm(1`QOTsN>p+rA|O?o;y{sRFGWhemm^iE;z(3Lsx{StAnwag5XAfL$8w|^)f}<u
+z&n9k@_z2f%$^%8NFQUlVAvsc`t~WQrkC9qUeW1vglOn^za-<fu9O)2}%-0kMiriXC
+zkxLil$b7YmC6n|DNS&raP~`S<id>G$kvi0IBrG8Hni4^g2Tc^Y{+S%9M?FU(0@9$V
+z5fpj2iXvl|<VXV=I1)`DYYbL(x*}=;c=owN2lgIz>^juvcz$o+p+3~6;kf!cU`^uZ
+E|3X$Ip#T5?
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_ties_high/test.toml b/ruffle-tests/tests/swfs/regression/avm1_morph_ties_high/test.toml
+new file mode 100644
+index 00000000..bfece299
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_ties_high/test.toml
+@@ -0,0 +1,4 @@
++num_ticks = 2
++
++[player_options]
++with_renderer = { optional = false, quality = "high" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_ties_low/output.txt b/ruffle-tests/tests/swfs/regression/avm1_morph_ties_low/output.txt
+new file mode 100644
+index 00000000..679d4469
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_ties_low/output.txt
+@@ -0,0 +1 @@
++morphs are there
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_ties_low/test.swf b/ruffle-tests/tests/swfs/regression/avm1_morph_ties_low/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..cef590fc81c73f61e006bb0ff781277d2272b12f
+GIT binary patch
+literal 4268
+zcmZwJYiyHM90u^G?Ygb)?l;=4+qx^;7z*V!SO?=Wl&u$_mtD9Vfh{2rBNsoIK;bn;
+zK}Qg8{o-bf7-bBsO5z7$putPWB8wr$7{CztG9@M&;|J%)eB1SmllOl<bZOpY=a=Wa
+z|DE$}?DVH!$N^qJ%BMi~`+!x4<9Y*tnVFeumNxZ^4$SWjdsZs!_28qHPNgjI46ai%
+ziBE;=hc8YyD!Omb+jJ9YIr;;D(fs>VHw-5cJ2-$WN6I~1OU+gPtVpM>HVU+&q9~T3
+z1cS4J9xUJ;+_DPnOsH&a7l?4Pi3k>pT`K6IPYTwU!NCOsSkOBXT&1u#LaW=lXoj0#
+zQelBhE9Av97+^>W#Sz57i4?Gq_ilGH*qfo9o4RR;aTg^zwo8c=q;Mi85Js?0@AQsl
+zg}oIz=IN#>#;;Oh|4}Jngpm`I0+9;V<tyFg0((33-j*JkVj`!i-+_a$Wi5%n^8xi`
+zTlxp2L@H8~ggpZ1+(xB=b^BWSTnc+9bT!yRQ%r0=ONiksQX&m$oQMiUI@l&pOU+V+
+zy&Sk&xRnyI56DKDh6s@u*>t2Q32U$UPbjk^YXWQc?5JM`_DbMao1gB}Xf+i^?`T6L
+z1QSeLh&>j}U>%<D!et6O5qMPUrx`{+qQY-eS|KsAW|)&gaYTOwJcI?z?HOFW9PDJU
+ztRg@|+^8dj*=&~*7FakD6Nn5jk7s1ra)rGbTwN2ODQ=vnM1xC8WFUhRlLC<m=JniN
+zxdQC9;LiFWO)=I;iT3SMA`_WOLLJ%Y+(u=A`8?AtD-_lrJhm`MQ;dB=iG4?<L>96*
+z5fzARur(c1(@!ewh(G*?hZ3hJ?#EznO<jNLp8D@MUp<M8>3iiwHnRCfIn{H0`26h5
+z=76=jOLdFDj`|1x^3shux31}P^#s?QdC;Uvrmy0}$pLAK9OQ7KS0Hl1*1B7aixd|2
+zkNo4MDTdl9aqfzg$VDzEA_9>Iw$8o7v>5D||L(s&n&SLcO2qC+i9F<SA|?>|VC&uC
+z%*6^j?w_9a(G<fyl$e;368XsI#H2tJfNgLO<~qTYK$&hcO>tp2AxtK_lqf(!lCVc~
+zjdQQN5UkBTQs`9Ji-Fa~%{0ZueUzwoNr^%faw3`}o{Havnrcw4KGWfGHE8i{3!R?5
+zCz6ypQoiQ#?+&0z$v;uliu>xRt(JqtDOIGdH(L&hov9xt?u$4wPty)4vZsq8>wlCZ
+z^VIc{NUwlcH3fkp`+F$TaZ8R^VdY3fKx~?dK#{}SDdPW0j@V%1NK8PAH6?)}M|M(V
+z+s|^O7{wf!6p#{4O`yn2&roE~FLI;=B}qgb;Gww}Z`TwBiuCWM$o|`M#11=0q5@K?
+zsR|UatRsl`;bl2eic*f)^tFlmBR;}qnzlfZ{0$WOdqj?usq4*-u-z#j<(k4kk&=xR
+z`R|$>DMvX+It0X_sSFgUdYT|U!`E`e0S8BV1*Ae#8Yr@$og$X&a-;$k90?0ZrKUDe
+zWQm(1`QOTsN>p+rA|O?o;y{sRFGWhemm^iE;z(3Lsx{StAnwag5XAfL$8w|^)f}<u
+z&n9k@_z2f%$^%8NFQUlVAvsc`t~WQrkC9qUeW1vglOn^za-<fu9O)2}%-0kMiriXC
+zkxLil$b7YmC6n|DNS&raP~`S<id>G$kvi0IBrG8Hni4^g2Tc^Y{+S%9M?FU(0@9$V
+z5fpj2iXvl|<VXV=I1)`DYYbL(x*}=;c=owN2lgIz>^juvcz$o+p+3~6;kf!cU`^uZ
+E|3X$Ip#T5?
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_morph_ties_low/test.toml b/ruffle-tests/tests/swfs/regression/avm1_morph_ties_low/test.toml
+new file mode 100644
+index 00000000..4ad44e85
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_morph_ties_low/test.toml
+@@ -0,0 +1,4 @@
++num_ticks = 2
++
++[player_options]
++with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_child_shapes_high/test.toml b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_high/test.toml
+index e9dafc13..4bbc9e22 100644
+--- a/ruffle-tests/tests/swfs/regression/avm2_child_shapes_high/test.toml
++++ b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_high/test.toml
+@@ -2,9 +2,9 @@ num_ticks = 12
+ 
+ [image_comparisons.output]
+ # Golden: Flash Player 32 (Linux, direct_shot.py). The budget is the distance on 2026-12-25; both
+-# halves are equally far off (morph edges, and at HIGH curves and text). Lower it when they get closer.
++# halves are equally far off (curves and text; at LOW one point of the morph). Lower it when they get closer.
+ tolerance = 2
+-max_outliers = 2406
++max_outliers = 10
+ 
+ [player_options]
+ with_renderer = { optional = false, quality = "high" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_child_shapes_low/test.toml b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_low/test.toml
+index 81aef5f4..86d20053 100644
+--- a/ruffle-tests/tests/swfs/regression/avm2_child_shapes_low/test.toml
++++ b/ruffle-tests/tests/swfs/regression/avm2_child_shapes_low/test.toml
+@@ -2,9 +2,9 @@ num_ticks = 12
+ 
+ [image_comparisons.output]
+ # Golden: Flash Player 32 (Linux, direct_shot.py). The budget is the distance on 2026-12-25; both
+-# halves are equally far off (morph edges, and at HIGH curves and text). Lower it when they get closer.
++# halves are equally far off (curves and text; at LOW one point of the morph). Lower it when they get closer.
+ tolerance = 2
+-max_outliers = 165
++max_outliers = 117
+ 
+ [player_options]
+ with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_morph/test.toml b/ruffle-tests/tests/swfs/regression/avm2_morph/test.toml
+index 03132014..47608fe2 100644
+--- a/ruffle-tests/tests/swfs/regression/avm2_morph/test.toml
++++ b/ruffle-tests/tests/swfs/regression/avm2_morph/test.toml
+@@ -1,6 +1,6 @@
+ num_frames = 1
+ 
+ [image_comparisons.output]
+-# Golden: Flash Player 32 at HIGH (Linux = Windows, 2026-12-25). The budget is that day's distance.
+-tolerance = 2
++# Golden: Flash Player 32 at HIGH (Linux = Windows, 2026-12-25): exact.
++tolerance = 0
+ max_outliers = 0
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_morph_paints_high/output.txt b/ruffle-tests/tests/swfs/regression/avm2_morph_paints_high/output.txt
+new file mode 100644
+index 00000000..679d4469
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_morph_paints_high/output.txt
+@@ -0,0 +1 @@
++morphs are there
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_morph_paints_high/test.swf b/ruffle-tests/tests/swfs/regression/avm2_morph_paints_high/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa38d87b07c5b6941242bf25a07f5f6e64bd45fc
+GIT binary patch
+literal 1706
+zcmb`HeM}Q)7{H(FUGJq|(9#M<0mZ~g0;v_VEnz4iL+3UM&bcxe?pio#7247}E07Rw
+zxHxdpk+?tXh6Y?@3q!^xWEIR%XR^6viq4_pM?!`~!yIgEiyI`j_bA?NasQa?(!2Na
+zd)~gk=Y8(E+vwOD(?tW+0@Vu;(+;qhfJPGq08#jCRFU{9isF#29^Vk)8!6oR2iGk4
+zMla3&W*!vm5;gXp)lMI$?CNmvl}}rjZTPm(v3KQlr$B<JL1Gf5h$3tGD_Q(p6!BUl
+znii*vp+tn_%)5>cKJHYndOgG8?b|YOtKs=>0Cie#fg_r>wugI4r{)aSjy0*-Fr@Qh
+zlj;%w2FV{Q`QI#gi)F$M)QhR*<~Le`MT`oGUn3E)J+se}ey<$M;jx@qi<<E2<RebT
+zIOvZ5>^Zl7cn2JG2*gGy2eX_*|8~7_ywy%i6;MgF6D{I29s!!fiCUaPr+6M7XYW~>
+zE7+g`wH~xkJ8Bs2Fy$s2>9N!mPb6k0=A$*19Md6QIMBIg@xJg1+b6NVwj3@!b93&?
+zmgbpe&T1(=*)e&>{K6{VxtTW9Q`vTQQU30vL-jST$=W(`A6Jv}!~SRX9y!%o&z-to
+zH~7xc)TjA%wXS>P``thPm_Fdo`~EQM+}?IAWBu*MpT?THmhRTCt4scU;=$<5u4Q=+
+z@7?<8bC=IA{e@e0^<q+wdtm1DmAB0$o9d^y)z*&&YQ7pi82^&*z>Om}8sto-X6Fdu
+z!`1H&>B{iVD5&f{+IS+|T-kr@V*6k?L#k)C2CmPped^CpUrwm|#M&*FzY}f^RP4N6
+zQC$^!?^5Vk`km%T4c{-1O3c;-PhPNBU%lUT8uyQWEc0feYx2Q2cP^|qSld1G?IVfQ
+z|0T-(e?_zri{c3Us^Ev54avrl5r82&R-!80z!AEH?n@M8PU0qu@C34$U}R3=(#U*P
+z;cC2-1-^3NADou0OWJy$6t-<!@FK<AhP^V6QoMHTmAOXo+KXouu2sB#?3L&1WN$*K
+z$iRTG;ML3CgwU%<;ReMUlJ@&>ezf8ZVXw?%6z`z4--q*!igz4)@mDHRXOrR`$6lGo
+zD&BGImAP5*j$^OPEwVRh&ud>?!`xCr;NHZ~5{zJ#1{0_`-dV{~Zcn8f)$DRsdH6at
+zA8?kj#%f={@8*^}1MG6%%?4Pyz_o)d<MkC)PR?y*gRGb5V)CTnSr6xT@@06EArdUd
+zpvqZikOFv&{L!@8%d>c8-V<aaB<^4FT%VVBdc16a-s%r{cvh3|3wqexDvzIfndNvY
+zj);qj(}ErmDnw9-P$L2%l?IVIMCuV~Kx8x`V-R7KzWK^Q=(JKh<9(|L9Yx?8rldd$
+z<pSF#%%uBxeD8wI;DQPwjdZF?$uzovByd<Ig;Q{t1%|RQY8yk_7-VCjY>dXnXz{NI
+Z5+jFOhv#RRHIfLQQpV6YpGDUE^>3m6BDw$o
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_morph_paints_high/test.toml b/ruffle-tests/tests/swfs/regression/avm2_morph_paints_high/test.toml
+new file mode 100644
+index 00000000..bfece299
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_morph_paints_high/test.toml
+@@ -0,0 +1,4 @@
++num_ticks = 2
++
++[player_options]
++with_renderer = { optional = false, quality = "high" }
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_morph_paints_low/output.txt b/ruffle-tests/tests/swfs/regression/avm2_morph_paints_low/output.txt
+new file mode 100644
+index 00000000..679d4469
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_morph_paints_low/output.txt
+@@ -0,0 +1 @@
++morphs are there
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_morph_paints_low/test.swf b/ruffle-tests/tests/swfs/regression/avm2_morph_paints_low/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..d146f5d744a8f4fe41b6a4159829ba775bd4684b
+GIT binary patch
+literal 1705
+zcmb`HeM}Q)7{H(FUGJq|(9#M<`4AH)38YrcwuGU83_rF}aL$#%aM!{?tEDZyvwS3k
+z4i^V5IuiGX-OzxGY;(xigsg%Y>P$AbOwl=1{7A@<XqbbIZE=I-_8!H%E$$zaU3&Lk
+ze$U(Y_q@+NcN=V5V?Lq*>VWD6i0J@WOhA)?0)QxdHYrGa6$D{O(|~UX@QxJi{DW%=
+zdPgtK{$?BuT1BewKdYWTPFa=Vz{{VuC9nUs$hK$2b$gHmL4|}QNEHOu^jC`Txgg-R
+zNHi@>mq4iiDOq=I?|<B-T=`n2&C|DK;#T8x-2lq;-a=b6ZSDy7luga)%$=*#a$rc~
+z!6wBc{`I0iR`kD7`X<YS8>tu4DvYnU28tO4623+PV0%`dDdS!RmcwH?vllhv)yYSk
+zjDFA=|Jf#|c6bLIumy<?Vh%<rhyLx_;PEyqEmlAw)=n@9(|81E7AER&4qd`|c$~dw
+ztFB;!3Y1z<L*1xuxYLlAqNm5wmOqi0l~{mQn{o{Y`QZMp-HZ2zms>uG{k8Q_*_oSj
+zU$(Z)v~Xrq*~!kyGsfpvde6<Yqn@hvvx^F9lMXi2I40}rg}q!&?hpH(*>m_*TLX9M
+ze*NIvN7A0=*VZ}ijqh{*{A0#|FaP^PsB3%swaj(5n|>N=KDM-0yS6^%_lXCiGrN-W
+zZJxUg)8{UqU-}D|eDz{dk8@z=^p&@ar5hWjxK-v42Wq|=J`n$+cmIvUHyWi(re^1e
+z;0LST8Pb&Fol#KLeWd9`xTUK9=*5n~aHd$#92H!jUGvnRp}yQu_lY%IE`JxiHBh<p
+zc4f6Y^zNn5(TqDSks7{N5tW#u3Y@%Pt-gBy*lFB9+Oe#gMUKe_-`u&dPG|0L&9{#z
+zQvR1H@BbCidMt_~@T-C!at@^EM@9gK=va{|a05r^61p!jC~*=uS%fE$B?KdJ3YSLW
+zvocrWoh<Mb1OMQ(WL?tU`($w2wgoSez3td5@hI7A#a@Z4WUsYkR_1Ei>%(4YzDDvU
+zgo<?x1Q)zo$(s;*1<70|dqd)WAI^`Ky&>$Cc#P~F6!-gZzFzi@V=w+nMe1yjz2n#`
+z@mSeAj=d5$%HDD8mAFarChdOpi))yhN(kJW_*sG;%;I1GCCA&VSkmpSMK!zZZWmv#
+z<o)(?R$uM)`<&b|yPsXgJ6S(V7dm#Z<-E4iZReb3Ho$s#E+$_bo^^3PJ710`=_0`j
+z4BYm5ofyDl<d25U9-hT3^R56JA#wkT=XpK6-Q{8Z^j4qW#j~mcZ@|Uoxm`Z$C6?o<
+zI3g}8P7PW_C=fv*LWu~36e>h&5UE9^4w2D_j6sB6{N&3Ap;3$7jJK^IG!%hLn3@Wy
+zlmjdqF%$3O@x22!g99pwbkeRUBh%?ZlE7hw7*54u78uIHC@l<aVUUH1vM?$OqsG5t
+aNQ@j#4W6HEREZ*diWx)Gd=}aB*S`T+2O?<z
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm2_morph_paints_low/test.toml b/ruffle-tests/tests/swfs/regression/avm2_morph_paints_low/test.toml
+new file mode 100644
+index 00000000..4ad44e85
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm2_morph_paints_low/test.toml
+@@ -0,0 +1,4 @@
++num_ticks = 2
++
++[player_options]
++with_renderer = { optional = false, quality = "low" }
+diff --git a/ruffle-tests/verify_output.py b/ruffle-tests/verify_output.py
+index 4bc0b9db..61ceb40e 100644
+--- a/ruffle-tests/verify_output.py
++++ b/ruffle-tests/verify_output.py
+@@ -2163,6 +2163,8 @@ CHILD_ARRAY_GUARDS = {
+     "stroke_path_data": _SCAN_GUARD,
+     "glyph_path_index": _SCAN_GUARD,
+     "glyph_path_data": _SCAN_GUARD,
++    "morph_run_data": _SCAN_GUARD,
++    "morph_paint_data": _SCAN_GUARD,
+ }
+ 
+ 
+@@ -2529,10 +2531,12 @@ def generate_child_movie_file(child_swf_name, child_recomp_dir, build_dir, swf_f
+             (r'u32\s+glyph_low_data\s*\[\s*\d+\s*\]\s*\[\s*\d+\s*\]', 'glyph_low_data'),
+             (r'u32\s+glyph_path_index\s*\[\s*\d+\s*\]\s*\[\s*2\s*\]', 'glyph_path_index'),
+             (r'float\s+glyph_path_data\s*\[\s*\d+\s*\]\s*\[\s*3\s*\]', 'glyph_path_data'),
++            (r'u32\s+morph_run_data\s*\[\s*\d+\s*\]\s*\[\s*9\s*\]', 'morph_run_data'),
++            (r's32\s+morph_paint_data\s*\[\s*\d+\s*\]', 'morph_paint_data'),
+         ]
+         # An array with no rows still has one placeholder row, so the row counts
+         # of the run tables come from the generated counters.
+-        for name in ('stroke_run_count', 'fill_run_count', 'glyph_low_count'):
++        for name in ('stroke_run_count', 'fill_run_count', 'glyph_low_count', 'morph_run_count'):
+             m = re.search(rf'u32\s+{name}\s*=\s*(\d+)\s*;', draws_text)
+             if m:
+                 draws_array_counts[name] = int(m.group(1))
+@@ -2675,8 +2679,9 @@ def generate_child_movie_file(child_swf_name, child_recomp_dir, build_dir, swf_f
+     lines.append(f"    .fill_run_count = {_count('fill_run_count')},")
+     lines.append(f"    .glyph_low_data_ptr = (const u32*){_tbl('glyph_low_data')},")
+     lines.append(f"    .glyph_low_count = {_count('glyph_low_count')},")
++    lines.append(f"    .morph_run_count = {_count('morph_run_count')},")
+     for name, guard in CHILD_ARRAY_GUARDS.items():
+-        ctype = "float" if name == "glyph_path_data" else "u32"
++        ctype = {"glyph_path_data": "float", "morph_paint_data": "s32"}.get(name, "u32")
+         lines.append(f"#if {guard}")
+         lines.append(f"    .{name}_ptr = (const {ctype}*){_tbl(name)},")
+         lines.append("#endif")
