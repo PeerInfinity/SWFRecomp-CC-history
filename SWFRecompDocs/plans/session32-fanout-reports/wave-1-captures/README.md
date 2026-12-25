@@ -87,6 +87,7 @@ by 95 to 110 degrees): columns 0 to 3 and 10, 11 wrong, so the second-halving li
 | `localconnection.{lnx,win}`, `localconnection_loader.{lnx,win}` | identical on both (`localconnection`: 3 Windows, 2 clean Linux runs; `_loader`: 1 Windows, 2 Linux); every send without a listener gives `error` |
 | `avm2_loads_avm1_v{9,10}.lnx` | 3 runs each in a private IPC namespace: all equal the goldens |
 | `unload.lnx` | cut after `33 end`; the interval timers of the unloaded children go on |
+| `layer_alpha.high.screen`, `layer_erase.high.screen` | the two `visual/blend_modes` rows at HIGH, from the screen |
 | `gi_probe_v*.lnx` | native instances, one file for each SWF version |
 
 A killed Linux player leaves its LocalConnection names in shared memory, and the next run finds them "already connected". Run these captures with `unshare -Ur --ipc`, which also makes parallel runs safe.

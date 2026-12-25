@@ -52,3 +52,14 @@ Cloud-first: every slot is a cloud session in env "SWFRecomp fan-out", Opus, del
 | w2-input-picks | session_018CoDi3wpqYR3JPQXYzFmTD |
 | w2-global-instances | session_018CoDi3rsSAQvR7VPNkmD4v (base `b2dad8083`) |
 | browser-path-resolvers (local, browser ladder 1) | launched on the maintainer's laptop |
+
+## Wave 3, launched 2026-12-24 by `s32-coordinator-3` (base `2ef4a2be8`)
+
+| slot | cloud session |
+|---|---|
+| w3-avm1-children | session_018CoDi3wfuCdYLfskRG7wfs |
+| w3-avm1-small | session_018CoDi4ju1edAhqH83Kb7Lp |
+| w3-lowq-residues | session_018CoDi6CMWKFb5Rzd3Psoqd |
+| w3-pixel-tail | session_018CoDi89yCCkpKio2gxDr1S |
+| w3-avm2-media | session_018CoDi6FU2wnsuKLXX2efke |
+| w3-speed | session_018CoDi3PG1xrG19UKfa7v91 |

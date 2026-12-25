@@ -110,6 +110,12 @@ Coordinator follow-ups:
 - **Runs:** graphics 51704416806, no-graphics 51704419591, at `2ef4a2be8`.
 - **Mouse replay works** (`--type-after` a line that appears once the window is there): `loadMovieTest` and `ButtonEventsTest` differ from their goldens only in trailing blanks (Linux only: the replay does not run on Windows, so a ruling is needed).
 
+### To do by the coordinator, after w2-filters has landed
+
+- **Painted alpha 0 erases at HIGH too:** `wave-1-captures/after-interim-3/layer_alpha.high.screen.png` shows the same erased letter as LOW. `fs_alpha_mark` / `fs_alpha` in `render_webgpu.c` are compiled for `MSAA_SAMPLES == 1` only;
+  open them for HIGH and add the capture as a `regression/` row.
+- **Oracle requests still open:** items 1 to 7 of `w2-3d-layers-report.md` (item 3 is with w3-lowq-residues), item 1 of `w1-lowq-scenes-report.md`.
+
 ## Flash captures
 
 **Done 2026-12-24, results in `wave-1-captures/README.md`:** 1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 16 (traces only), 21, 22. **Not done:** 4, 13, 14, 15, 16 (picture), 17, 18, 19, 20, and
