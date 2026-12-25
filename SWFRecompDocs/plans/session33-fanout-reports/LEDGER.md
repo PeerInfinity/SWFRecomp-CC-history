@@ -51,6 +51,9 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 44 | w1-clip-masks, second delivery | `d10ed48d9` | six new rows pass | four new pictures pass | - |
 | 45 | w2-loaded-spawn, second delivery | `d9f4da8b2` | new `avm1_loaded_movie_spawn_deep` passes | the same row, new, pass | - |
 | 46 | w2-definefont4, fourth delivery | `8db0a63b1` | four new `avm2_textline_*` rows pass | the four, new, pass; `visual/definefont4` stays red (24 to 21) | - |
+| 47 | w4-scan-gradients | `b0b826f6c` | none | none (speed only: 300 gradient shapes 88.9 to 27.2 M instructions a frame at `HIGH_SCAN=2`) | - |
+
+**Interim #9** (runs 51829416395 graphics, 51829419096 no-graphics) grades landings 39 to 46 on `8db0a63b1`; baselines `d761fece2` / `e1009d825`. Landing 47 came after it.
 
 **Merged by hand:** 42 and 36 both changed `morph_matrix`: neither rule fitted all pictures, "only the place of a bitmap is rounded" does (`0dfb5f230`). 41 and 45 both added a queue field `held`; the second is `wait_load` now.
 
