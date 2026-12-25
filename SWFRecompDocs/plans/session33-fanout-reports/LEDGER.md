@@ -30,6 +30,14 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 23 | w2-clip-tables | `4568598b5` | none | none | none: its 15 headline rows as before, in both modes (the picture row in graphics only) |
 | 24 | coordinator: `targetPath()` wrote into a 17-byte buffer (found by w2-clip-tables' AddressSanitizer run) | `4250a33db` | none | none | none. Fixture `avm1_target_path_long` waits: Flash also resolves `eval("_level0.a.b")` inside a function, which we refuse |
 | 25 | w1-avm2-ops | `dc42ae19b` | none | none | none. Landed for its speed on a real GPU: Seedling 11.8 to 10.3 ms, Robot Wants Kitty 13.3 to 10.5 ms per frame (`gpu-timing-2026-12-25/`). Its price: clang does up to 12 % more work on the generated C |
+| 26 | w1-high-scan-cost, second delivery | `d0c6c6be5` | none | none | none in its 19 rows. The HIGH scan runs in the fragment shader, in bands of rows; real-GPU timing still open |
+| 27 | coordinator: `_levelN` paths inside a function | `905936003` | new `regression/avm1_target_path_long` passes | none | - |
+| 28 | w3-blend-levels, with two rules from its captures: a paint in a layer is `c * (a + 1) >> 8`; AVM1 `draw` with a null matrix returns -4 | `7bd84834b` | new `regression/avm1_draw_blend_modes`: **output_mismatch** (34 lines, a clip as source; for `w3-draw-text`) | new `blend_levels`, `blend_levels_high` (0 off Flash) and `text_curved_mask_high` (tolerance 1, 1,334 allowed) pass | `acid-blend` 43 to 53 outliers, `avm2_layer_group_alpha_high` 474 to 369, `_erase_high` 458 to 408, `blend_modes/{darken,invert}` to 0 |
+| 29 | w3-scaled-window | `abcd77ed4` | two new rows pass | new `lowq_scaled_strokes` and `lowq_scaled_strokes_1_5x` pass (321 and 414 allowed) | `filters/blur_scales_with_screen` 73,025 to 59,171, now Flash's picture within its tolerance; the golden is Ruffle's (Linux evidence only) |
+| 30 | w3-morph-scan | `ce8346f2b` | ten new rows pass | new `avm1_morph_ties_high` passes; `visual/cache_as_bitmap/morph` stays green by a golden swap (Linux = Windows) | `avm1_child_shapes_*` 966 to 492 and 342 to 294, `avm2_child_shapes_*` 484 to 10 and 165 to 117, `avm2_morph` and `morph_test1` to 0. The other nine new pictures are not graded: Flash places the points at ratios 1/3 and 1/2 differently (SECOND asked for) |
+| 31 | w3-xml-enumerable, second delivery | `5c11161ae` | **`avm2/xml_property_is_enumerable` fail to pass**; new `avm2_xml_property_queries` passes | none | - |
+| 32 | w3-xml-enumerable, third delivery | `3b98f0ce9` | new `avm2_xml_default_ns_names` passes | none | - |
+| 33 | w3-fill-paints | `fb8712707` | twelve new rows pass; the four new `*_translucent_bitmap_*`: **output_mismatch** (12 lines each, golden = Flash; SECOND asked for) | **`from_shumway/bitmapbuttons` fail to pass** | `pixelbender_dithering` 27 to 26 |
 
 **Not landed yet:** `w1-avm2-ops` (delivered; no status moves expected). Its open point: clang does up to 12 % more work for the generated code. Time the browser build and the frame on a real GPU before deciding on the inline `add`.
 
@@ -66,6 +74,9 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 - #6: graphics (full, images) 51799063774 and no-graphics (full) 51799083878, both on `97eb01fd0`: landings 21 to 25 (results `a453001bf`, `2cf733865`, merged; baselines `c36662918`, `7ca341f0a`). **Ledger-exact, 0 regressions in either mode.**
   Trace: graphics 5,273 pass / 85 / 76 of 5,434, no-graphics 5,271 / 85 / 78. `avm2_gradient_radial_spread` passes again; new: `avm2_draw_blurred_brush` and `avm2_system_memory_getters` pass, `avm2_gradient_focal_steps` red as predicted. No-graphics has no other new red row than the one upstream added (`avm2/xml_property_is_enumerable`).
   Pictures: no status moved, one new one passes. `edittext_selection` 02 still fails.
+
+- #7: **running**, graphics (full, images) 51812075615 and no-graphics (full) 51812078560, both on `fb8712707`: landings 26 to 33 (baselines `a453001bf` graphics, `2cf733865` no-graphics).
+  Locally the rows `loader_jpegxr` and `loader_jpegxr_alpha` fail (no JPEG XR library on the maintainer's machine); CI has it.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 
