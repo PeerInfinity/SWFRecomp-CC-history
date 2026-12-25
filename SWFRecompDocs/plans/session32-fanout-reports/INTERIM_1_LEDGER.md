@@ -179,6 +179,15 @@ Expected 5,235. The five gains and 32 new rows are as predicted. The losses:
 **FINAL runs:** graphics 51735087421 (`full`, pictures), no-graphics 51735102746 (`full`), at `d69e2afb5`. (51733873693 and 51733884668 at `ed3b45eab` were cancelled: they did not have the second w2-filters delivery.)
 **Expected:** graphics trace **5,237 of 5,397** (5,236 without `empty`); no-graphics 5,235; pictures **712 pass, 70 fail**.
 
+**FINAL result (both merged into master).** Row lists: `final-graphics.json`, `final-no-graphics.json`.
+
+| axis | interim 5 | final | lost |
+|---|---|---|---|
+| trace, graphics | 5,233 of 5,396 | **5,237** of 5,397 (86 rm, 74 mismatch) | none |
+| trace, no-graphics | 5,232 of 5,396 | **5,235** of 5,397 (86, 76) | none |
+| pictures | 707 pass, 75 fail | **711** pass, 71 fail | `acid-blend-2` `output.10` (priced); `regression/avm2_turned_vary_low` (its first budget missed by one channel, 511 against 510; raised after the run) |
+
+
 - **A bug that only the merge had:** master crops filter passes to what `render_webgpu_draw_shape` noted; the HIGH scan returned before that. Both sides call `filter_ext_note_draw` now.
 - **Lead 1 of the w4 report is done** (cached objects cut their alpha as in a layer): `avm1_color` and `bitmapdata_draw_cab_quality` are exact.
 - **Gradient ties:** 19 bits, start to the nearest, step cut (1,612 of 1,612 in the FP32 probe). Open: turned boxes, where AVM1's 18-bit rule is the one that passes `GradientFillTest`.
