@@ -138,7 +138,10 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 - #13: graphics (full, images) 51867332619 and no-graphics (full) 51867335084, both on `a9af2899b`: landings 62 to 64 (results `cb6bb41c1`, `c40aaac6a`; baselines `d8f376f37`, `ee7be363e`). **Ledger-exact, 0 regressions in either mode.** "WASM link-smoke" is green in both. Landing 65 and later are graded with the final run.
   Trace: graphics 5,413 pass / 81 ruffle_matched / 75 output_mismatch of 5,569, no-graphics 5,411 / 81 / 77. `avm1_root_place_after_loaded_movie` passes; all 21 new rows pass.
   Pictures: 865 pass / 41 fail / 9 ignored of 915 (854 / 41 / 9 of 904). The eleven new ones pass, none lost. Farther, as priced: `acid-text`, `acid-chars`, `acid-color-0`, `duplicate_font`, `away3d_advanced_shallow_water_demo`.
-- FINAL: running since 17:49 PT on `ecd4d7731`: 51879825415 (graphics, full, images) and 51879827536 (no-graphics, full), landings 65 to 67. Baselines `cb6bb41c1`, `c40aaac6a`. Pages: 51879829815.
+- FINAL: graphics (full, images) 51879825415 and no-graphics (full) 51879827536, both on `ecd4d7731`: landings 65 to 67 (results `d97cfacaf`, `91e749ca3`; baselines `cb6bb41c1`, `c40aaac6a`). **0 regressions in either mode, and none against s32's final run, traces and pictures.** "WASM link-smoke" is green in both.
+  Trace: graphics 5,421 pass / 81 ruffle_matched / 75 output_mismatch of 5,577, no-graphics 5,419 / 81 / 77. All 8 new rows pass.
+  Pictures: 870 pass / 41 fail / 9 ignored of 920. The five new ones pass.
+- After the final run: `00c980ae7`, the recompiler page's hit tests (`DYNAMIC_HOST` only, not graded). Pages: 51879829815 on `ecd4d7731`, then 51884656981 on `00c980ae7`.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 
