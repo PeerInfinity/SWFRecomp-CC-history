@@ -68,3 +68,24 @@ Graphics `51947942400` (full, images), no-graphics `51947957017` (full), code `a
 **Rows 13 to 16, no-graphics `51937965572` (results `20e16ecb1`): 5,523 pass / 81 / 77 of 5,681.** Against `91e749ca3` 104 new rows, all pass; no other move.
 
 **Rows 13 to 16, graphics `51937963465`: no grade.** Shard 25 lost its runner in the Gnash step (95 minutes, GitHub ended it as failed; the other 29 shards were green). The same Gnash rows run here in graphics: 16 rows, nothing hangs, all with their committed status. The run was cancelled before it could publish results without those rows; the FINAL graphics run grades rows 13 to 17 together.
+
+**FINAL graded (2026-12-26): graphics `51947942400` (results `93837ee87`): 5,525 pass / 81 / 75 of 5,681, pictures 955 / 40. No-graphics `51947957017` (results `0ac21bb58`): 5,523 / 81 / 77.** Against interim 2: 27 new rows, all pass on both axes; no other status moves. Against s33's final: 104 new rows, all pass; `acid-text` from fail to pass in pictures; nothing from pass to fail. State documents: `e1a90caec`. Pages deploy `51948041380` (`a5ba2aa05`).
+
+**Branches deleted at closeout** (all archived here, 0 NEW / 0 CHANGED; every file they add is on master):
+
+-` `81b5e6392 fanout/w1-avm1-names
+-` `507689116 fanout/w1-browser-exact
+-` `0555e5bb5 fanout/w1-button-events
+-` `a0fbc8c59 fanout/w1-curve-steps
+-` `fe0ee0ba2 fanout/w1-font-ramp
+-` `81d0bc22d fanout/w1-mouse-rest
+-` `6e2b52a29 fanout/w1-pixel-small
+-` `68bdef197 fanout/w1-text-ties
+-` `1166d81ff fanout/w2-browser-input
+-` `244c76ea5 fanout/w2-browser-text
+-` `db459b474 fanout/w2-group-alpha
+-` `938f7e83c fanout/w2-text-colour
+-` `9f10f58c0 fanout/w3-mouse-speed
+-` `4a5f68be6 fanout/w3-scene-merge
+-` `9a0c892ec fanout/w3-script-clips
+-` `cb16f101b fanout/w3-text-edges
