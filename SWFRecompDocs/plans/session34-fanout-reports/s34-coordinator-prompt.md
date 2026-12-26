@@ -46,7 +46,7 @@ reopen criterion). Update both at your closeout.
   - Every diagnosis and implementation slot is a cloud session in env "SWFRecomp fan-out" (`env_01QSs9FrDsLyis2RzQXg1UrW`).
   - Launch each with `scripts/fanout_cloud_worker.sh <slug> <prompt>`; it delivers ONLY on `fanout/<slug>`.
   - You stay local for merges, CI, results accounting and the oracles.
-- **Size:** smaller this time: at most 20 cloud slots in at most 3 waves (the maintainer, 2026-12-26; see "Board").
+- **Size:** smaller this time (the maintainer, 2026-12-26): at most 20 cloud slots in at most 3 waves, a limit set by the brief writer (see "Board").
 - **Interim grading runs are graphics-only; the FINAL run adds the no-graphics leg**, plus any interim that lands
   no-graphics-only code (`swf_core.c`, `tag_stubs.c`, `#ifdef NO_GRAPHICS` arms; CLAUDE.md).
 - **One heavy local build at a time** (memory `one-heavy-build-shared-lock`): `flock /tmp/swfrecomp-cpu.lock`, `-j4` /
