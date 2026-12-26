@@ -32,5 +32,6 @@ Baseline: graphics and pictures `51879825415`, no-graphics `51879827536`, both a
 | 13 | w3-script-clips | session_018CoDi4xJe4E82XSqQyhSf5 |
 | 14 | w3-text-edges | session_018CoDi6uNLBJDHpv4bFvSRp |
 | 15 | w3-mouse-speed | session_018CoDi5iYRtBT9d15bQNz7Z |
+| 16 | w3-scene-merge | session_018CoDi4yY4EmSKFaZuRWUji (00:47) |
 
-15 of 20 slots, 3 of 3 waves.
+16 of 20 slots, 3 of 3 waves.
