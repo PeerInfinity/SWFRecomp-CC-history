@@ -1,0 +1,11 @@
+**"Advanced" text in "pixel" and "subpixel" fields: where a glyph switches to the next pixel, and from which version the half pixel counts (IMPLEMENTATION, pixels).**
+
+`w7-align-zones` (session 33, its report is your start) reads alignment zones and leaves near ties: a few glyphs of a "pixel" field stand 1 px off because an edge lies within .09 px of a tie, and .04 px is only the best bias found, not an explanation. The captures it asked for exist now: `session34-fanout-reports/pre-launch-oracles/text_ties/` (its README first).
+
+1. **Fit the exact switch.** `ties_<pair>_<version>/flash.png`: "Tl", "gf", "RS", Noto Sans, 14 sizes "pixel" and 6 "subpixel", the field at every twip of a pixel (20 columns); `make_probes.py` beside them says where each stands. Read off per glyph and size the column in which it moves, and derive the arithmetic (units, order of rounding, what the first glyph hands on to the second). Fit on two pairs and hold the third out. Then `acid-text-4` (four glyphs 1 px off), `acid-text`, `acid-chars`, `acid-text-6`, `acid-text-x`, `acid-text-escape` against their Flash captures.
+2. **The version.** Session 33 wrote that text in movies of version 12 or less stands half a pixel further right and up. The captures say otherwise: AVM1 at 10, 11, 12, 13 and AVM2 give byte-equal pictures; 8 differs from them; 9 differs from both by little (26,451 and 27,090 channels against 180,000). Find what changes at 9 and what at 10, and check it against `lowq_static_text` (a movie of version 8) and the zone fixtures of version 8.
+3. **Fonts with the same outlines share zones:** `same_1` to `same_5` there (AVM1 v8 and AVM2). The font USED first decides for both, whatever the order of definition; the second font's text still differs from the first's by 168 to 336 channels, which may be a near tie or something handed on. Implement it. How Flash decides that two fonts are "the same" is open: glyph count, name, outlines? Ask for a capture if the rule needs it.
+4. The two `_static` zone fixtures' last two columns should then come right.
+
+Fixtures: the captures become `regression/` rows (one or two movies per rule, not all). Lower the limits that your work earns.
+Files: `font_zones.hpp`, the `lqa_*` functions, `tag.c` text, `avm2_text.c`. Sibling: `w1-font-ramp` works on the RAMP (levels), you on the PLACE.

@@ -3,7 +3,7 @@
 (needs the mirrors of avm2 and fonts). One movie per glyph pair and movie version, 1000 x 1000, HIGH, black on white.
 Columns: the field stands at x = 10 + 49 i + i / 20 px, i = 0 .. 19 (every twip of a px). Rows: first gridFitType "pixel"
 at the sizes SZ, then "subpixel" at SUB. Font: Noto Sans of avm2/edittext_font_size with its own zones ("nz").
-ties_<pair>_as3: AVM2, version of movie2(); ties_<pair>_v8, _v12, _v13: AVM1 of that SWF version.
+ties_<pair>_as3: AVM2, version of movie2(); ties_<pair>_v8 .. _v13: AVM1 of that SWF version.
 same_<n>: fonts with the same outlines, "Hagfox" 12 and 17 px, "pixel": which font's zones count.
   1 nz only, 2 ne (zones emptied) only, 3 nz defined and used first then ne, 4 ne first then nz, 5 defined nz, ne but ne used first."""
 import sys
@@ -33,7 +33,7 @@ def avm1v(name, v, fields, order=None):
 for t in ('Tl', 'gf', 'RS'):
     fs = list(ties(t))
     avm2('ties_%s_as3' % t, fs)
-    for v in (8, 12, 13):
+    for v in (8, 9, 10, 11, 12, 13):
         avm1v('ties_%s_v%d' % (t, v), v, fs)
 
 
