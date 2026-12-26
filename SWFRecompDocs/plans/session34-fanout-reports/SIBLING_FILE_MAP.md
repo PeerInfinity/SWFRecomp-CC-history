@@ -29,3 +29,4 @@
 | w3-script-clips | `tag.c` `render_display_list`, the pass for attached clips, `draw_holder_group`; button records in `avm2_display.c` |
 | w3-text-edges | clipping of fields and static text in `action.c`, `avm2_text.c`, `tag.c`; taken ids in the recompiler |
 | w3-mouse-speed | the pick: `ng_update_button_states*`, `actionMousePick`, `ng_roll_pick_*`, `clip_mouse_events` (`tag.c`, `action.c`) |
+| w3-scene-merge | the scene part of `render_webgpu.c` (`scn_*`), `cm_choose` in `tag.c`, `swf.h` |

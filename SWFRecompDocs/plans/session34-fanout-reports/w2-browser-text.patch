@@ -1,0 +1,1678 @@
+diff --git a/SWFModernRuntime/include/libswf/swf.h b/SWFModernRuntime/include/libswf/swf.h
+index bd06f5a7..0fae8276 100644
+--- a/SWFModernRuntime/include/libswf/swf.h
++++ b/SWFModernRuntime/include/libswf/swf.h
+@@ -395,6 +395,10 @@ typedef struct DisplayObject
+ 	// with cm_live.
+ 	u8 cm_folded;
+ 	u32 cm_plain_cxform_id;
++	// EXACT_BLEND == 2: 1 when either way is possible, a filter pass or the fold (whose
++	// cxform is kept here); tag.c cm_choose picks one each frame. Cleared with cm_live.
++	u8 cm_choice;
++	u32 cm_fold_cxform_id;
+ 
+ 	// s28 w2-occupied-depth: SWF <= 5 keep-both rule. Flash 5-era players keep a
+ 	// PlaceObject (Move=0) whose depth is already occupied: the newcomer is
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index e37d600e..028aa9b0 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -12489,6 +12489,38 @@ static void rerender_attached_clip(SWFAppContext* app_context, MovieClip* mc)
+ }
+ #endif
+ 
++#if EXACT_BLEND == 2 && !defined(NO_GRAPHICS)
++// A colour matrix that cm_unfold runs as a filter pass costs a layer, so in a real-time build
++// a frame gets a few (as exact_layer_room() in render_webgpu.c): the first of the list and the
++// clips in it. The others are folded, as without exact blending. Decided once a frame,
++// before anything is composed. The lists of clips attached by script are not gone over.
++#define CM_LAYERS_MAX 16
++static int cm_choice_made;   // 0: no matrix was ever unfolded
++static void cm_choose(DisplayObject* list, size_t max, int* room)
++{
++	for (size_t i = 1; list != NULL && i <= max; i++)
++	{
++		DisplayObject* obj = &list[i];
++		if (obj->char_id == 0) continue;
++		if (obj->cm_choice && (obj->cm_live || obj->cm_folded))   // neither: a script set other filters
++		{
++			const int live = (*room)-- > 0;
++			const u32 from = obj->cm_live ? obj->cm_plain_cxform_id : obj->cm_fold_cxform_id;
++			if (live != obj->cm_live && obj->cxform_id == from)
++			{
++				obj->cm_live = (u8) live;
++				obj->cm_folded = (u8) !live;
++				obj->cxform_id = live ? obj->cm_plain_cxform_id : obj->cm_fold_cxform_id;
++			}
++		}
++		if (dictionary[obj->char_id].type == CHAR_TYPE_SPRITE) cm_choose(obj->sprite_display_list, obj->sprite_max_depth, room);
++	}
++}
++#define CM_CHOOSE() do { int room_ = CM_LAYERS_MAX; if (cm_choice_made) cm_choose(display_list, max_depth, &room_); } while (0)
++#else
++#define CM_CHOOSE() ((void) 0)
++#endif
++
+ // Re-render current display list state (for headless per-tick image capture).
+ // Only does the rendering pass — no frame script processing, no sprite init, etc.
+ #ifdef OFFSCREEN_RENDER
+@@ -12516,6 +12548,7 @@ void tagRerenderFrame(SWFAppContext* app_context)
+ 		g_next_dynamic_cxform_slot = orig_cxform_count;
+ 		g_cxform_slot_capacity = context->cxform_slot_count;
+ 		cxform_overrides_reset();
++		CM_CHOOSE();
+ 	}
+ 
+ 	// Runtime transform updates (AS _x/_y/_xscale/_rotation changes).
+@@ -13771,6 +13804,7 @@ void tagShowFrame(SWFAppContext* app_context)
+ 		g_next_dynamic_cxform_slot = orig_cxform_count;
+ 		g_cxform_slot_capacity = context->cxform_slot_count;
+ 		cxform_overrides_reset();
++		CM_CHOOSE();
+ 	}
+ 
+ 	{
+@@ -16845,6 +16879,7 @@ void tagPlaceObject2(SWFAppContext* app_context, size_t depth, size_t char_id, u
+ 	display_list[depth].filter_chain = NULL;
+ 	display_list[depth].cm_live = 0;
+ 	display_list[depth].cm_folded = 0;
++	display_list[depth].cm_choice = 0;
+ 	display_list[depth].depth_swapped = 0;
+ 	display_list[depth].attach_registration = 0;
+ 	// Restore persistent button state if the same character is being re-placed
+@@ -17426,6 +17461,7 @@ void tagPlaceObject2Ratio(SWFAppContext* app_context, size_t depth, size_t char_
+ 	display_list[depth].filter_chain = NULL;
+ 	display_list[depth].cm_live = 0;
+ 	display_list[depth].cm_folded = 0;
++	display_list[depth].cm_choice = 0;
+ 	display_list[depth].depth_swapped = 0;
+ 	display_list[depth].attach_registration = 0;
+ 	// Restore persistent button state if the same character is being re-placed
+@@ -20184,6 +20220,11 @@ static void cm_unfold(DisplayObject* obj, int own_cxform)
+ 	if (!exact_blend_on()) return;
+ 	const int t = dictionary[obj->char_id].type;
+ 	if (own_cxform && t != CHAR_TYPE_SHAPE && t != CHAR_TYPE_MORPH_SHAPE) return;
++#if EXACT_BLEND == 2
++	obj->cm_choice = 1;
++	obj->cm_fold_cxform_id = obj->cxform_id;
++	cm_choice_made = 1;
++#endif
+ 	obj->cxform_id = obj->cm_plain_cxform_id;
+ 	obj->cm_folded = 0;
+ 	obj->cm_live = 1;
+diff --git a/SWFModernRuntime/src/rendering/render_webgpu.c b/SWFModernRuntime/src/rendering/render_webgpu.c
+index cc3e8418..14323038 100644
+--- a/SWFModernRuntime/src/rendering/render_webgpu.c
++++ b/SWFModernRuntime/src/rendering/render_webgpu.c
+@@ -103,14 +103,15 @@ EM_JS(void, swf_render_stats, (double wb_calls, double wb_bytes, double draws, d
+ });
+ #elif defined(RENDER_COUNTERS)
+ // -DRENDER_COUNTERS (native measurement builds only, SWFRECOMP_EXTRA_DEFINES): one stderr
+-// line per frame with what the renderer handed to WebGPU, and the bytes per buffer.
++// line per frame with what the renderer handed to WebGPU, and the bytes per buffer. kept,
++// scan = shapes and texts found in hqs_kept, and scanned; near = kept, but from another place.
+ // RENDER_NULL=1 in the environment picks Dawn's null backend (no rasteriser), so that
+ // callgrind sees the CPU work of the renderer and of Dawn's front end only. Its counts
+ // start after frame RENDER_CG_FROM (default 4): SWFRECOMP_EXTRA_DEFINES also needs -DRENDER_CALLGRIND.
+ #ifdef RENDER_CALLGRIND
+ #include <valgrind/callgrind.h>
+ #endif
+-enum { RC_WB, RC_WB_BYTES, RC_WT, RC_WT_BYTES, RC_DRAW, RC_VERTS, RC_PIPE, RC_BIND, RC_VBUF, RC_PASS, RC_COPY, RC_COPY_PX, RC_NEW_BG, RC_N };
++enum { RC_WB, RC_WB_BYTES, RC_WT, RC_WT_BYTES, RC_DRAW, RC_VERTS, RC_PIPE, RC_BIND, RC_VBUF, RC_PASS, RC_COPY, RC_COPY_PX, RC_NEW_BG, RC_KEPT, RC_SCAN, RC_NEAR, RC_N };
+ static unsigned long g_rc[RC_N];
+ static struct { WGPUBuffer buf; const char* label; unsigned long calls, bytes; } g_rc_buf[24];
+ static void rc_buffer(WGPUBuffer buf, const char* label, size_t bytes)
+@@ -123,7 +124,7 @@ static void rc_buffer(WGPUBuffer buf, const char* label, size_t bytes)
+ static void rc_flush(void)
+ {
+ 	static int frame = 0;
+-	static const char* const name[RC_N] = { "wb", "wbB", "wt", "wtB", "draw", "verts", "pipe", "bind", "vbuf", "pass", "copy", "copyPx", "newbg" };
++	static const char* const name[RC_N] = { "wb", "wbB", "wt", "wtB", "draw", "verts", "pipe", "bind", "vbuf", "pass", "copy", "copyPx", "newbg", "kept", "scan", "near" };
+ 	fprintf(stderr, "RC %d", frame++);
+ 	for (int i = 0; i < RC_N; i++) fprintf(stderr, " %s=%lu", name[i], g_rc[i]);
+ 	for (int i = 0; i < 24; i++)
+@@ -4546,6 +4547,8 @@ static int fill_premul_bind(WebGPURenderContext* ctx, const u32* v, size_t n)
+ static int turned_layer_open(void);
+ static int g_backdrop_due = 0;   // render_webgpu_capture_backdrop
+ static int g_exact_layers = 0;   // in this frame: see exact_layer_room
++static u32 hqs_clock = 0;        // frames
++static u32 hqs_new[2];   // pictures that were not there: in the last frame, in this one so far
+ #if OVER_ON
+ static WGPUTextureView g_pass_view, g_pass_msaa, g_pass_ds;
+ static int g_nested_filter_level;
+@@ -5646,6 +5649,10 @@ void render_webgpu_open_pass(WebGPURenderContext* ctx)
+ 	ctx->render_pass = wgpuCommandEncoderBeginRenderPass(ctx->encoder, &rp_desc);
+ 	g_over_kind = 1;
+ 	g_exact_layers = 0;
++#if MSAA_SAMPLES != 1
++	hqs_clock++;
++	hqs_new[0] = hqs_new[1]; hqs_new[1] = 0;
++#endif
+ #if OVER_ON
+ 	g_over.copies = 0;
+ #endif
+@@ -6853,6 +6860,19 @@ static void lqs_bent_fixed(double x0, double y0, double cx, double cy, double ex
+ // strokes of regression/avm2_stroke_curve_scale_s1s4 (HIGH; 256 is not halved, 264
+ // is), all exact with it. Held out: avm2_stroke_curve_scale_s16_* and
+ // visual/simple_shapes/strokes/scale.
++static int lqs_curves[4] = { INT_MAX, INT_MAX, INT_MIN, INT_MIN };   // the box of the curves stepped in float (hqs_find_at)
++static inline void lqs_note_curve(double x0, double y0, double cx, double ex, double ey)
++{
++	// The missing second-order term and up to two steps too many take it past its points.
++	const int slack = 2 + (int) ((fabs(x0 - 2.0 * cx + ex) + 4.0 * fabs(ex - cx)) / (2.0 * (ey - y0)));
++	const int l = (int) fmin(x0, fmin(cx, ex)) - slack, g = (int) fmax(x0, fmax(cx, ex)) + slack;
++	if (l < lqs_curves[0]) lqs_curves[0] = l;
++	if (g > lqs_curves[2]) lqs_curves[2] = g;
++	if (y0 - 2 < lqs_curves[1]) lqs_curves[1] = (int) y0 - 2;
++	if (ey + 4 > lqs_curves[3]) lqs_curves[3] = (int) ey + 4;
++}
++static void lqs_curves_none(void) { lqs_curves[0] = lqs_curves[1] = INT_MAX; lqs_curves[2] = lqs_curves[3] = INT_MIN; }
++static int lqs_at[2] = { 0, 0 };   // where the scan's origin is on the stage: lqs_bent's floats are the stage's
+ static void lqs_bent(double x0, double y0, double cx, double cy, double ex, double ey, int w)
+ {
+ 	if (fabs(ex - x0) > 256.0 || ey - y0 > 256.0)
+@@ -6865,8 +6885,9 @@ static void lqs_bent(double x0, double y0, double cx, double cy, double ex, doub
+ 		return;
+ 	}
+ 	if (lqs_fixed()) { lqs_bent_fixed(x0, y0, cx, cy, ex, ey, w); return; }
++	lqs_note_curve(x0, y0, cx, ex, ey);
+ 	const int end = (int) ceil(ey < lqs_y1 ? ey : (double) lqs_y1);
+-	const float X0 = (float) x0, Y0 = (float) y0;
++	const float X0 = (float) (x0 + lqs_at[0]), Y0 = (float) (y0 + lqs_at[1]);
+ 	const float ax = (float) (cx - x0), ay = (float) (cy - y0);
+ 	const float bx = (float) (ex - x0), by = (float) (ey - y0);
+ 	const float dt = 1.0f / (2.0f * by);
+@@ -6877,7 +6898,7 @@ static void lqs_bent(double x0, double y0, double cx, double cy, double ex, doub
+ 	const int n = (int) (2.0 * (ey - y0)) + 2;
+ 	for (int r = (int) ceil(y0); r < end; r++)
+ 	{
+-		const float y = (float) r;
++		const float y = (float) (r + lqs_at[1]);
+ 		if (yb < y)
+ 		{
+ 			xa = xb; ya = yb;
+@@ -6891,7 +6912,7 @@ static void lqs_bent(double x0, double y0, double cx, double cy, double ex, doub
+ 		if (r < lqs_y0) continue;
+ 		const int entry = y > Y0 && lqs_strip_row(r);
+ 		const float x = lqs_high ? xb : entry && yb > Y0 ? X0 + (xb - X0) * ((y - Y0) / (yb - Y0)) : xa + sl * (y - ya);
+-		lqs_add(r, x, w);
++		lqs_add(r, (double) x - lqs_at[0], w);
+ 	}
+ }
+ 
+@@ -8522,6 +8543,7 @@ static int draw_scan_on(void)
+ 
+ static void lowq_draw_begin(const double w[6], int W, int H, double k[7], double* scale)
+ {
++	lqs_at[0] = lqs_at[1] = 0;
+ 	k[0] = w[0] / 20.0; k[1] = w[2] / 20.0; k[2] = w[4] / 20.0;
+ 	k[3] = w[1] / 20.0; k[4] = w[3] / 20.0; k[5] = w[5] / 20.0;
+ 	k[6] = 1.0;
+@@ -8792,8 +8814,12 @@ int render_webgpu_draw_scan_glyphs(const float (*path)[3], u32 n, const double w
+ // SWF_HIGH_SCAN then picks 0 = off, 1 = on, 2 = on, for speed.
+ // The vertices of a shape are kept while nothing about it changes (hqs_kept).
+ // At 2 a shape is scanned in a frame of its own, a whole number of px from the
+-// stage's, so its vertices also survive a move by whole px. That loses one
+-// detail of lqs_bent: the float ties at absolute positions.
++// stage's, so its vertices also survive a move. The picture is that of 1: the scan
++// takes the object's translation only as a whole number of quarter px (lqs_pt), and
++// ties to even fall alike 4 quarters apart. Two things do depend on the place:
++// - "advanced" glyphs round to whole px, ties to even: hqs_glyph_run places them on
++//   the stage, and an odd frame has a key of its own (hqt_phase_key);
++// - curves under a root of version 13 or more are stepped in float (hqs_find_at).
+ // ---------------------------------------------------------------------------
+ // The spans of an item: those of sub-row y0 + r are hqs_sub[a .. b) with
+ // {a, b} = hqs_row[at + r].
+@@ -8819,6 +8845,7 @@ static int hqs_on(void)
+ 
+ static u32 hqs_layer;      // style bit 31 of the rects: the target is a layer
+ static int hqs_frame[2];   // mode 2: the frame of the shape in hand, px; at a draw that of what is drawn (scn_*)
++static int hqs_phase[2];   // mode 2: where its origin then is, quarter px, 0 to 3
+ 
+ static void* hqs_grow(void* p, size_t* cap, size_t need, size_t size)
+ {
+@@ -9499,9 +9526,9 @@ static int scn_cached = 0;             // an AVM2 or AVM1 cacheAsBitmap group is
+ static void scn_cache_open(void);
+ static void scn_merge(void);
+ static void scn_break(WebGPURenderContext* ctx, int first);
+-static struct { const u32* rec; size_t n; int set; } scn_next;   // render_webgpu_draw_shape's draw is a scanned one
+-static void scn_before(WebGPURenderContext* ctx, const u32* rec, size_t rn, u32 transform_id, u32 cxform_id);
+-static void scn_after(WebGPURenderContext* ctx, const u32* rec, size_t rn, size_t offset, size_t n, u32 transform_id, u32 cxform_id);
++static struct { const u32* rec; size_t n; int set; uint64_t id[2]; } scn_next;   // render_webgpu_draw_shape's draw is a scanned one
++static void scn_before(WebGPURenderContext* ctx, const u32* rec, size_t rn, const uint64_t id[2], u32 transform_id, u32 cxform_id);
++static void scn_after(WebGPURenderContext* ctx, size_t offset, size_t n, u32 transform_id);
+ #else
+ #define SCN_RECORD NULL
+ #define SCN_RECORD_SIZE 0
+@@ -9533,17 +9560,19 @@ static int hqs_affine(const WebGPURenderContext* ctx, u32 transform_id, double k
+ 	if (!stroke_device_affine(ctx, transform_id, kd, scale) || lowq_scan_divided(transform_id)) return 0;
+ 	if (!(fabs(kd[0] * kd[4] - kd[1] * kd[3]) > 1e-12)) return 0;
+ 	hqs_frame[0] = hqs_frame[1] = 0;
++	hqs_phase[0] = hqs_phase[1] = 0;
++	lqs_stage_o[0] = 2.0 * (double) ctx->width * (1.0 + (double) hairline_stage[12]);
++	lqs_stage_o[1] = 2.0 * (double) ctx->height * (1.0 - (double) hairline_stage[13]);
+ 	if (hqs_on() == 2 && fabs(kd[2]) < 1.0e6 && fabs(kd[5]) < 1.0e6)
+-	{
+-		kd[2] = floor(kd[2] * 1024.0 + 0.5) / 1024.0;
+-		kd[5] = floor(kd[5] * 1024.0 + 0.5) / 1024.0;
+-		kd[2] -= hqs_frame[0] = (int) floor(kd[2]);
+-		kd[5] -= hqs_frame[1] = (int) floor(kd[5]);
+-	}
++		for (int c = 0; c < 2; c++)
++		{
++			const int q = (int) lqs_rhe(4.0 * kd[2 + 3 * c] - lqs_stage_o[c]);   // as lqs_pt rounds it
++			hqs_frame[c] = q >> 2;
++			hqs_phase[c] = q & 3;
++			kd[2 + 3 * c] -= hqs_frame[c];
++		}
+ 	for (int i = 0; i < 6; i++) k[i] = 4.0 * kd[i];
+ 	k[6] = kd[6];
+-	lqs_stage_o[0] = 2.0 * (double) ctx->width * (1.0 + (double) hairline_stage[12]);
+-	lqs_stage_o[1] = 2.0 * (double) ctx->height * (1.0 - (double) hairline_stage[13]);
+ 	return 1;
+ }
+ 
+@@ -9555,6 +9584,7 @@ static void hqs_begin(const WebGPURenderContext* ctx)
+ 	lqs_y0 = -4 * (int) ctx->height; lqs_y1 = 8 * (int) ctx->height;
+ 	lqs_high = 1;
+ 	lqs_strip = 0;
++	lqs_at[0] = 4 * hqs_frame[0]; lqs_at[1] = 4 * hqs_frame[1];
+ 	if (hqs_on() == 2)
+ 	{
+ 		lqs_x0 = lqs_y0 = -16384; lqs_x1 = lqs_y1 = 16384;
+@@ -9563,8 +9593,10 @@ static void hqs_begin(const WebGPURenderContext* ctx)
+ 
+ // --- Cache of scanned shapes, by a hash of all that goes into the vertices.
+ // n vertices, rn words of band data (each 16 bytes), sn u32 for the scene (scn_record); bad = not scannable
+-typedef struct { uint64_t key[2]; u32* v; size_t n, rn, sn; u8 bad; } HqsKept;
+-#define HQS_KEPT_SLOTS 4096
++// curves: the box of what lqs_bent stepped in float, tag: where on the stage it was (hqs_find_at);
++// soup = holds triangles that the stroke pass has placed: right for this translation only
++typedef struct { uint64_t key[2]; u32* v; size_t n, rn, sn; int curves[4]; uint64_t tag; u32 made, used; u8 bad, soup; } HqsKept;
++#define HQS_KEPT_SLOTS 4096        // see hqs_slot
+ #define HQS_KEPT_MAX (48u << 20)   // bytes; then the cache starts again
+ static HqsKept* hqs_kept = NULL;   // made with the first shape: 160 KB in the browser, which "fast" never needs
+ static size_t hqs_kept_bytes = 0;
+@@ -9607,15 +9639,109 @@ static void hqs_hash_place(uint64_t h[2], const double kd[7], u32 transform_id,
+ #endif
+ }
+ 
++// The key of a shape: of its translation only the phase counts (hqs_affine).
++static void hqs_hash_shape(uint64_t h[2], const double kd[7], u32 transform_id, u32 cxform_id, const WebGPURenderContext* ctx)
++{
++	double q[7];
++	memcpy(q, kd, sizeof(q));
++	if (hqs_on() == 2) { q[2] = hqs_phase[0]; q[5] = hqs_phase[1]; }
++	hqs_hash_place(h, q, transform_id, cxform_id, ctx);
++}
++
++#ifdef RENDER_COUNTERS
++#define HQS_COUNT(e, near) (g_rc[(e) != NULL ? RC_KEPT : RC_SCAN]++, g_rc[RC_NEAR] += (near))
++#else
++#define HQS_COUNT(e, near) ((void) 0)
++#endif
++// A key has two places, so that two shapes of one frame do not drive each other out.
++static HqsKept* hqs_slot(const uint64_t h[2])
++{
++	return &hqs_kept[((h[0] ^ h[1]) * 0x9E3779B97F4A7C15ull) >> 52];
++}
+ static HqsKept* hqs_find(const uint64_t h[2])
+ {
+ 	if (hqs_kept == NULL) return NULL;
+-	HqsKept* e = &hqs_kept[(h[0] ^ h[1]) & (HQS_KEPT_SLOTS - 1)];
+-	return e->key[0] == h[0] && e->key[1] == h[1] ? e : NULL;
++	HqsKept* e = hqs_slot(h);
++	if (e->key[0] != h[0] || e->key[1] != h[1]) e = hqs_kept + ((e - hqs_kept) ^ 1);
++	if (e->key[0] != h[0] || e->key[1] != h[1]) return NULL;
++	e->used = hqs_clock;
++	return e;
++}
++
++// Under a root of version 13 or more lqs_bent adds up its steps in float on the stage, so its ties
++// depend on the place. But a sum of floats is the same 4 n quarter px further while it stays between
++// the same two powers of two: there the grid of the floats is the same, and the step is a multiple of it.
++// So the place of a picture is, for x and for y, the power of two its curves lie above, or, where they
++// lie across one, the frame itself.
++static uint64_t hqs_place_tag(const int curves[4], const int frame[2])
++{
++	uint64_t tag = 1;
++	if (curves[0] > curves[2]) return tag;
++	for (int c = 0; c < 2; c++)
++	{
++		const s64 lo = (s64) curves[c] + 4 * (s64) frame[c], hi = (s64) curves[2 + c] + 4 * (s64) frame[c];
++		const s64 a = lo > 0 ? lo : -hi, b = lo > 0 ? hi : -lo;
++		int p = 0;
++		while (a >> p > 1) p++;
++		tag = tag * 0x100000001B3ull + (a > 0 && b >> p <= 1 ? (uint64_t) p : 64u + (uint64_t) (u32) frame[c]);
++	}
++	return tag;
+ }
+ 
+-// Keeps hqs_v and hqs_r (n = 0: only the verdict).
+-static void hqs_keep(const uint64_t h[2], size_t n, int bad)
++static uint64_t hqs_soup_tag(const double kd[7])
++{
++	uint64_t t[2] = { 1, 2 };
++	const double q[2] = { floor(kd[2] * 1024.0 + 0.5), floor(kd[5] * 1024.0 + 0.5) };
++	hqs_hash(t, q, sizeof(q));
++	return t[0];
++}
++
++// 1 = this picture was asked for three frames ago or before; else it is noted.
++static int hqs_seen(uint64_t key)
++{
++	static struct { uint64_t key; u32 clock; } seen[1024];
++	const size_t i = (key ^ key >> 32) & 1023;
++	if (seen[i].key == key) return hqs_clock - seen[i].clock >= 3;
++	seen[i].key = key; seen[i].clock = hqs_clock;
++	return 0;
++}
++
++// What names the picture that e holds; e = NULL: nothing does.
++static void hqs_id(uint64_t id[2], const HqsKept* e)
++{
++	static uint64_t no = 0;
++	id[0] = e != NULL ? e->key[0] : ++no;
++	id[1] = e != NULL ? e->key[1] ^ e->tag : 0;
++}
++
++#define HQS_NEW_FEW 16
++
++// hqs_find for something drawn in `frame`; h becomes the key to keep it under. Where the picture depends
++// on the place and that place is new, the one from another place does for three frames if there is much
++// to scan (HQS_NEW_FEW): it is a few sub-pixels off, and an object that moves on would be scanned in
++// every frame. What stands is exact.
++static HqsKept* hqs_find_at(uint64_t h[2], const int frame[2], const double kd[7])
++{
++	HqsKept* e = hqs_find(h);
++	int near = 0;
++	if (e != NULL && !e->bad && (e->soup || e->curves[0] <= e->curves[2]))
++	{
++		const uint64_t tag = hqs_place_tag(e->curves, frame) ^ (e->soup ? hqs_soup_tag(kd) : 0);
++		if (tag != e->tag)
++		{
++			hqs_hash(h, &tag, sizeof(tag));
++			HqsKept* o = hqs_find(h);
++			near = o == NULL && hqs_new[0] > HQS_NEW_FEW && !e->soup && e->made != hqs_clock && !hqs_seen(h[0]);
++			if (!near) e = o;
++		}
++	}
++	hqs_new[1] += e == NULL || near;
++	HQS_COUNT(e, near);
++	return e;
++}
++
++// Keeps hqs_v and hqs_r (n = 0: only the verdict), scanned in hqs_frame; soup = kd if triangles are in it.
++static void hqs_keep(const uint64_t h[2], size_t n, int bad, const double* soup)
+ {
+ 	const size_t rn = n != 0 ? hqs_rn : 0, sn = n != 0 ? SCN_RECORD_SIZE : 0, bytes = (n + rn) * 16 + sn * 4;
+ 	if (hqs_kept == NULL && (hqs_kept = (HqsKept*) calloc(HQS_KEPT_SLOTS, sizeof(HqsKept))) == NULL) return;
+@@ -9626,7 +9752,13 @@ static void hqs_keep(const uint64_t h[2], size_t n, int bad)
+ 		hqs_kept_bytes = 0;
+ 		if (bytes > HQS_KEPT_MAX) return;
+ 	}
+-	HqsKept* e = &hqs_kept[(h[0] ^ h[1]) & (HQS_KEPT_SLOTS - 1)];
++	HqsKept* e = hqs_find(h);
++	if (e == NULL)
++	{
++		e = hqs_slot(h);
++		HqsKept* o = hqs_kept + ((e - hqs_kept) ^ 1);
++		if (o->used < e->used) e = o;
++	}
+ 	hqs_kept_bytes -= (e->n + e->rn) * 16 + e->sn * 4;
+ 	free(e->v);
+ 	memset(e, 0, sizeof(*e));
+@@ -9642,6 +9774,10 @@ static void hqs_keep(const uint64_t h[2], size_t n, int bad)
+ 	e->rn = rn;
+ 	e->sn = sn;
+ 	e->bad = (u8) bad;
++	memcpy(e->curves, lqs_curves, sizeof(e->curves));
++	e->soup = soup != NULL;
++	e->tag = hqs_place_tag(e->curves, hqs_frame) ^ (soup != NULL ? hqs_soup_tag(soup) : 0);
++	e->made = e->used = hqs_clock;
+ 	e->key[0] = h[0]; e->key[1] = h[1];
+ 	hqs_kept_bytes += bytes;
+ }
+@@ -9727,8 +9863,8 @@ static void hqs_restage(WebGPURenderContext* ctx, size_t offset, size_t* num_ver
+ 	uint64_t h[2] = { 1, 2 };
+ 	const u32 range[2] = { (u32) offset, (u32) nv };
+ 	hqs_hash(h, range, sizeof(range));
+-	hqs_hash_place(h, kd, transform_id, cxform_id, ctx);
+-	const HqsKept* kept = hqs_find(h);
++	hqs_hash_shape(h, kd, transform_id, cxform_id, ctx);
++	const HqsKept* kept = hqs_find_at(h, hqs_frame, kd);
+ 	if (kept != NULL)
+ 	{
+ 		if (!kept->bad && hqs_stage(ctx, kept->v, kept->n, kept->v + kept->n * 4, kept->rn, src))
+@@ -9736,6 +9872,7 @@ static void hqs_restage(WebGPURenderContext* ctx, size_t offset, size_t* num_ver
+ 			*num_verts = kept->n;
+ #if SCN
+ 			scn_next.rec = kept->v + (kept->n + kept->rn) * 4; scn_next.n = kept->sn; scn_next.set = 1;
++			hqs_id(scn_next.id, kept);
+ #endif
+ 		}
+ 		return;
+@@ -9752,7 +9889,8 @@ static void hqs_restage(WebGPURenderContext* ctx, size_t offset, size_t* num_ver
+ 	scn_record_start();
+ #endif
+ 	u32 m = 0, layer = 0;
+-	int scanned = 0, done = 0;
++	int scanned = 0, done = 0, soup = 0;
++	lqs_curves_none();
+ 	hqs_sub_n = hqs_row_n = 0;
+ 	size_t at = 0;   // vertices of the range dealt with
+ 	for (u32 f = f0, s = s0; !done;)
+@@ -9785,6 +9923,7 @@ static void hqs_restage(WebGPURenderContext* ctx, size_t offset, size_t* num_ver
+ 			if (!hqs_compose_all(ctx, hqs_items, m, kd)) break;
+ 			m = 0;
+ 			const size_t upto = ok ? vs : vs + vn;
++			if (upto > at) soup = 1;
+ #if SCN
+ 			if (upto > at) scn_soup = 1;
+ #endif
+@@ -9814,12 +9953,13 @@ static void hqs_restage(WebGPURenderContext* ctx, size_t offset, size_t* num_ver
+ 	}
+ 	ctx->dynamic_vertex_used = used;   // the copy is in hqs_v now
+ 	if (!done) return;
+-	hqs_keep(h, scanned ? hqs_vn : 0, !scanned);
++	hqs_keep(h, scanned ? hqs_vn : 0, !scanned, soup ? kd : NULL);
+ 	if (scanned && hqs_stage(ctx, hqs_v, hqs_vn, hqs_r, hqs_rn, src))
+ 	{
+ 		*num_verts = hqs_vn;
+ #if SCN
+ 		scn_next.rec = scn_rec; scn_next.n = scn_record_size(); scn_next.set = 1;
++		hqs_id(scn_next.id, hqs_find(h));
+ #endif
+ 	}
+ #else
+@@ -9831,7 +9971,7 @@ static void hqs_restage(WebGPURenderContext* ctx, size_t offset, size_t* num_ver
+ // (ctx, 0) the paths of one object wait, so that they are composed together;
+ // hqs_flush paints them, before anything else is drawn. A path that was scanned
+ // before is not scanned again unless the whole object has to be.
+-typedef struct { const float (*path)[3]; u32 n, style; int stroke, nonzero, hinted; double w_px; u32 sx, sy; int done; } HqsPath;
++typedef struct { const float (*path)[3]; u32 n, style; int stroke, nonzero, hinted; double w_px; u32 sx, sy; int done, curves[4]; } HqsPath;
+ static struct { u32 m, transform_id, cxform_id; int open, defer, frame[2]; double kd[7], k[7]; uint64_t h[2]; } g_hqs;
+ static HqsPath* hqs_paths = NULL;
+ static size_t hqs_path_cap = 0;
+@@ -9840,6 +9980,7 @@ static size_t hqs_path_cap = 0;
+ static int hqs_scan_path(const WebGPURenderContext* ctx, u32 i)
+ {
+ 	const HqsPath* p = &hqs_paths[i];
++	lqs_curves_none();
+ 	if (p->stroke)
+ 	{
+ 		if (!hqs_stroke(ctx, p->path, p->n, p->path[0][1], p->path[0][2], p->w_px, p->hinted, p->style, g_hqs.k)) return 0;
+@@ -9851,14 +9992,15 @@ static int hqs_scan_path(const WebGPURenderContext* ctx, u32 i)
+ 	}
+ 	hqs_items[i] = hqs_item(ctx, p->sx, p->sy, g_hqs.cxform_id, p->stroke || !lqs_morph);
+ 	hqs_paths[i].done = 1;
++	memcpy(hqs_paths[i].curves, lqs_curves, sizeof(lqs_curves));
+ 	return 1;
+ }
+ 
+ static void filter_ext_note_draw(const WebGPURenderContext* ctx, size_t offset, size_t n, u32 transform_id);
+-static void hqs_draw(WebGPURenderContext* ctx, const u32* v, size_t n, const u32* r, size_t rn, const u32* rec, size_t sn, u32 transform_id, u32 cxform_id)
++static void hqs_draw(WebGPURenderContext* ctx, const u32* v, size_t n, const u32* r, size_t rn, const u32* rec, size_t sn, const uint64_t id[2], u32 transform_id, u32 cxform_id)
+ {
+ 	size_t offset = 0;
+-	(void) rec; (void) sn;
++	(void) rec; (void) sn; (void) id;
+ 	if (n == 0 || !hqs_stage(ctx, v, n, r, rn, &offset)) return;
+ 	filter_ext_note_draw(ctx, offset, n, transform_id);   // a filter crops to what is noted
+ #if HQM
+@@ -9867,13 +10009,13 @@ static void hqs_draw(WebGPURenderContext* ctx, const u32* v, size_t n, const u32
+ 	wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, ctx->vertex_buffer,
+ 	                                     (uint64_t) offset * 16, (uint64_t) n * 16);
+ #if SCN
+-	scn_before(ctx, rec, sn, transform_id, cxform_id);
++	scn_before(ctx, rec, sn, id, transform_id, cxform_id);
+ #endif
+ 	const int premul = fill_premul_bind(ctx, v, n);
+ 	wgpuRenderPassEncoderDraw(ctx->render_pass, (u32) n, 1, 0, transform_id | (cxform_id << 16));
+ 	if (premul) restore_draw_pipeline(ctx);
+ #if SCN
+-	scn_after(ctx, rec, sn, offset, n, transform_id, cxform_id);
++	scn_after(ctx, offset, n, transform_id);
+ #endif
+ }
+ 
+@@ -9890,26 +10032,35 @@ static void hqs_flush(WebGPURenderContext* ctx)
+ 	const u32 m = g_hqs.m;
+ 	const u32 *v = NULL, *r = NULL, *rec = NULL;
+ 	size_t n = 0, rn = 0, sn = 0;
++	uint64_t id[2];
+ 	g_hqs.m = 0;
+-	const HqsKept* kept = hqs_find(g_hqs.h);
++	const int frame[2] = { hqs_frame[0], hqs_frame[1] };   // that of the shape that comes next
++	memcpy(hqs_frame, g_hqs.frame, sizeof(hqs_frame));
++	int ok = 1;
++	const HqsKept* kept = hqs_find_at(g_hqs.h, hqs_frame, g_hqs.kd);
+ 	if (kept != NULL) { v = kept->v; n = kept->n; r = v + n * 4; rn = kept->rn; rec = r + rn * 4; sn = kept->sn; }
+ 	else
+ 	{
+-		for (u32 i = 0; i < m; i++)
+-			if (!hqs_paths[i].done && !hqs_scan_path(ctx, i)) return;
++		for (u32 i = 0; i < m && ok; i++) ok = hqs_paths[i].done || hqs_scan_path(ctx, i);
+ 		hqs_vn = hqs_rn = 0;
+ #if SCN
+ 		scn_record_start();
+ #endif
+-		if (!hqs_compose_all(ctx, hqs_items, m, g_hqs.kd)) return;
+-		hqs_keep(g_hqs.h, hqs_vn, 0);
+-		v = hqs_v; n = hqs_vn;
+-		r = hqs_r; rn = hqs_rn;
+-		rec = SCN_RECORD; sn = SCN_RECORD_SIZE;
++		ok = ok && hqs_compose_all(ctx, hqs_items, m, g_hqs.kd);
++		if (ok)
++		{
++			lqs_curves_none();
++			for (u32 i = 0; i < m; i++)
++				for (int c = 0; c < 4; c++)
++					if (c < 2 ? hqs_paths[i].curves[c] < lqs_curves[c] : hqs_paths[i].curves[c] > lqs_curves[c]) lqs_curves[c] = hqs_paths[i].curves[c];
++			hqs_keep(g_hqs.h, hqs_vn, 0, NULL);
++			v = hqs_v; n = hqs_vn;
++			r = hqs_r; rn = hqs_rn;
++			rec = SCN_RECORD; sn = SCN_RECORD_SIZE;
++		}
+ 	}
+-	const int frame[2] = { hqs_frame[0], hqs_frame[1] };   // that of the shape that comes next
+-	memcpy(hqs_frame, g_hqs.frame, sizeof(hqs_frame));
+-	hqs_draw(ctx, v, n, r, rn, rec, sn, g_hqs.transform_id, g_hqs.cxform_id);
++	hqs_id(id, kept != NULL ? kept : hqs_find(g_hqs.h));
++	if (ok) hqs_draw(ctx, v, n, r, rn, rec, sn, id, g_hqs.transform_id, g_hqs.cxform_id);
+ 	memcpy(hqs_frame, frame, sizeof(hqs_frame));
+ }
+ 
+@@ -10053,17 +10204,19 @@ static int hqs_glyph_run(WebGPURenderContext* ctx, const float (*path)[3], u32 n
+ 		hqs_begin(ctx);
+ 		if (adv != NULL && !mask && lqa_em(adv, kd) <= LQA_MAX_EM(adv))   // a mask is plain text
+ 		{
+-			const double T[2] = { 0.25 * tx, 0.25 * ty };
++			// On the stage, not in the frame: a half goes to the even px there.
++			const int fx = hqs_frame[0], fy = hqs_frame[1];
++			const double T[2] = { 0.25 * tx + fx, 0.25 * ty + fy }, ks[7] = { kd[0], kd[1], kd[2] + fx, kd[3], kd[4], kd[5] + fy, kd[6] };
+ 			const size_t first = lqs_span_n;
+-			pen[0] *= 0.25; pen[1] *= 0.25;
+-			lqs_x0 /= 4; lqs_x1 /= 4; lqs_y0 /= 4; lqs_y1 /= 4;
++			pen[0] = 0.25 * pen[0] + fx; pen[1] = 0.25 * pen[1] + fy;
++			lqs_x0 = lqs_x0 / 4 + fx; lqs_x1 = lqs_x1 / 4 + fx; lqs_y0 = lqs_y0 / 4 + fy; lqs_y1 = lqs_y1 / 4 + fy;
+ 			lqs_high = 0;   // the picture of LOW
+-			if (!lqa_glyph(ctx, adv, zone, outline, m, kd, pen, T, 4.0)) return 0;
++			if (!lqa_glyph(ctx, adv, zone, outline, m, ks, pen, T, 4.0)) return 0;
+ 			for (size_t s = first; s < lqs_span_n; s++)
+ 			{
+ 				const LowqSpan* p = &lqs_span[s];
+ 				const u32 cov = p->lost != 0 ? (u32) (1024 + 256 - p->lost) : 0;
+-				if (!hqs_rect(p->x0, p->y0, p->x1, p->y1, (sx & 0x7FFFFu) | hqs_layer | cov << 20, sy)) return 0;
++				if (!hqs_rect(p->x0 - fx, p->y0 - fy, p->x1 - fx, p->y1 - fy, (sx & 0x7FFFFu) | hqs_layer | cov << 20, sy)) return 0;
+ 			}
+ 			lqs_span_n = first;
+ 			continue;
+@@ -10098,10 +10251,12 @@ static int hqs_text_flush(WebGPURenderContext* ctx)
+ 	// All runs in the frame of the first.
+ 	const int frame[2] = { hqs_frame[0], hqs_frame[1] };   // the caller's
+ 	memcpy(hqs_frame, hqt_runs[0].frame, sizeof(hqs_frame));
+-	const HqsKept* kept = hqs_find(g_hqt.h);
++	const HqsKept* kept = hqs_find_at(g_hqt.h, hqs_frame, hqt_runs[0].kd);
+ 	if (kept != NULL)
+ 	{
+-		if (!kept->bad) hqs_draw(ctx, kept->v, kept->n, kept->v + kept->n * 4, kept->rn, kept->v + (kept->n + kept->rn) * 4, kept->sn, transform_id, cxform_id);
++		uint64_t id[2];
++		hqs_id(id, kept);
++		if (!kept->bad) hqs_draw(ctx, kept->v, kept->n, kept->v + kept->n * 4, kept->rn, kept->v + (kept->n + kept->rn) * 4, kept->sn, id, transform_id, cxform_id);
+ 		memcpy(hqs_frame, frame, sizeof(hqs_frame));
+ 		return !kept->bad;
+ 	}
+@@ -10112,6 +10267,7 @@ static int hqs_text_flush(WebGPURenderContext* ctx)
+ #endif
+ 	hqs_sub_n = hqs_row_n = hqt_part_n = 0;
+ 	lqs_span_n = 0;   // "advanced" glyphs
++	lqs_curves_none();
+ 	hqs_set_inverse(hqt_runs[0].kd);
+ 	HqsItem* q = (HqsItem*) hqs_grow(hqs_items, &hqs_item_cap, runs, sizeof(HqsItem));
+ 	if (q != NULL) hqs_items = q; else ok = 0;
+@@ -10153,22 +10309,24 @@ static int hqs_text_flush(WebGPURenderContext* ctx)
+ 			if ((hqs_v[4 * v + 2] >> 20 & 0x7FFu) == 0) hqs_v[4 * v + 2] |= 1024u << 20;
+ 	}
+ 	lqs_span_n = 0;
+-	hqs_keep(g_hqt.h, ok ? hqs_vn : 0, !ok);
+-	if (ok) hqs_draw(ctx, hqs_v, hqs_vn, hqs_r, hqs_rn, SCN_RECORD, SCN_RECORD_SIZE, transform_id, cxform_id);
++	hqs_keep(g_hqt.h, ok ? hqs_vn : 0, !ok, NULL);
++	uint64_t id[2];
++	hqs_id(id, hqs_find(g_hqt.h));
++	if (ok) hqs_draw(ctx, hqs_v, hqs_vn, hqs_r, hqs_rn, SCN_RECORD, SCN_RECORD_SIZE, id, transform_id, cxform_id);
+ 	memcpy(hqs_frame, frame, sizeof(hqs_frame));
+ 	return ok;
+ }
+ #endif
+ 
+ #if HIGH_SCAN
+-// s33 w4-scan-gradients: the place of a glyph run in the key of hqs_kept, kq for
+-// the drawn affine and ko2 for the slot's (ko = NULL: no slot). At HIGH_SCAN=2 a run
+-// whose glyphs are not "advanced" and have their own matrix ({11, 12}, or the slot's:
+-// lqs_glyph_units) depends on the translation only through rhe(tx) and rhe(ty), as
+-// hqs_glyph_run computes them: the scan works on whole quarter px from there, and the
+-// vertices round to whole px in the vertex stage (style bit 0x80000). Text that moves
+-// then finds its picture again at the same quarter-px phase. Anything else keys on
+-// the affines themselves, as before.
++// The place of a glyph run in the key of hqs_kept, kq for the drawn affine and ko2 for
++// the slot's (ko = NULL: no slot). hqs_glyph_run takes the translation T of the text only
++// - as rhe(4 T) for plain glyphs, whose pens and outlines are placed relative to it;
++// - for "advanced" ones as T rounded up to 1/4 px, plus whether that lies on an even or
++//   on an odd px of the stage (lqa_glyph).
++// The vertices round to whole px in the vertex stage (style bit 0x80000), so they are
++// right for any T of the same phase. Text that moves then finds its picture again. Turned
++// "advanced" text has its pens where they are, and keys on the affines themselves.
+ static int hqt_phase_key(const float (*path)[3], u32 n, const double kd[7], const int frame[2], const int apart[2],
+                          const double ko[7], double kq[7], double ko2[7])
+ {
+@@ -10182,39 +10340,37 @@ static int hqt_phase_key(const float (*path)[3], u32 n, const double kd[7], cons
+ 	}
+ 	if (!on || hqs_on() != 2 || n == 0) return 0;
+ 	double o[2] = { 0.0, 0.0 };
+-	int units = 0, slot = 0;
++	const float* adv = NULL;
++	int advanced = 0;
+ 	for (u32 i = 0; i < n; i++)
+ 	{
+ 		const float c = path[i][0];
+-		if (FONT_RAMP_IS_ROW(c)) return 0;
+-		if (c == 8.0f) slot = 1;
+-		if (c == 9.0f || c == 15.0f) { o[0] = path[i][1]; o[1] = path[i][2]; }
+-		if (c == 7.0f && !units && !slot) return 0;   // a glyph without its own matrix
+-		if (c == 11.0f) units = 1;
+-		else if (c == 7.0f) units = 0;
+-	}
+-	double tx, ty;
+-	if (ko != NULL)
++		if (FONT_RAMP_IS_ROW(c)) adv = path[i];
++		else if (c == 9.0f || c == 15.0f) { o[0] = path[i][1]; o[1] = path[i][2]; }
++		else if (c == 7.0f && adv != NULL && lqa_em(adv, kd) <= LQA_MAX_EM(adv))
++		{
++			if (((int) adv[1] & 3) == 3 || fabs(kd[1]) > 1e-9 || fabs(kd[3]) > 1e-9) return 0;
++			advanced = 1;
++		}
++	}
++	// In the frame of the text's first run, as hqs_text_flush moves it there: `apart` is in it.
++	const int first[2] = { frame[0] - apart[0], frame[1] - apart[1] };
++	for (int c = 0; c < 2; c++)
+ 	{
+-		// hqs_glyph_run: 4 (ko - the frame of the text's first run).
+-		tx = 4.0 * (ko[2] - (frame[0] - apart[0]));
+-		ty = 4.0 * (ko[5] - (frame[1] - apart[1]));
+-		ko2[2] = lqs_rhe(tx) - 1.0e9; ko2[5] = lqs_rhe(ty) - 1.0e9;
+-		// The text's own translation is not read; its phase keeps the vertices within
+-		// a quarter px of where they were made.
+-		kq[2] = lqs_rhe(4.0 * (kd[2] + apart[0])) - 2.0e9;
+-		kq[5] = lqs_rhe(4.0 * (kd[5] + apart[1])) - 2.0e9;
+-		return 1;
++		const double k2 = 4.0 * (kd[2 + 3 * c] + apart[c]);
++		const double t = ko != NULL ? 4.0 * (ko[2 + 3 * c] - first[c]) : 4.0 * kd[3 * c] * o[0] + 4.0 * kd[3 * c + 1] * o[1] + k2;
++		double q = lqs_rhe(t);
++		if (advanced) q += 4.0e6 * (floor(t + 0.5) - q + 4.0) + 6.4e7 * (first[c] & 1);
++		if (ko == NULL) kq[2 + 3 * c] = q - 1.0e9;
++		else
++		{
++			// The text's own translation is not read; its phase keeps the vertices within
++			// a quarter px of where they were made.
++			ko2[2 + 3 * c] = q - 1.0e9;
++			kq[2 + 3 * c] = lqs_rhe(k2) - 2.0e9;
++		}
+ 	}
+-	double k[7];
+-	for (int i = 0; i < 7; i++) k[i] = 4.0 * kd[i];
+-	k[2] = 4.0 * (kd[2] + apart[0]);   // as hqs_text_flush moves it into the first run's frame
+-	k[5] = 4.0 * (kd[5] + apart[1]);
+-	tx = k[0] * o[0] + k[1] * o[1] + k[2];
+-	ty = k[3] * o[0] + k[4] * o[1] + k[5];
+-	kq[2] = lqs_rhe(tx) - 1.0e9;
+-	kq[5] = lqs_rhe(ty) - 1.0e9;
+-	return 1;   // both are in the frame of the first run: `apart` is in them
++	return 1;
+ }
+ #endif
+ 
+@@ -10347,13 +10503,13 @@ static int hqs_dynamic(WebGPURenderContext* ctx, size_t offset, size_t num_verts
+ 	hqs_hash(h, what, sizeof(what));
+ 	hqs_hash(h, &p.w_px, sizeof(p.w_px));
+ 	hqs_hash(h, path, (size_t) p.n * sizeof(*path));
+-	hqs_hash_place(h, kd, transform_id, cxform_id, ctx);
++	hqs_hash_shape(h, kd, transform_id, cxform_id, ctx);
+ 	const HqsKept* kept = hqs_find(h);
+ 	if (kept != NULL && kept->bad) return 0;
+ 	if (kept == NULL)
+ 	{
+ 		const int ok = hqs_scan_path(ctx, m);
+-		hqs_keep(h, 0, !ok);
++		hqs_keep(h, 0, !ok, NULL);
+ 		if (!ok) return 0;
+ 	}
+ 	const float* c = (p.sx & 0xFFu) == 0 ? hqs_color(ctx, p.sy & 0xFFFFu) : NULL;
+@@ -10374,7 +10530,7 @@ static int hqs_dynamic(WebGPURenderContext* ctx, size_t offset, size_t num_verts
+ void render_webgpu_hq_filtered(void)
+ {
+ #if MSAA_SAMPLES != 1 && SCN
+-	if (scn_ctx != NULL) scn_break(scn_ctx, 1);
++	scn_break(scn_ctx, 1);
+ #endif
+ }
+ 
+@@ -10382,7 +10538,7 @@ void render_webgpu_hq_cached(int add)
+ {
+ #if MSAA_SAMPLES != 1
+ #if SCN
+-	if (hqs_cached == 0 && add > 0) { if (scn_ctx != NULL) scn_break(scn_ctx, 0); scn_cached = 1; scn_cache_open(); }
++	if (hqs_cached == 0 && add > 0) { scn_break(scn_ctx, 0); scn_cached = 1; scn_cache_open(); }
+ 	else if (hqs_cached > 0 && hqs_cached + add <= 0) { scn_merge(); scn_cached = 0; }
+ #endif
+ 	hqs_cached += add;
+@@ -11312,6 +11468,52 @@ static inline void scn_wrong(ScnTarget* t, int x0, int x1, int y)
+ 
+ typedef struct { u32 p, a; int solid; } ScnPaint;   // premultiplied colour, its alpha; solid = 0: not known
+ 
++// --- Events (s34 w2-browser-text). All that changes the targets, or asks them something, is an
++// event: what it depends on (ScnIn), the record and the masks it needs, kept in scn_mem, and
++// what came of it: rects to set (scn_out), a copy to make, an answer. The events of the
++// last frame stay. As long as those of this frame are the same, one after another, nothing is
++// computed: the old results are given out again. At the first one that differs the targets
++// are brought to where they stood before it (scn_resume), and from there on everything is computed.
++// So a still scene costs a comparison per event, and one where something moves in front of a
++// still ground costs what is drawn from that object on.
++enum { SCN_FRAME, SCN_FLUSH, SCN_BEFORE, SCN_AFTER, SCN_NOTE, SCN_BREAK, SCN_OPEN, SCN_MERGE, SCN_LAY, SCN_ASK, SCN_PUSH, SCN_POP };
++enum { SCN_CACHED = 1, SCN_PASS = 2, SCN_COPYABLE = 4, SCN_MASKS_KNOWN = 8, SCN_SCANNED = 16, SCN_OWN_CACHE = 32, SCN_IS_LAYER = 64, SCN_FILTERED = 128 };
++typedef struct   // compared as bytes: no gaps
++{
++	u32 op, flags;
++	int level;
++	int a[4];                 // FRAME, PUSH: w, h, pad, mark or the ground; AFTER: a box; LAY, ASK, NOTE: scn_last; BREAK: first
++	int cut[4];               // the scissor
++	int mode; float mul, add; // scn_how
++	uint64_t id[2];           // the record and its frame
++	int frame[2];
++	uint64_t paint;           // of its items
++	uint64_t mask[2];         // the open masks
++} ScnIn;
++_Static_assert(sizeof(ScnIn) == 104, "ScnIn is compared as bytes");
++typedef struct
++{
++	ScnIn in;
++	size_t rec, rn, paints, mask;   // in scn_mem; mask 0 = none
++	size_t mem, out;                // where scn_mem and scn_out ended before it
++	size_t rects;                   // from `out` on
++	int held;                       // the rects need the copy
++	int hold[4], hold_w, hold_h;    // what is copied after them; hold_w 0 = nothing
++	int answer;                     // BEFORE: is the paint known; NOTE, POP: is there a target; ASK
++	int box[4];                     // POP
++	u32 work;                       // about how many words and px it goes over
++} ScnEvent;
++static ScnEvent* scn_ev = NULL;
++static size_t scn_ev_n = 0, scn_ev_cap = 0, scn_ev_at = 0;   // kept, room, and of this frame so far
++static int scn_same = 0;                  // all of this frame so far were the last one's
++static u32* scn_mem = NULL;
++static size_t scn_mem_n = 0, scn_mem_cap = 0, scn_mem_mask = 0;   // scn_mem_mask: where the last mask is
++static u32 (*scn_out)[4] = NULL;
++static size_t scn_out_n = 0, scn_out_cap = 0;
++static ScnEvent* scn_e = NULL;            // the one being computed
++static int scn_busy = 0;                  // scn_hold ends the pass by itself
++static void scn_flush_now(void);
++
+ static int scn_probe = 0;   // 1 = nothing is painted, |= 2 where an opaque edge falls on a pixel that is not held
+ 
+ // The sub-pixels of pixel i, made from its one colour if there are none yet.
+@@ -11621,11 +11823,11 @@ static void scn_paint_item(ScnTarget* t, const u32* v, ScnPaint c, const HqmMask
+ // is only cached does not start it: from_shumway/acid/acid-mask, visual/cache_as_bitmap/masks.
+ // Not modelled: Flash repaints only what changed. What it repaints apart from the filtered
+ // object goes on over the stage's colour (visual/edittext/edittext_selection_color).
+-static void scn_break(WebGPURenderContext* ctx, int first)
++static void scn_break_now(int first)
+ {
+ 	ScnTarget* t = scn_top();
+ 	if (t == NULL || !t->stage || (!first && !t->late)) return;
+-	scn_flush(ctx);
++	scn_flush_now();
+ 	const size_t n = (size_t) t->w * t->h;
+ 	first = !t->late;
+ 	if (first) { memset(t->top, 0, n * sizeof(u32)); memcpy(t->base, t->px, n * sizeof(u32)); t->late = 1; }
+@@ -11654,7 +11856,7 @@ static void scn_break(WebGPURenderContext* ctx, int first)
+ }
+ 
+ // Lays the cached object over the target and starts it again.
+-static void scn_merge(void)
++static void scn_merge_now(void)
+ {
+ 	ScnTarget *t = scn_top(), *s = &scn_cache;
+ 	if (t == NULL || s->dead || s->box[2] <= s->box[0]) return;
+@@ -11690,7 +11892,7 @@ static void scn_merge(void)
+ 	scn_start(s, s->w, s->h, s->pad, 0);
+ }
+ 
+-static void scn_cache_open(void)
++static void scn_cache_open_now(void)
+ {
+ 	const ScnTarget* t = scn_top();
+ 	scn_cache.dead = 1;
+@@ -11738,12 +11940,12 @@ static u32 scn_set_word(const ScnTarget* t, size_t i, u32* over, u32* two)
+ 	return sum[0] | sum[1] << 12 | (u32) __builtin_popcount(e->unknown) << 24;
+ }
+ 
+-static void scn_flush(WebGPURenderContext* ctx)
++static void scn_flush_now(void)
+ {
+-	static u32 (*q)[4] = NULL; static size_t cap = 0;
+-	if (scn_cached) scn_merge();
++	if (scn_cached) scn_merge_now();
+ 	ScnTarget* t = scn_top();
+-	if (t == NULL || ctx->render_pass == NULL || t->mark) return;
++	if (t == NULL || !(scn_e->in.flags & SCN_PASS) || t->mark) return;
++	u32 (*q)[4] = scn_out + scn_out_n;
+ 	size_t n = 0, a = 0, b = 0;   // q[a .. b): the runs that end at the row above
+ 	int last = -2, held = 0;
+ 	for (int y = 0; y < t->h; y++)
+@@ -11768,9 +11970,13 @@ static void scn_flush(WebGPURenderContext* ctx)
+ 			while (same && e < x1 && (st[e] & SCN_WRONG) && (c2 = scn_set_word(t, i0 + (next = e), &o2, &t2)) == c && o2 == over && t2 == two);
+ 			const u32 at = (u32) x | (u32) y << 16;
+ 			while (p < b && (q[p][0] & 0xFFFFu) < (u32) x) p++;
+-			u32 (*r)[4] = hqs_grow(q, &cap, n + 1, sizeof(*q));
+-			if (r == NULL) { t->dead = 1; return; }
+-			q = r;
++			if (scn_out_n + n + 1 > scn_out_cap || scn_out == NULL)
++			{
++				u32 (*r)[4] = hqs_grow(scn_out, &scn_out_cap, scn_out_n + n + 1, sizeof(*r));
++				if (r == NULL) { t->dead = 1; return; }
++				scn_out = r;
++				q = scn_out + scn_out_n;
++			}
+ 			q[n][0] = at; q[n][1] = (u32) (e - x) | two << 15 | 1u << 16; q[n][2] = c; q[n][3] = over;
+ 			// The same as above it: that run gets longer, and goes on in this row's place.
+ 			if (p < b && (q[p][0] & 0xFFFFu) == (u32) x && (q[p][1] & 0xFFFFu) == ((u32) (e - x) | two << 15) && q[p][2] == c && same && q[p][3] == over)
+@@ -11786,8 +11992,18 @@ static void scn_flush(WebGPURenderContext* ctx)
+ 	}
+ 	size_t m = 0;
+ 	for (size_t i = 0; i < n; i++) if (q[i][1] != 0) { if (m != i) memcpy(q[m], q[i], sizeof(*q)); m++; }
++	scn_out_n += m;
++	scn_e->rects += m;
++	scn_e->held |= held;
++}
++
++// Draws what the event's flush has made.
++static void scn_set(WebGPURenderContext* ctx, const ScnEvent* ev)
++{
++	const u32 m = (u32) ev->rects;
++	const int held = ev->held;
+ 	size_t at = 0;
+-	if (m == 0 || !hqs_stage(ctx, (const u32*) q, m, NULL, 0, &at)) return;
++	if (m == 0 || !hqs_stage(ctx, (const u32*) (scn_out + ev->out), m, NULL, 0, &at)) return;
+ 	const WGPURenderPassEncoder pass = ctx->render_pass;
+ 	const WGPURenderPipeline pipe = g_rp.pipe;
+ 	WGPUBindGroup group[RP_GROUPS];
+@@ -11800,7 +12016,7 @@ static void scn_flush(WebGPURenderContext* ctx)
+ 	wgpuRenderPassEncoderSetBindGroup(pass, 0, ctx->vertex_storage_bg, 0, NULL);
+ 	wgpuRenderPassEncoderSetBindGroup(pass, 1, ctx->vertex_uniform_bg, 0, NULL);
+ 	if (held) wgpuRenderPassEncoderSetBindGroup(pass, 3, scn_held.bg, 0, NULL);
+-	wgpuRenderPassEncoderDraw(pass, 6, (u32) m, 0, (u32) at);
++	wgpuRenderPassEncoderDraw(pass, 6, m, 0, (u32) at);
+ 	scn_own = own;
+ 	g_rp.pipe = pipe;
+ 	memcpy(g_rp.group, group, sizeof(group));
+@@ -11847,21 +12063,48 @@ static void scn_forget(const int* box)
+ }
+ 
+ // Copies the open target, and holds all pixels of it that are not known.
+-static void scn_hold(WebGPURenderContext* ctx)
++static WGPUTexture scn_hold_from(const WebGPURenderContext* ctx)
++{
++	return turned_layer_open() || g_nested_filter_level >= 0 ? NULL
++	     : g_pass_view == NULL ? (ctx->offscreen_depth == 0 ? ctx->main_color_texture : NULL)
++	     : g_pass_view == ctx->filter_view_a ? ctx->filter_tex_a : NULL;
++}
++
++static void scn_hold_now(void)
+ {
+ 	ScnTarget* t = scn_top();
+-	const WGPUTexture from = turned_layer_open() || g_nested_filter_level >= 0 ? NULL
+-	                       : g_pass_view == NULL ? (ctx->offscreen_depth == 0 ? ctx->main_color_texture : NULL)
+-	                       : g_pass_view == ctx->filter_view_a ? ctx->filter_tex_a : NULL;
+-	if (from == NULL || scn_held.copies >= SCN_COPIES_MAX) return;
++	if (!(scn_e->in.flags & SCN_COPYABLE) || scn_held.copies >= SCN_COPIES_MAX) return;
+ 	if (scn_held.level >= 0 && scn_held.level < scn_level) return;   // an outer target still needs its copy
+-	if (scn_held.w < t->w || scn_held.h < t->h)
++	scn_flush_now();
++	int* box = scn_e->hold;   // of the pixels that are held
++	box[0] = t->w; box[1] = t->h; box[2] = box[3] = 0;
++	for (int y = t->box[1]; y < t->box[3]; y++)
++		for (int x = t->box[0]; x < t->box[2]; x++)
++		{
++			const size_t i = (size_t) y * t->w + x;
++			if ((t->st[i] & SCN_KIND) == SCN_CELL && t->cell[t->px[i]].unknown != 0) scn_lose(t, i, 1);   // set already
++			if ((t->st[i] & SCN_KIND) != SCN_UNKNOWN) continue;
++			if (t->stage && t->top[i] != 0) scn_lose(t, i, 1);   // the copy has it
++			t->st[i] = SCN_UNKNOWN | SCN_HELD;
++			if (x < box[0]) box[0] = x;
++			if (x >= box[2]) box[2] = x + 1;
++			if (y < box[1]) box[1] = y;
++			box[3] = y + 1;
++		}
++	scn_e->hold_w = t->w; scn_e->hold_h = t->h;
++	scn_held.level = scn_level;
++	scn_held.copies++;
++}
++
++static void scn_hold(WebGPURenderContext* ctx, const ScnEvent* ev)
++{
++	if (scn_held.w < ev->hold_w || scn_held.h < ev->hold_h)
+ 	{
+ 		if (scn_held.bg) wgpuBindGroupRelease(scn_held.bg);
+ 		if (scn_held.t) wgpuTextureRelease(scn_held.t);
+ 		scn_held.bg = NULL;
+-		scn_held.w = t->w > scn_held.w ? t->w : scn_held.w;
+-		scn_held.h = t->h > scn_held.h ? t->h : scn_held.h;
++		scn_held.w = ev->hold_w > scn_held.w ? ev->hold_w : scn_held.w;
++		scn_held.h = ev->hold_h > scn_held.h ? ev->hold_h : scn_held.h;
+ 		WGPUTextureDescriptor td = {0};
+ 		td.label = WGPU_LABEL("scene_ground");
+ 		td.dimension = WGPUTextureDimension_2D;
+@@ -11889,30 +12132,17 @@ static void scn_hold(WebGPURenderContext* ctx)
+ 	const WGPUBuffer vb = g_rp.vb;
+ 	const u32 ref = g_rp.ref, first = g_rp.vb_first;
+ 	const WGPUBindGroup bound = hqm_bound;
++	scn_busy = 1;   // the end of the pass has nothing left to set
+ 	render_webgpu_suspend_pass(ctx);
+ 	WGPUTexelCopyTextureInfo src = {0}, dst = {0};
+-	src.texture = from;
++	src.texture = scn_hold_from(ctx);
+ 	src.aspect = WGPUTextureAspect_All;
+ 	dst.texture = scn_held.t;
+ 	dst.aspect = WGPUTextureAspect_All;
+-	int box[4] = { t->w, t->h, 0, 0 };   // of the pixels that are held
+-	for (int y = t->box[1]; y < t->box[3]; y++)
+-		for (int x = t->box[0]; x < t->box[2]; x++)
+-		{
+-			const size_t i = (size_t) y * t->w + x;
+-			if ((t->st[i] & SCN_KIND) == SCN_CELL && t->cell[t->px[i]].unknown != 0) scn_lose(t, i, 1);   // set already
+-			if ((t->st[i] & SCN_KIND) != SCN_UNKNOWN) continue;
+-			if (t->stage && t->top[i] != 0) scn_lose(t, i, 1);   // the copy has it
+-			t->st[i] = SCN_UNKNOWN | SCN_HELD;
+-			if (x < box[0]) box[0] = x;
+-			if (x >= box[2]) box[2] = x + 1;
+-			if (y < box[1]) box[1] = y;
+-			box[3] = y + 1;
+-		}
+-	if (box[2] > box[0])
++	if (ev->hold[2] > ev->hold[0])
+ 	{
+-		src.origin = dst.origin = (WGPUOrigin3D){(u32) box[0], (u32) box[1], 0};
+-		const WGPUExtent3D extent = {(u32) (box[2] - box[0]), (u32) (box[3] - box[1]), 1};
++		src.origin = dst.origin = (WGPUOrigin3D){(u32) ev->hold[0], (u32) ev->hold[1], 0};
++		const WGPUExtent3D extent = {(u32) (ev->hold[2] - ev->hold[0]), (u32) (ev->hold[3] - ev->hold[1]), 1};
+ 		wgpuCommandEncoderCopyTextureToTexture(ctx->encoder, &src, &dst, &extent);
+ 	}
+ 	if (view == NULL) render_webgpu_resume_pass(ctx);
+@@ -11924,24 +12154,29 @@ static void scn_hold(WebGPURenderContext* ctx)
+ 	g_rp.vb_first = first;
+ 	g_rp.ref = ref;
+ 	hqm_bound = bound;
+-	scn_held.level = scn_level;
+-	scn_held.copies++;
++	scn_busy = 0;
+ }
+ 
+ // Is a part of the target cut off by a scissor?
+ static int scn_clipped(const ScnTarget* t)
+ {
+-	return scn_scissor_on && (scn_scissor[0] > 0 || scn_scissor[1] > 0 || scn_scissor[2] < t->w || scn_scissor[3] < t->h);
++	const int* c = scn_e->in.cut;
++	return c[0] > 0 || c[1] > 0 || c[2] < t->w || c[3] < t->h;
+ }
+ 
+-// The open masks as the stencil has them. 0 = not known.
++// The masks that were open at the event, as the stencil has them. 0 = not known.
+ static int scn_mask(const WebGPURenderContext* ctx, const HqmMask** mask)
+ {
+-	const u32 l = hqm_base + ctx->mask_ref;
++	static HqmMask m;
++	(void) ctx;
+ 	*mask = NULL;
+-	if (ctx->mask_ref == 0) return 1;
+-	if (l >= HQM_LEVELS || hqm_level[l].blind) return 0;
+-	*mask = hqm_level[l].all;
++	if (!(scn_e->in.flags & SCN_MASKS_KNOWN)) return 0;
++	if (scn_e->mask == 0) return 1;
++	u32* d = scn_mem + scn_e->mask;
++	m.y0 = (int) d[0]; m.y1 = (int) d[1];
++	m.row = d + 2;
++	m.iv = (int (*)[2]) (d + 3 + (m.y1 - m.y0));
++	*mask = &m;
+ 	return 1;
+ }
+ 
+@@ -12048,7 +12283,7 @@ static inline u32 scn_laid(u32 s, u32 d)
+ }
+ 
+ // Lays the layer closed last over the open target, sub-pixel by sub-pixel.
+-static void scn_lay(WebGPURenderContext* ctx)
++static void scn_lay_now(WebGPURenderContext* ctx)
+ {
+ 	ScnTarget* t = scn_top();
+ 	const ScnTarget* l = scn_level + 1 < SCN_LEVELS ? &scn_target[scn_level + 1] : NULL;
+@@ -12124,12 +12359,12 @@ static void scn_lay(WebGPURenderContext* ctx)
+ // Whether scn_lay will know every pixel that the layer closed last changes. Then
+ // scn_flush sets them all, and the GPU need not lay the layer, nor copy what is below.
+ // Real-time builds only: a graded one keeps the GPU's picture below the CPU's.
+-static int scn_lay_known(const WebGPURenderContext* ctx)
++static int scn_lay_known_now(const WebGPURenderContext* ctx)
+ {
+ 	const ScnTarget* t = scn_top();
+ 	const ScnTarget* l = scn_level + 1 < SCN_LEVELS ? &scn_target[scn_level + 1] : NULL;
+ 	const HqmMask* mask;
+-	if (HIGH_SCENE != 2 || !scn_last_ok || t == NULL || l == NULL || l->dead || t->mark || !scn_mask(ctx, &mask)) return 0;
++	if (t == NULL || l == NULL || l->dead || t->mark || !scn_mask(ctx, &mask)) return 0;
+ 	if (!t->gaps && !l->gaps) return 1;
+ 	const int d = t->pad - l->pad;
+ 	const int x0 = scn_last[0] + d > 0 ? scn_last[0] + d : 0, x1 = scn_last[2] + d < t->w ? scn_last[2] + d : t->w;
+@@ -12146,94 +12381,482 @@ static int scn_lay_known(const WebGPURenderContext* ctx)
+ 	return 1;
+ }
+ 
+-// Around the draw of an object of n vertices at `offset`; `rec` is its record (rn = 0:
+-// none). First what is wrong below it is set, if it does not only bring solid colours.
++// Computes an event. The globals it reads are those of its input.
+ static struct { int known; const HqmMask* mask; } scn_now;
+-static void scn_before(WebGPURenderContext* ctx, const u32* rec, size_t rn, u32 transform_id, u32 cxform_id)
+-{
+-	if (scn_top() == NULL || ctx->mask_capture_depth > 0) return;
+-	scn_now.known = rn != 0 && g_over_kind == 1 && !scn_clipped(scn_top()) && scn_mask(ctx, &scn_now.mask);
+-	int solid = scn_now.known;
+-	for (size_t i = 0; solid && i < rn; i += SCN_HEAD + rec[i + 1] + 2 * (size_t) rec[i + 4]) solid = (rec[i + 2] & 0xFFu) == 0;
++static void scn_compute(WebGPURenderContext* ctx, ScnEvent* e)
++{
++	const ScnIn* in = &e->in;
++	scn_e = e;
++	scn_level = in->level;
++	scn_cached = (in->flags & SCN_CACHED) != 0;
++	e->rects = 0; e->held = e->hold_w = e->answer = 0;
++	e->work = 1;
+ 	ScnTarget* t = scn_top();
+-	if (!solid) scn_flush(ctx);
+-	else if (t->foreign && !t->mark && !scn_cached && hairline_xform[(size_t) transform_id * 16 + 11] != 1.0f)
++	switch (in->op)
++	{
++	case SCN_FRAME:
++		scn_held.level = -1;
++		scn_held.copies = 0;
++		scn_ground = (u32) in->a[3];
++		scn_start(&scn_target[0], in->a[0], in->a[1], 0, 1);
++		break;
++	case SCN_PUSH:
++		scn_target[scn_level].dead = 1;
++		scn_start(&scn_target[scn_level], in->a[0], in->a[1], in->a[2], 0);
++		scn_target[scn_level].mark = in->a[3];
++		break;
++	case SCN_POP:
++		e->answer = t != NULL;
++		if (t != NULL) memcpy(e->box, t->box, sizeof(e->box));
++		break;
++	case SCN_FLUSH: scn_flush_now(); break;
++	case SCN_BREAK: scn_break_now(in->a[0]); break;
++	case SCN_OPEN: scn_cache_open_now(); break;
++	case SCN_MERGE: scn_merge_now(); break;
++	case SCN_ASK:
++		memcpy(scn_last, in->a, sizeof(scn_last));
++		e->answer = scn_lay_known_now(ctx);
++		break;
++	case SCN_NOTE:
++		e->answer = t != NULL;
++		if (t == NULL) break;
++		scn_flush_now();
++		if (!(in->flags & SCN_IS_LAYER))
++		{
++			if (in->flags & SCN_FILTERED) scn_break_now(1);
++			scn_forget(in->cut);
++			break;
++		}
++		// fall through
++	case SCN_LAY:
++		memcpy(scn_last, in->a, sizeof(scn_last));
++		scn_how.mode = in->mode; scn_how.mul = in->mul; scn_how.add = in->add;
++		if (in->a[2] > in->a[0] && in->a[3] > in->a[1]) e->work += (u32) (in->a[2] - in->a[0]) * (u32) (in->a[3] - in->a[1]);
++		scn_lay_now(ctx);
++		break;
++	case SCN_BEFORE:
++	{
++		if (t == NULL) break;
++		scn_now.known = (in->flags & SCN_SCANNED) && !scn_clipped(t) && scn_mask(ctx, &scn_now.mask);
++		e->answer = scn_now.known;
++		const u32* rec = scn_mem + e->rec;
++		const ScnPaint* c = (const ScnPaint*) (scn_mem + e->paints);
++		memcpy(hqs_frame, in->frame, sizeof(hqs_frame));
++		int solid = scn_now.known;
++		for (size_t i = 0; solid && i < e->rn; i += SCN_HEAD + rec[i + 1] + 2 * (size_t) rec[i + 4]) solid = (rec[i + 2] & 0xFFu) == 0;
++		if (!solid) scn_flush_now();
++		else if (t->foreign && !t->mark && !scn_cached && !(in->flags & SCN_OWN_CACHE))
++		{
++			scn_probe = 1;
++			for (size_t i = 0; scn_probe == 1 && i < e->rn; i += SCN_HEAD + rec[i + 1] + 2 * (size_t) rec[i + 4], c++)
++				if (c->solid && (c->a == 255 || (t->stage && c->a != 0))) scn_paint_item(t, rec + i, *c, scn_now.mask);
++			const int hold = scn_probe & 2;
++			scn_probe = 0;
++			if (hold) scn_hold_now();
++		}
++		break;
++	}
++	case SCN_AFTER:   // always the next one after its SCN_BEFORE
++	{
++		const ScnEvent* b = e - 1;
++		if (t == NULL) break;
++		if (b->in.op != SCN_BEFORE) { t->dead = 1; break; }   // not known what was drawn
++		if (!b->answer) { scn_forget(in->a); break; }
++		const u32* rec = scn_mem + b->rec;
++		const ScnPaint* p = (const ScnPaint*) (scn_mem + b->paints);
++		memcpy(hqs_frame, b->in.frame, sizeof(hqs_frame));
++		scn_e = (ScnEvent*) b;   // its masks
++		scn_mask(ctx, &scn_now.mask);
++		scn_e = e;
++		const int cached = !scn_cached && (b->in.flags & SCN_OWN_CACHE);
++		if (cached) { scn_break_now(0); scn_cache_open_now(); }
++		if (cached || scn_cached) t = &scn_cache;
++		if (t->dead) { scn_target[scn_level].dead = 1; break; }
++		for (size_t i = 0; i < b->rn; i += SCN_HEAD + rec[i + 1] + 2 * (size_t) rec[i + 4], p++)
++		{
++			ScnPaint c = *p;
++			if (t->mark && c.solid && c.a == 0) c.p = 1;
++			if (!c.solid || c.a != 0 || t->mark) scn_paint_item(t, rec + i, c, scn_now.mask);
++		}
++		if (cached) scn_merge_now();
++		e->work += (u32) b->rn;
++		break;
++	}
++	}
++}
++
++// The targets as they stood before the event `at` of the kept ones: only what was painted
++// is stored. at = 0: nothing is.
++static struct { ScnTarget t[SCN_LEVELS + 1]; size_t at; int level, copies; } scn_saved;
++
++static int scn_copy_box(ScnTarget* d, const ScnTarget* s)
++{
++	const size_t w = (size_t) s->w;
++	const int late = s->late || s->gaps;
++	for (int y = s->box[1]; y < s->box[3]; y++)
++	{
++		const size_t i = (size_t) y * w + (size_t) s->box[0], n = (size_t) (s->box[2] - s->box[0]);
++		memcpy(d->px + i, s->px + i, n * sizeof(u32));
++		memcpy(d->st + i, s->st + i, n);
++		if (!s->stage || !late) continue;
++		memcpy(d->top + i, s->top + i, n * sizeof(u32));
++		memcpy(d->base + i, s->base + i, n * sizeof(u32));
++	}
++	memcpy(d->wrong, s->wrong, (size_t) s->h * sizeof(*s->wrong));
++	if (s->cell_n != 0)
++	{
++		ScnCell* q = (ScnCell*) hqs_grow(d->cell, &d->cell_cap, s->cell_n, sizeof(ScnCell));
++		if (q == NULL) return 0;
++		d->cell = q;
++		memcpy(q, s->cell, s->cell_n * sizeof(ScnCell));
++	}
++	d->cell_n = s->cell_n;
++	d->w = s->w; d->h = s->h; d->pad = s->pad;
++	d->stage = s->stage; d->dead = s->dead; d->fill = s->fill;
++	d->foreign = s->foreign; d->gaps = s->gaps; d->late = s->late; d->mark = s->mark;
++	memcpy(d->box, s->box, sizeof(d->box));
++	memcpy(d->fresh, s->fresh, sizeof(d->fresh));
++	return 1;
++}
++
++static void scn_save(size_t at)
++{
++	scn_saved.at = 0;
++	for (int i = 0; i <= SCN_LEVELS; i++)
+ 	{
+-		scn_probe = 1;
+-		for (size_t i = 0; scn_probe == 1 && i < rn; i += SCN_HEAD + rec[i + 1] + 2 * (size_t) rec[i + 4])
++		const ScnTarget* s = i < SCN_LEVELS ? &scn_target[i] : &scn_cache;
++		ScnTarget* d = &scn_saved.t[i];
++		d->dead = 1;
++		if (s->dead || s->px == NULL || (i < SCN_LEVELS && i > scn_level + 1)) continue;   // one more: the layer closed last
++		const size_t n = (size_t) s->w * (size_t) s->h;
++		if (n > d->cap || (s->stage && d->top == NULL))
+ 		{
+-			const ScnPaint c = scn_paint(ctx, rec[i + 2], rec[i + 3], cxform_id);
+-			if (c.solid && (c.a == 255 || (t->stage && c.a != 0))) scn_paint_item(t, rec + i, c, scn_now.mask);
++			u32* p = (u32*) realloc(d->px, n * sizeof(u32));
++			if (p != NULL) d->px = p;
++			u8* b = (u8*) realloc(d->st, n);
++			if (b != NULL) d->st = b;
++			u32* o = s->stage ? (u32*) realloc(d->top, 2 * n * sizeof(u32)) : NULL;
++			if (o != NULL) d->top = o;
++			if (p == NULL || b == NULL || (s->stage && o == NULL)) { d->cap = 0; return; }
++			d->cap = n;
+ 		}
+-		const int hold = scn_probe & 2;
+-		scn_probe = 0;
+-		if (hold) scn_hold(ctx);
++		if (s->stage) d->base = d->top + n;
++		if ((size_t) s->h > d->row_cap)
++		{
++			int (*r)[2] = realloc(d->wrong, (size_t) s->h * sizeof(*r));
++			if (r == NULL) return;
++			d->wrong = r;
++			d->row_cap = (size_t) s->h;
++		}
++		if (!scn_copy_box(d, s)) return;
+ 	}
+-	scn_own = 1;
++	scn_saved.level = scn_held.level;
++	scn_saved.copies = scn_held.copies;
++	scn_saved.at = at;
+ }
+ 
+-static void scn_after(WebGPURenderContext* ctx, const u32* rec, size_t rn, size_t offset, size_t n, u32 transform_id, u32 cxform_id)
++static void scn_restore(void)
+ {
+-	scn_own = 0;
+-	ScnTarget* t = scn_top();
+-	if (t == NULL || ctx->mask_capture_depth > 0) return;
+-	if (!scn_now.known)
++	for (int i = 0; i <= SCN_LEVELS; i++)
+ 	{
+-		int box[4];
+-		scn_forget(scn_bounds(ctx, offset, n, transform_id, box) ? box : NULL);
+-		return;
++		const ScnTarget* s = &scn_saved.t[i];
++		ScnTarget* d = i < SCN_LEVELS ? &scn_target[i] : &scn_cache;
++		if (s->dead) { d->dead = 1; continue; }
++		scn_ground = s->stage ? s->fill : scn_ground;
++		scn_start(d, s->w, s->h, s->pad, s->stage);
++		if (d->dead) continue;
++		if (s->late)
++		{
++			const size_t n = (size_t) s->w * (size_t) s->h;
++			memset(d->top, 0, n * sizeof(u32));
++			for (size_t k = 0; k < n; k++) d->base[k] = s->fill;
++		}
++		if (!scn_copy_box(d, s)) d->dead = 1;
++	}
++	scn_held.level = scn_saved.level;
++	scn_held.copies = scn_saved.copies;
++}
++
++// Brings the targets to where they stood before event `at`, and forgets it and all after it.
++#define SCN_SAVE_WORK 20000   // what is worth storing
++static void scn_resume(WebGPURenderContext* ctx, size_t at)
++{
++	const int level = scn_level, cached = scn_cached, last_ok = scn_last_ok, frame[2] = { hqs_frame[0], hqs_frame[1] };
++	int last[4];
++	memcpy(last, scn_last, sizeof(last));
++	const int mode = scn_how.mode; const float mul = scn_how.mul, add = scn_how.add;
++	size_t i = 0, work = 0;
++	if (at < scn_ev_n)
++	{
++		scn_mem_n = scn_ev[at].mem;
++		scn_out_n = scn_ev[at].out;
++		scn_ev_n = at;
+ 	}
+-	const int cached = !scn_cached && hairline_xform[(size_t) transform_id * 16 + 11] == 1.0f;
+-	if (cached) { scn_break(ctx, 0); scn_cache_open(); }
+-	if (cached || scn_cached) t = &scn_cache;
+-	if (t->dead) { scn_target[scn_level].dead = 1; return; }
+-	for (size_t i = 0; i < rn; i += SCN_HEAD + rec[i + 1] + 2 * (size_t) rec[i + 4])
++	if (scn_mem_mask >= scn_mem_n) scn_mem_mask = 0;
++	if (scn_saved.at > at) scn_saved.at = 0;
++	if (scn_saved.at != 0) { i = scn_saved.at; scn_restore(); }
++	const size_t out = scn_out_n;
++	for (; i < at; i++)
+ 	{
+-		ScnPaint c = scn_paint(ctx, rec[i + 2], rec[i + 3], cxform_id);
+-		if (t->mark && c.solid && c.a == 0) c.p = 1;
+-		if (!c.solid || c.a != 0 || t->mark) scn_paint_item(t, rec + i, c, scn_now.mask);
++		ScnEvent e = scn_ev[i];   // its results stay as they are
++		scn_compute(ctx, &scn_ev[i]);
++		work += scn_ev[i].work;
++		e.work = scn_ev[i].work;
++		scn_ev[i] = e;
++		scn_out_n = out;
+ 	}
+-	if (cached) scn_merge();
++	scn_level = level; scn_cached = cached; scn_last_ok = last_ok;
++	memcpy(scn_last, last, sizeof(last));
++	memcpy(hqs_frame, frame, sizeof(frame));
++	scn_how.mode = mode; scn_how.mul = mul; scn_how.add = add;
++	if (work > SCN_SAVE_WORK) scn_save(at);
++}
++
++// SWF_SCENE_KEEP=0 computes every frame anew, as graded builds do.
++static int scn_keep_on(void)
++{
++	static int on = -1;
++	if (on < 0) on = lowq_scan_opt("SWF_SCENE_KEEP", HIGH_SCENE == 2);
++	return on;
++}
++
++static ScnIn scn_in(const WebGPURenderContext* ctx, u32 op)
++{
++	ScnIn in;
++	memset(&in, 0, sizeof(in));
++	in.op = op;
++	in.level = scn_level;
++	in.flags = (scn_cached ? SCN_CACHED : 0u) | (ctx->render_pass != NULL ? SCN_PASS : 0u);
++	in.cut[2] = in.cut[3] = INT_MAX;
++	return in;
++}
++
++static void scn_in_cut(ScnIn* in)
++{
++	if (scn_scissor_on) memcpy(in->cut, scn_scissor, sizeof(in->cut));
++}
++
++// The open masks; returns them if there are any that the scene knows.
++static const HqmMask* scn_in_masks(const WebGPURenderContext* ctx, ScnIn* in)
++{
++	const u32 l = hqm_base + ctx->mask_ref;
++	if (ctx->mask_ref != 0 && (l >= HQM_LEVELS || hqm_level[l].blind)) return NULL;
++	in->flags |= SCN_MASKS_KNOWN;
++	const HqmMask* m = ctx->mask_ref != 0 ? hqm_level[l].all : NULL;
++	if (m != NULL) { in->mask[0] = m->key[0]; in->mask[1] = m->key[1] | 1u; }
++	return m;
++}
++
++static void scn_in_layer(ScnIn* in)
++{
++	memcpy(in->a, scn_last, sizeof(in->a));
++	in->mode = scn_how.mode; in->mul = scn_how.mul; in->add = scn_how.add;
++}
++
++static u32* scn_mem_add(size_t n)
++{
++	u32* p = (u32*) hqs_grow(scn_mem, &scn_mem_cap, scn_mem_n + n, sizeof(u32));
++	if (p == NULL) return NULL;
++	scn_mem = p;
++	p += scn_mem_n;
++	scn_mem_n += n;
++	return p;
++}
++
++// The event happens: the last frame's result, or a new one; what the GPU has to do is done.
++// NULL = out of memory: the scene is not known any more.
++static const ScnEvent* scn_event(WebGPURenderContext* ctx, const ScnIn* in, const u32* rec, size_t rn, const ScnPaint* c, size_t items, const HqmMask* mask)
++{
++	ScnEvent* e = NULL;
++	if (scn_same && scn_ev_at < scn_ev_n && memcmp(&scn_ev[scn_ev_at].in, in, sizeof(*in)) == 0) e = &scn_ev[scn_ev_at++];
++	else
++	{
++		if (scn_same) { scn_resume(ctx, scn_ev_at); scn_same = 0; }
++		ScnEvent* q = (ScnEvent*) hqs_grow(scn_ev, &scn_ev_cap, scn_ev_n + 1, sizeof(ScnEvent));
++		if (q == NULL) { if (scn_level >= 0 && scn_level < SCN_LEVELS) scn_target[scn_level].dead = 1; scn_ev_n = scn_ev_at = 0; return NULL; }
++		scn_ev = q;
++		e = &scn_ev[scn_ev_n];
++		memset(e, 0, sizeof(*e));
++		e->in = *in;
++		if (scn_mem_n == 0) scn_mem_n = 1;
++		e->mem = scn_mem_n; e->out = scn_out_n;
++		if (rn != 0)
++		{
++			e->rec = scn_mem_n;
++			u32* p = scn_mem_add(rn + items * (sizeof(ScnPaint) / sizeof(u32)));
++			if (p == NULL) { e->in.flags &= ~(u32) SCN_SCANNED; rn = 0; }
++			else
++			{
++				memcpy(p, rec, rn * sizeof(u32));
++				memcpy(p + rn, c, items * sizeof(ScnPaint));
++				e->rn = rn;
++				e->paints = e->rec + rn;
++			}
++		}
++		if (mask != NULL)
++		{
++			// Most often the last one again: { key, y0, y1, rows, spans }
++			if (scn_mem_mask == 0 || memcmp(scn_mem + scn_mem_mask, in->mask, sizeof(in->mask)) != 0)
++			{
++				const size_t rows = (size_t) (mask->y1 - mask->y0) + 1, n = mask->row[rows - 1], at = scn_mem_n;
++				u32* p = scn_mem_add(6 + rows + 2 * n);
++				if (p == NULL) { e->in.flags &= ~(u32) SCN_MASKS_KNOWN; scn_mem_mask = 0; }
++				else
++				{
++					memcpy(p, in->mask, sizeof(in->mask));
++					p[4] = (u32) mask->y0; p[5] = (u32) mask->y1;
++					memcpy(p + 6, mask->row, rows * sizeof(u32));
++					memcpy(p + 6 + rows, mask->iv, n * sizeof(*mask->iv));
++					scn_mem_mask = at;
++				}
++			}
++			if (scn_mem_mask != 0) e->mask = scn_mem_mask + 4;
++		}
++		const int frame[2] = { hqs_frame[0], hqs_frame[1] };
++		scn_compute(ctx, e);
++		memcpy(hqs_frame, frame, sizeof(frame));
++		scn_ev_at = ++scn_ev_n;
++	}
++	scn_set(ctx, e);
++	if (e->hold_w != 0) scn_hold(ctx, e);
++	return e;
++}
++
++static void scn_flush(WebGPURenderContext* ctx)
++{
++	if (scn_ctx == NULL) return;
++	const ScnIn in = scn_in(ctx, SCN_FLUSH);
++	scn_event(ctx, &in, NULL, 0, NULL, 0, NULL);
++}
++
++static void scn_break(WebGPURenderContext* ctx, int first)
++{
++	if (scn_ctx == NULL) return;
++	ScnIn in = scn_in(ctx, SCN_BREAK);
++	in.a[0] = first;
++	scn_event(ctx, &in, NULL, 0, NULL, 0, NULL);
++}
++
++static void scn_cache_open(void)
++{
++	if (scn_ctx == NULL) return;
++	const ScnIn in = scn_in(scn_ctx, SCN_OPEN);
++	scn_event(scn_ctx, &in, NULL, 0, NULL, 0, NULL);
++}
++
++static void scn_merge(void)
++{
++	if (scn_ctx == NULL) return;
++	const ScnIn in = scn_in(scn_ctx, SCN_MERGE);
++	scn_event(scn_ctx, &in, NULL, 0, NULL, 0, NULL);
++}
++
++static void scn_lay(WebGPURenderContext* ctx)
++{
++	if (scn_ctx == NULL) return;
++	ScnIn in = scn_in(ctx, SCN_LAY);
++	const HqmMask* m = scn_in_masks(ctx, &in);
++	scn_in_cut(&in);
++	scn_in_layer(&in);
++	scn_event(ctx, &in, NULL, 0, NULL, 0, m);
++}
++
++static int scn_lay_known(const WebGPURenderContext* ctx)
++{
++	if (scn_ctx == NULL || HIGH_SCENE != 2 || !scn_last_ok) return 0;
++	ScnIn in = scn_in(ctx, SCN_ASK);
++	const HqmMask* m = scn_in_masks(ctx, &in);
++	memcpy(in.a, scn_last, sizeof(in.a));
++	const ScnEvent* e = scn_event(scn_ctx, &in, NULL, 0, NULL, 0, m);
++	return e != NULL && e->answer;
++}
++
++// Around the draw of an object of n vertices at `offset`; `rec` is its record (rn = 0:
++// none) and `id` its name (hqs_id). First what is wrong below it is set, if it does not only
++// bring solid colours.
++static void scn_before(WebGPURenderContext* ctx, const u32* rec, size_t rn, const uint64_t id[2], u32 transform_id, u32 cxform_id)
++{
++	static ScnPaint* c = NULL; static size_t cap = 0;
++	if (scn_ctx == NULL || ctx->mask_capture_depth > 0) return;
++	ScnIn in = scn_in(ctx, SCN_BEFORE);
++	const HqmMask* m = NULL;
++	size_t items = 0;
++	if (rn != 0 && g_over_kind == 1)
++	{
++		uint64_t h[2] = { 11, 12 };
++		m = scn_in_masks(ctx, &in);
++		scn_in_cut(&in);
++		in.flags |= SCN_SCANNED | (hairline_xform[(size_t) transform_id * 16 + 11] == 1.0f ? SCN_OWN_CACHE : 0u);
++		in.id[0] = id[0]; in.id[1] = id[1];
++		in.frame[0] = hqs_frame[0]; in.frame[1] = hqs_frame[1];
++		for (size_t i = 0; i < rn; i += SCN_HEAD + rec[i + 1] + 2 * (size_t) rec[i + 4])
++		{
++			ScnPaint* q = (ScnPaint*) hqs_grow(c, &cap, items + 1, sizeof(*c));
++			if (q == NULL) return;
++			c = q;
++			c[items] = scn_paint(ctx, rec[i + 2], rec[i + 3], cxform_id);
++			hqs_hash(h, &c[items++], sizeof(*c));
++		}
++		in.paint = h[0];
++		if (scn_hold_from(ctx) != NULL) in.flags |= SCN_COPYABLE;
++	}
++	else rn = 0;
++	const ScnEvent* e = scn_event(ctx, &in, rec, rn, c, items, m);
++	scn_now.known = e != NULL && e->answer;
++	scn_own = 1;
++}
++
++static void scn_after(WebGPURenderContext* ctx, size_t offset, size_t n, u32 transform_id)
++{
++	scn_own = 0;
++	if (scn_ctx == NULL || ctx->mask_capture_depth > 0) return;
++	ScnIn in = scn_in(ctx, SCN_AFTER);
++	if (!scn_now.known && !scn_bounds(ctx, offset, n, transform_id, in.a)) { in.a[0] = in.a[1] = 0; in.a[2] = in.a[3] = INT_MAX; }
++	if (scn_ev_at != 0) scn_event(ctx, &in, NULL, 0, NULL, 0, NULL);
+ }
+ 
+ // Every other draw (rp_draw), and the end of a pass (rp_end).
+ static void scn_note_draw(WGPURenderPassEncoder p)
+ {
+ 	WebGPURenderContext* ctx = scn_ctx;
+-	if (ctx == NULL) return;
++	if (ctx == NULL || scn_busy) return;
+ 	if (p != ctx->render_pass) { scn_last_ok = 0; return; }   // a filter's
+-	if (scn_top() == NULL || ctx->mask_capture_depth > 0) return;
+-	scn_flush(ctx);
+-	if (scn_last_ok == 2) scn_lay(ctx);
+-	else
+-	{
+-		if (scn_filtered) scn_break(ctx, 1);
+-		scn_forget(scn_scissor_on ? scn_scissor : NULL);
+-	}
+-	scn_last_ok = 0;
++	if (ctx->mask_capture_depth > 0) return;
++	ScnIn in = scn_in(ctx, SCN_NOTE);
++	const HqmMask* m = NULL;
++	scn_in_cut(&in);
++	if (scn_last_ok == 2) { in.flags |= SCN_IS_LAYER; m = scn_in_masks(ctx, &in); scn_in_layer(&in); }
++	else if (scn_filtered) in.flags |= SCN_FILTERED;
++	const ScnEvent* e = scn_event(ctx, &in, NULL, 0, NULL, 0, m);
++	if (e == NULL || e->answer) scn_last_ok = 0;
+ }
+ 
+ static void scn_note_end(WGPURenderPassEncoder p)
+ {
+-	if (scn_ctx != NULL && p == scn_ctx->render_pass) scn_flush(scn_ctx);
++	if (scn_ctx != NULL && !scn_busy && p == scn_ctx->render_pass) scn_flush(scn_ctx);
+ }
+ 
+ static void scn_push(const WebGPURenderContext* ctx)
+ {
+ 	if (++scn_level >= SCN_LEVELS || scn_level < 0) return;
+-	scn_target[scn_level].dead = 1;
+ 	scn_last_ok = 0;
++	if (scn_ctx == NULL) { scn_target[scn_level].dead = 1; return; }
+ 	const int P = ctx->filter_pad;
+-	if (!scn_on()) return;
+-	scn_start(&scn_target[scn_level], ctx->width + 2 * P, ctx->height + 2 * P, P, 0);
+-	scn_target[scn_level].mark = scn_mark_layer;
++	ScnIn in = scn_in(ctx, SCN_PUSH);
++	in.a[0] = (int) ctx->width + 2 * P; in.a[1] = (int) ctx->height + 2 * P; in.a[2] = P; in.a[3] = scn_mark_layer;
++	scn_event(scn_ctx, &in, NULL, 0, NULL, 0, NULL);
+ }
+ 
+ static void scn_pop(void)
+ {
+-	const ScnTarget* t = scn_top();
+-	scn_last_ok = t != NULL;
+-	if (t != NULL) memcpy(scn_last, t->box, sizeof(scn_last));
++	scn_last_ok = 0;
++	if (scn_ctx != NULL)
++	{
++		const ScnIn in = scn_in(scn_ctx, SCN_POP);
++		const ScnEvent* e = scn_event(scn_ctx, &in, NULL, 0, NULL, 0, NULL);
++		scn_last_ok = e != NULL && e->answer;
++		if (scn_last_ok) memcpy(scn_last, e->box, sizeof(scn_last));
++	}
+ 	if (scn_level > 0) scn_level--;
+ }
+ 
+@@ -12241,13 +12864,38 @@ static void scn_frame(WebGPURenderContext* ctx)
+ {
+ 	scn_ctx = scn_on() ? ctx : NULL;   // NULL: the draws and passes are not followed
+ 	scn_level = -1;
+-	scn_cached = scn_last_ok = scn_own = 0;
+-	scn_held.level = -1;
+-	scn_held.copies = 0;
+-	if (!scn_on()) return;
++	scn_cached = scn_last_ok = scn_own = scn_busy = 0;
++	if (scn_ctx == NULL) return;
+ 	scn_level = 0;
+-	scn_ground = (u32) ctx->red | (u32) ctx->green << 8 | (u32) ctx->blue << 16 | 0xFF000000u;
+-	scn_start(&scn_target[0], ctx->width, ctx->height, 0, 1);
++	if (scn_ev_at < scn_ev_n)   // the last frame had fewer events than the one before
++	{
++		scn_mem_n = scn_ev[scn_ev_at].mem;
++		scn_out_n = scn_ev[scn_ev_at].out;
++		scn_ev_n = scn_ev_at;
++		if (scn_mem_mask >= scn_mem_n) scn_mem_mask = 0;
++		if (scn_saved.at > scn_ev_n) scn_saved.at = 0;
++	}
++	scn_ev_at = 0;
++	scn_same = scn_keep_on() && scn_ev_n != 0;
++	if (!scn_same) { scn_ev_n = scn_mem_n = scn_out_n = scn_mem_mask = 0; scn_saved.at = 0; }
++	ScnIn in = scn_in(ctx, SCN_FRAME);
++	in.a[0] = (int) ctx->width; in.a[1] = (int) ctx->height;
++	in.a[3] = (int) ((u32) ctx->red | (u32) ctx->green << 8 | (u32) ctx->blue << 16 | 0xFF000000u);
++	scn_event(ctx, &in, NULL, 0, NULL, 0, NULL);
++}
++
++static void scn_events_free(void)
++{
++	for (int i = 0; i <= SCN_LEVELS; i++)
++	{
++		ScnTarget* t = &scn_saved.t[i];
++		free(t->px); free(t->top); free(t->st); free(t->wrong); free(t->cell);
++	}
++	memset(&scn_saved, 0, sizeof(scn_saved));
++	free(scn_ev); free(scn_mem); free(scn_out);
++	scn_ev = NULL; scn_mem = NULL; scn_out = NULL;
++	scn_ev_n = scn_ev_cap = scn_ev_at = scn_mem_n = scn_mem_cap = scn_mem_mask = scn_out_n = scn_out_cap = 0;
++	scn_same = 0;
+ }
+ 
+ static void scn_free(void)
+@@ -12260,6 +12908,7 @@ static void scn_free(void)
+ 	}
+ 	scn_level = -1;
+ 	scn_ctx = NULL;
++	scn_events_free();
+ 	if (scn_held.bg) wgpuBindGroupRelease(scn_held.bg);
+ 	if (scn_held.t) wgpuTextureRelease(scn_held.t);
+ 	memset(&scn_held, 0, sizeof(scn_held));
+@@ -12666,7 +13315,7 @@ void render_webgpu_draw_shape(WebGPURenderContext* ctx, size_t offset,
+ 	const u32* rec = scn_next.set ? scn_next.rec : NULL;
+ 	const size_t rn = scn_next.set ? scn_next.n : 0;
+ 	scn_next.set = 0;
+-	scn_before(ctx, rec, rn, transform_id, cxform_id);
++	scn_before(ctx, rec, rn, scn_next.id, transform_id, cxform_id);
+ #endif
+ #if FILL_PREMUL
+ 	const u32* fill_v = offset >= ctx->dynamic_vertex_base
+@@ -12679,7 +13328,7 @@ void render_webgpu_draw_shape(WebGPURenderContext* ctx, size_t offset,
+ 	if (premul) restore_draw_pipeline(ctx);
+ #endif
+ #if SCN
+-	scn_after(ctx, rec, rn, offset, num_verts, transform_id, cxform_id);
++	scn_after(ctx, offset, num_verts, transform_id);
+ #endif
+ }
+ 
