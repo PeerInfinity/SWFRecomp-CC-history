@@ -56,3 +56,13 @@ Wave 2 is delivered. `w2-browser-text` is not landed: it conflicts with row 11 i
 | 16 | `519b70dc5`: `w3-text-edges` | +17 new rows, pass | +17 new rows, pass; six `text_cxform` rows, `avm2_text_high`, `acid-textfield-scroll`, `text/auto_size/{height,return,width}` closer, pass to pass; `acid-text-6` 42 to 18 and 447 to 360, still failing; `visual/filters/bevel_*`, `glow_with_alpha_strength` 6 channels closer | see 15 |
 
 CI on rows 13 to 16: graphics (images) `51937965572` or `51937963465`, no-graphics the other, both `categories=full`, code `519b70dc5`.
+
+| # | Landing | Trace | Pixels | Checked here before the commit |
+|---|---|---|---|---|
+| 17 | `a5ba2aa05`: `w3-scene-merge` (with `w2-browser-text`), browser builds only; the limit of `avm1_child_places_low` lowered to its count | no row moves | no row moves | 25 rows with pictures, every number inside its limit; both browser modes link; N timed and looked at on a real GPU (`gpu-timing-2026-12-25/README.md`, third window) |
+
+## FINAL runs
+
+Graphics `51947942400` (full, images), no-graphics `51947957017` (full), code `a5ba2aa05`. Expected: rows 13 to 17 on interim 2, so 27 new rows, all pass, on both axes.
+
+**Rows 13 to 16, no-graphics `51937965572` (results `20e16ecb1`): 5,523 pass / 81 / 77 of 5,681.** Against `91e749ca3` 104 new rows, all pass; no other move.
