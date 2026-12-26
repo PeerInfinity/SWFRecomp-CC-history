@@ -46,3 +46,23 @@ Scenes that stand still cost nothing more. What moves still does.
 | 2 (replay, and a look in every frame) | 6.8 / 8.5 | 32 | 100 % |
 
 The replay runs outside the time that is counted as CPU of the frame, so its cost shows only in the frames. **One look at what is under the mouse takes about 18 ms in N in every mode** (p95 of mode 0), ten times what the bench movies of `w1-button-events` showed. With the mouse at rest N has 92 to 94.
+
+# The second window, 2026-12-26 01:06 to 01:29 PT: games played, and the mouse again
+
+The box was busy (load 11 to 12), so its numbers compare only with each other. Script `play.sh`, output `play.out`, plans in `plans/`.
+
+**Played** with `button_events` 0, 1 and 2, clicks sent as move, press and release in one task (within one frame): N (menu, episode, level), Snake and Doodle Jump (start, game over, start again), Seedling (AVM2, not affected). No difference seen between the three, no error in the console.
+
+**N with the mouse moving all the time**, 2 rounds; `fast` = master `38475b7f0` + the prototype rebased by `w2-browser-input` + the first interim of `w3-mouse-speed` (`92c8a5622`):
+
+| build | mode | CPU of the frame p50 / p95 | frames a second, of 120 | longest gap |
+|---|---|---|---|---|
+| master + prototype | 0 (today) | 7.9 / 30.7 | 66 | 46 ms |
+| | 1 | 7.6 / 10.1 | 53 | 49 ms |
+| fast | 0 | 7.7 / 12.4 | 78 | 25 ms |
+| | 1 | 7.5 / 9.7 | **71** | 28 ms |
+| | 2 | 6.6 / 9.3 | 63 | 29 ms |
+
+**Profile of N** (`prof_win.py`, function names kept, mode 0, 8 s): `tagMouseRoll` 4.5 s, in it the search for handler names 3.4 s (`takesMouse`, `propsHaveButtonHandler`), boxes of clips 1.0 s, sorting 0.5 s.
+
+**`tools/browser-test/input_probe`** (landing 12, headless Chrome): 60 of 64, then `avm1_input` alone twice: 25 of 27. What fails is one drag: press and move fell into one slow frame, and the clip was picked up 6 to 13 px off. That is today's one look a frame; with the prototype each event is played. The two touch checks that failed first passed when the box was calmer.
