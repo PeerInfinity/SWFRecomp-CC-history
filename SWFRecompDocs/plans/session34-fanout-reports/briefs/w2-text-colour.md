@@ -1,0 +1,12 @@
+**Text placed with a colour transform is drawn in its own colour (IMPLEMENTATION, pixels; seen by players, not only by tests).**
+
+Two slots of wave 1 found the same fault from two sides: a DefineText (static text) or a text field that is placed straight on a timeline with a colour transform (alpha, tint, brightness) ignores it, and a DefineText whose records have two colours is drawn in one. `later_text` of `w1-pixel-small`: placed at alpha .55, Flash's darkest channel is 116, ours 0.
+
+1. **Static text.** `render_single_object` passes `ch->cxform_id` and never the placement's; `render_display_list` composes the two (`w1-pixel-small-report.md`, leads 2; `w1-font-ramp-report.md`, "New unclaimed leads"). Captures in hand: `wave-1-captures/w1-font-ramp/tints.png` (movie: `w1-font-ramp/make_probes2.py`), `wave-1-captures/w1-pixel-small/later_text.direct.png`. Find every path that draws a DefineText: root and nested clip, AVM1 and AVM2, a loaded child movie, a button state, under a mask, in a cached clip, a tween of the transform (PlaceObject with move), LOW and HIGH, normal and "advanced" text.
+2. **Two colours in one DefineText.** Each text record keeps its own colour, with alpha for DefineText2. Find out why `tints` shows one; other movies with several colours may work, so say exactly when it fails.
+3. **Fields** (DefineEditText placed with a transform; also `Color.setRGB` / `setTransform` and `MovieClip.transform` on the clip around it, `_alpha` on the field, border and background too). `avm1_edittext_placed_cxform` passes: find out what it covers and what is left.
+4. **Light text** in "advanced" mode is judged by the colour after the transform (`w1-font-ramp-report.md`): keep that right.
+
+Write one or two movies that show all of it (every combination of 1 to 3 that you can put on one stage, AVM1 at version 8 and AVM2), push them with an interim report in your first hour under LOCAL ORACLE REQUESTS (`direct_shot.py`, LOW and HIGH); pictures come to `wave-2-captures/w2-text-colour/`. The pictures become `regression/` fixtures. The rule: Flash draws whole levels (playbook §32).
+Browser builds: the same code should serve them; read the `#ifdef` nesting of each function you change with `gcc -E`, and say what you could not check.
+Files: the text paths of `tag.c` (`render_single_object`, `render_display_list`), `avm2_display.c` and `avm2_text.c` where they place static text, the recompiler's DefineText only if item 2 needs it. Sibling: `w2-group-alpha` (blend groups in `render_webgpu.c`), `w2-browser-text`.

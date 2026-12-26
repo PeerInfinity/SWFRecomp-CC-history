@@ -89,7 +89,7 @@ cannot run it in the cloud.
   Older statements (s29: "exact x on 4 sub-scanlines", the s29 LOW stroke raster) are WRONG models: do not use them.
   **A new way to draw must call `filter_ext_note_draw`, or a filter cuts it away.** Kill switches: `SWF_HIGH_SCAN=0/1/2`, `SWF_HIGH_SCENE=0`, `SWF_BITMAP_MIP=0`, `SWF_FILTER_BOUNDS=0`.
 - **Captures you can use at once:** `session32-fanout-reports/wave-1-captures/README.md` and `session32-fanout-reports/pre-launch-oracles/README.md` list every s32 capture and what it shows;
-  `session34-fanout-reports/pre-launch-oracles/README.md` lists the ones of this session, and every `wave-*-captures/README.md` of `session33-fanout-reports/` those of session 33. `git -C /root/history pull` before you ask for a capture.
+  `session34-fanout-reports/pre-launch-oracles/README.md` lists the ones of this session (and `wave-1-captures/README.md`), and every `wave-*-captures/README.md` of `session33-fanout-reports/` those of session 33. `git -C /root/history pull` before you ask for a capture.
 - **The oracle replays a mouse** (`run_trace.py --mouse`, Linux, plays `input.json` after a given log line). No keys except typed text. `run_image.py` does not bring child movies along; `direct_shot.py` does.
 - **s31/s32 traps:** a golden can be Flash and still be the wrong quality (a LOW recording graded at HIGH): ask for both qualities before you fit a rule.
   Two rules fitted to ONE capture were refuted by the next one: hold a capture or a corpus row out of the fit. `gcc -E` with a missing include path
@@ -98,7 +98,7 @@ cannot run it in the cloud.
   wall-clock nondeterministic in tie/catch-up cases, so ask for several captures and grade with a bound check; ask for
   `--log-warnings` where the golden has `Warning:` lines. Max 4 parallel Linux captures, so keep requests tight.
 
-## Flash fixes (`ruffle-tests/flash_fixes/`, 213 entries)
+## Flash fixes (`ruffle-tests/flash_fixes/`, 216 entries)
 
 The maintainer (2026-11-24): match Flash, not Ruffle; document every Ruffle≠Flash difference; store fixes for bad Ruffle goldens
 and re-apply them after every download. `download_tests.sh` runs `apply_flash_fixes.py` at its end, so a fixed golden is
@@ -114,7 +114,7 @@ what you and CI grade against (the original is kept as `<file>.upstream`). Read 
 
 ## Baseline — read fresh (verify before implementing anything)
 
-- **Code baseline: SWFRecomp-CC `origin/master` as you fetch it** (the last graded code is `ecd4d7731`; later commits are the recompiler page, docs and results). Your *before* leg is always `origin/master`.
+- **Code baseline: SWFRecomp-CC `origin/master` as you fetch it.** Wave 1 of this session is on it (`6b6307ab5`; expected results in `LEDGER.md`), so there are 53 new `regression` rows since the run of record below. Your *before* leg is always `origin/master`.
 - **Graphics run of record `51879825415`** (results `d97cfacaf`, pictures included): trace 5,577 rows, 5,421 pass, 81 `ruffle_matched`, 75 failing; pictures 870 pass, 41 fail, 9 ignored.
   No-graphics `51879827536` (results `91e749ca3`): 5,419 / 81 / 77; it differs only by `audio/aac` and `avm2/audio_computespectrum`. **Never quote a total from a brief; read it.**
   133 of the rows that do not pass are per-version variants (`__fpN`: they record an older player, and the runtime has no version knob: NOT work). The 23 bare rows each have a verdict (register §1a, `ruffle-tests/policy/`).
