@@ -134,7 +134,9 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 - #12: graphics (full, images) 51858307825 and no-graphics (full) 51858310602, both on `e9ecbed1f`: landings 58 to 61 (results `d8f376f37`, `ee7be363e`; baselines `762396f14`, `f06c8488e`). **0 regressions in either mode.** "WASM link-smoke" is green in both.
   Trace: graphics 5,391 pass / 81 ruffle_matched / 76 output_mismatch of 5,548, no-graphics 5,389 / 81 / 78. `avm1_loaded_clips_order`, red since landing 50, passes; all 13 new rows pass.
   Pictures: 854 pass / 41 fail / 9 ignored of 904 (844 / 41 / 9 of 894). The ten new ones pass, none lost.
-- #13: running since 15:58 PT on `a9af2899b`: 51867332619 (graphics, full, images) and 51867335084 (no-graphics, full), landings 62 to 64 (65 and later are graded with the final run). Baselines `d8f376f37`, `ee7be363e`.
+- #13: graphics (full, images) 51867332619 and no-graphics (full) 51867335084, both on `a9af2899b`: landings 62 to 64 (results `cb6bb41c1`, `c40aaac6a`; baselines `d8f376f37`, `ee7be363e`). **Ledger-exact, 0 regressions in either mode.** "WASM link-smoke" is green in both. Landing 65 and later are graded with the final run.
+  Trace: graphics 5,413 pass / 81 ruffle_matched / 75 output_mismatch of 5,569, no-graphics 5,411 / 81 / 77. `avm1_root_place_after_loaded_movie` passes; all 21 new rows pass.
+  Pictures: 865 pass / 41 fail / 9 ignored of 915 (854 / 41 / 9 of 904). The eleven new ones pass, none lost. Farther, as priced: `acid-text`, `acid-chars`, `acid-color-0`, `duplicate_font`, `away3d_advanced_shallow_water_demo`.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 
