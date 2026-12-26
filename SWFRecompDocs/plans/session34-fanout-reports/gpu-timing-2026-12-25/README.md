@@ -66,3 +66,22 @@ The box was busy (load 11 to 12), so its numbers compare only with each other. S
 **Profile of N** (`prof_win.py`, function names kept, mode 0, 8 s): `tagMouseRoll` 4.5 s, in it the search for handler names 3.4 s (`takesMouse`, `propsHaveButtonHandler`), boxes of clips 1.0 s, sorting 0.5 s.
 
 **`tools/browser-test/input_probe`** (landing 12, headless Chrome): 60 of 64, then `avm1_input` alone twice: 25 of 27. What fails is one drag: press and move fell into one slow frame, and the clip was picked up 6 to 13 px off. That is today's one look a frame; with the prototype each event is played. The two touch checks that failed first passed when the box was calmer.
+
+# The third window, 2026-12-26 03:33 to 03:43 PT: N at the end of the session
+
+Box quiet (load 0.3 to 0.6), 2 rounds each, medians. Script `timeN.sh`, output `timeN.out`. `s34` = master `8bffd1d6b` + browser-exact, buttons the old way (what the public page did); `s34c` = `519b70dc5` (landings 13 to 16); `s34d` = the same + `w3-scene-merge`.
+
+| build | setting | CPU of the frame p50 / p95 | frames a second, of 120 | longest gap |
+|---|---|---|---|---|
+| **mouse moving all the time** | | | | |
+| `s34` | `button_events=0` | 6.1 / 24.7 | 75.5 | 36 ms |
+| `s34c` | default (1) | 5.6 / 7.1 | **83.3** | 23 ms |
+| `s34d` | default (1) | 5.6 / 7.1 | **83.3** | 24 ms |
+| **mouse at rest** | | | | |
+| `s34` | `button_events=0` | 5.6 / 7.2 | 93.8 | 19 ms |
+| `s34d` | default (1) | 5.7 / 7.4 | 93.2 | 20 ms |
+| `s34d` | `scene=1&blend=1` | 11.3 / 13.4 | 63.0 | 26 ms |
+
+The button change costs nothing, and the look-up pays for more than itself. `scene` and `blend` stay off: N would lose a third of its frames (57 before the scene merge, 63 now).
+
+**Played the same night** (03:00 to 03:10, `playc.sh`, `s34c`): N, Snake, Doodle Jump, Tetris, Seedling look and act as before, no console errors. In Tetris a click within one frame now starts the game; the old way it was lost.

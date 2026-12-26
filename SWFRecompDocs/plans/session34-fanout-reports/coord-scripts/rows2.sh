@@ -2,7 +2,7 @@
 # rows2.sh <out dir> <mode options or ''> <list file>...: each line of a list is "<suite> <row>"; runs all rows 5 at a time under
 # the CPU lock (first the recompiler is rebuilt); prints one short line per row: trace status, wrong channels / their limit
 O=$1; export O M="$2"; shift 2; mkdir -p $O; cd ~/CC/SWFRecomp-CC; exec 9>/tmp/swfrecomp-cpu.lock; flock 9
-cmake --build SWFRecomp/build -j4 2>&1 | grep -E 'error|Built' ; cat "$@" | sort -u > $O/rows.txt
+cmake --build SWFRecomp/build -j4 2>&1 | grep -E 'error' ; cat "$@" | sort -u > $O/rows.txt
 one() { python3 ruffle-tests/verify_output.py --tests-dir=ruffle-tests/tests/swfs/$1 --test=$2 $M --recompile --json $O/${2//\//_}.json > $O/${2//\//_}.log 2>&1; }; export -f one
 head -1 $O/rows.txt | xargs -L1 bash -c 'one $0 $1'; tail -n +2 $O/rows.txt | xargs -P5 -L1 bash -c 'one $0 $1'
 python3 - $O <<'P'
