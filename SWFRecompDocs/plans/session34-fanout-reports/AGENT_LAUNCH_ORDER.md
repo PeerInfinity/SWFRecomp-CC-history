@@ -15,3 +15,12 @@ Baseline: graphics and pictures `51879825415`, no-graphics `51879827536`, both a
 | 6 | w1-pixel-small | session_018CoDi4YpGU4qYwJE22gYB7 |
 | 7 | w1-avm1-names | session_018CoDi6BVfuAZ7oZuWaYx2q |
 | 8 | w1-mouse-rest | session_018CoDi6mbG5etQuvjEk5AX8 (20:39) |
+
+## Wave 2 (2026-12-25, 22:53 PT, base master `6b6307ab5`, coordinator `s34-coordinator-2`)
+
+| # | slug | session |
+|---|---|---|
+| 9 | w2-text-colour | session_018CoDi6MonGdPppNJGtsiU6 |
+| 10 | w2-group-alpha | session_018CoDi5YiaY6GpiSris7QWE |
+| 11 | w2-browser-input | session_018CoDi7GXogqtTyKC4m3EXi |
+| 12 | w2-browser-text | session_018CoDi6nR8XJKgWzYQaM5ow |
