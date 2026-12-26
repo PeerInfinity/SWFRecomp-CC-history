@@ -36,4 +36,5 @@ More leads for wave 2: a mouse release outside the canvas is never heard, `onMou
 
 | # | Landing | Trace | Pixels | Checked here before the commit |
 |---|---|---|---|---|
-| 10 | `w2-text-colour` | +6 new rows, pass, both modes | +6 new rows, pass; rows with tinted or faded text, a text of several colours or a tinted AVM2 object with a filter may come closer | the six rows and three older ones, numbers as in the report; browser link (`9255b79e7`). No-graphics rows: still to run here |
+| 10 | `w2-text-colour` | +6 new rows, pass, both modes | +6 new rows, pass; rows with tinted or faded text, a text of several colours or a tinted AVM2 object with a filter may come closer | the six rows and three older ones, numbers as in the report; browser link (`9255b79e7`). Four of the six new rows without graphics: pass |
+| 11 | `w2-group-alpha` | +18 new rows, pass | +18 new rows, pass; `avm1_nested_blend_crop_{low,high}` pass to pass, exact now (0 off); no other verdict change expected | the 20 rows and three neighbours, numbers as in the report; `from_shumway/acid/acid-mask` and `acid-blend-2` (0 off); two rows without graphics; browser link (`7cdcd1d28`). `avm1_child_places_high` needs 11 s of the 30 s limit on a box with load 14, and ran out of time once beside three others: watch it in CI |
