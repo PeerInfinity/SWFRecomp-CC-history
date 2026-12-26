@@ -1,18 +1,36 @@
 # w7-field-variables, SECOND DELIVERY: text fields that get their text through a variable
 
-Status: second delivery, ready; its patch is made once the first one is on `origin/master`. Until then `w7-field-variables.patch` is the first delivery's.
+Status: final, on `origin/master` `a9af2899`, which holds the first delivery. `w7-field-variables.patch` is the second delivery only.
 
 ## What is new in the second delivery
 
-- **A clip that a script makes in a later frame takes its field, as in Flash.** The exception, measured: the field is inside another clip **and** its path is relative (`late.q`). SetVariable or SetMember, the frame of the write and a text of the field's own make no difference.
-- **The first delivery broke these cases.** It bound no such field. Master `e9ecbed1` passes both new fixtures, so landing the first delivery alone is a regression in them.
-- **New fixtures**, text only, Flash's traces: `avm1_field_variable_late` (8 lines), `avm1_field_variable_made` (25 lines).
-- Re-run on this change, all pass, pictures at 0 px: the seven fixtures, `avm1_edittext_path_variable_scope`, `_same_frame`, `avm1/textfield_variable`, `DefineEditTextVariableNameTest`. The two new ones pass in no-graphics mode too. The other numbers below are the first delivery's.
-- **Ledger addition:** `regression/avm1_field_variable_late`, `regression/avm1_field_variable_made`: new, trace pass, no picture. No other row is expected to change.
-- **Not measured:** a field inside a clip with a relative path, when the timeline places the clip in a later frame. Ours binds it; master does not. `requests5/` asks.
-- New files: `ruffle-tests/tests/swfs/regression/avm1_field_variable_late/` and `avm1_field_variable_made/` (`test.swf`, `test.toml`, `output.txt` each).
+- **A clip that comes after its field takes it, as in Flash,** in the same frame or a later one. Flash looks for that clip **from the root**, also when the path is relative and the field is inside another clip: `c.v` leads to `_root.c`, not to the clip `c` beside the field. A field that was bound before finds its own clip again when it is put back. One rule explains all five captures (`tfWaitingClip`, `action.c`).
+- **The first delivery broke some of these cases.** Master before it (`e9ecbed1`) passed `_late` and `_made`; `a9af2899` fails both. This patch repairs them.
+- **New fixtures**, text only, Flash's traces: `avm1_field_variable_late` (8 lines), `avm1_field_variable_made` (25), `avm1_field_variable_nested` (4), `avm1_field_variable_deep` (4).
+- **Ledger addition:** `regression/avm1_field_variable_late`, `_made`, `_nested`, `_deep`: new, trace pass, no picture. No other row is expected to change.
+- New files: `ruffle-tests/tests/swfs/regression/avm1_field_variable_late/`, `avm1_field_variable_made/`, `avm1_field_variable_nested/`, `avm1_field_variable_deep/` (`test.swf`, `test.toml`, `output.txt` each).
 
-# First delivery
+Changed outside the patch, take them from the branch: `ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md` (the entry on variables of AVM1 text fields) and `ruffle-tests/tests/swfs/regression/README.md` (two rows).
+
+### Before and after
+
+Clean `a9af2899` against the patch, same machine, `--mode=graphics`:
+
+| Test | Master | Patch |
+|---|---|---|
+| `avm1_field_variable_late` | fail, 1 of 8 lines | pass |
+| `avm1_field_variable_made` | fail, 16 of 25 lines | pass |
+| `avm1_field_variable_nested` | fail, 3 of 4 lines | pass |
+| `avm1_field_variable_deep` | fail, 3 of 4 lines | pass |
+| the five fixtures of the first delivery | pass, 0 px | pass, 0 px |
+| `avm1_edittext_path_variable_scope`, `_same_frame`, `avm1/textfield_variable`, `DefineEditTextVariableNameTest` | pass | pass |
+
+- **32 other rows, none changed**, trace and px count alike: the avm1, Shumway, Gnash and `visual/text` rows with bound fields that I ran for the first delivery, `loadVariables`, loaded movies, `TextField`, `MovieClip`.
+- **No-graphics mode:** all nine fixtures pass.
+- **Browser** (emsdk 5.0.0, function only): it links without warnings, `root` and `clip` are at 0 px, and the traces of `_deep` and `_made` equal Flash's.
+- **Render canary:** not run. The patch changes only which clip a waiting field is bound to.
+
+# First delivery (landed as `b21b3133`; its numbers are from that time)
 
 Branch `fanout/w7-field-variables`, on `origin/master` `e9ecbed1`.
 
@@ -53,11 +71,8 @@ Now every write ends in one function, `tfVariableWritten` (`action.c`), in all b
 | `undefined` written | empty in SWF 6, "undefined" from SWF 7 |
 | `delete` | the text stays |
 | `addProperty` on the variable | as if `undefined` were written; the getter is not asked |
-| the field's clip comes later in the same frame | bound (`DefineEditTextVariableNameTest`) |
 | the field's clip goes away and is placed again | bound again (`avm1/textfield_variable`) |
-| never bound, path from `_root` or field on the root; the timeline places or a script makes the clip in a later frame | bound (`avm1_field_variable_late`, `_made`) |
-| never bound, relative path, field inside a clip; a script makes the clip in a later frame | not bound (`avm1_field_variable_made`, `avm1_edittext_path_variable_scope`) |
-| never bound, relative path, field inside a clip; the timeline places the clip in a later frame | **not measured**; ours binds it, master does not |
+| never bound; the timeline places or a script makes the clip after the field, in the same frame or later | bound, if the path leads there from the root (`avm1_field_variable_late`, `_made`, `_nested`, `_deep`, `DefineEditTextVariableNameTest`) |
 
 Also fixed on the way: `tellTarget("")` in a script of a loaded movie's own timeline went back to `_root` instead of the loaded movie (`action_queue.c`, `aq_dispatch_script`). This merged with `w2-enterframe-goto`'s change in the same function.
 
@@ -143,13 +158,4 @@ Two clips of `_values_*` were called `number` and `object` in the captured movie
 
 ## LOCAL ORACLE REQUESTS
 
-FLASH: `w7-field-variables/requests5/avm1_field_variable_nested`, trace, 10 frames, direct. Four fields inside clips, with relative paths:
-
-| Case | The clip | Ours | Master |
-|---|---|---|---|
-| `placed` | the holder's timeline places it two frames later | `lil` | empty |
-| `again` | the timeline places it, removes it, places it again | `lil` | empty |
-| `onroot` | a script makes a clip of that name on the root instead | empty | `lil` |
-| `up` | `_parent.d.v`; a script makes `_root.d` | empty | empty |
-
-If Flash shows `onroot`, it looks up a waiting path from the root and not from the field's clip.
+none
