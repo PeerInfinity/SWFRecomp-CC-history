@@ -38,3 +38,8 @@ More leads for wave 2: a mouse release outside the canvas is never heard, `onMou
 |---|---|---|---|---|
 | 10 | `w2-text-colour` | +6 new rows, pass, both modes | +6 new rows, pass; rows with tinted or faded text, a text of several colours or a tinted AVM2 object with a filter may come closer | the six rows and three older ones, numbers as in the report; browser link (`9255b79e7`). Four of the six new rows without graphics: pass |
 | 11 | `w2-group-alpha` | +18 new rows, pass | +18 new rows, pass; `avm1_nested_blend_crop_{low,high}` pass to pass, exact now (0 off); no other verdict change expected | the 20 rows and three neighbours, numbers as in the report; `from_shumway/acid/acid-mask` and `acid-blend-2` (0 off); two rows without graphics; browser link (`7cdcd1d28`). `avm1_child_places_high` needs 11 s of the 30 s limit on a box with load 14, and ran out of time once beside three others: watch it in CI |
+| 12 | `w2-browser-input` | no row moves | no row moves | 12 mouse and wheel rows in both modes; both hosts of `docs/recompiler` build (the AVM2 one did not on the master before); Flash's answer to its question agrees (`wave-2-captures/w2-browser-input/README.md`); `38475b7f0`. The probe in a browser: still to run here |
+
+Wave 2 is delivered. `w2-browser-text` is not landed: it conflicts with row 11 in the scene code, slot `w3-scene-merge` brings it onto master.
+
+## Interim CI #2: `51924604213` (graphics, full, images, `38475b7f0`), rows 10 to 12
