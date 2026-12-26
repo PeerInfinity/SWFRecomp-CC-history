@@ -26,3 +26,14 @@ For closeout: register §1b (curve steps up to version 12) is closed by #1; the 
 Interim CI #1: run `51911466002`, graphics, `categories=full`, `images=true`, code `6b6307ab5` (landings 0 to 9). No no-graphics leg: none of them touches no-graphics-only code.
 
 More leads for wave 2: a mouse release outside the canvas is never heard, `onMouseWheel` never fires in browsers, the origin of an AVM2 frame rectangle is not added to the mouse, `verify_output.py --wasm` does not link for AVM1, order of keys and mouse within one gap (`w1-button-events`); still scenes built again each frame, `cm_unfold` without a limit, text lines 1 px low in `avm1_text_zones_static` in browser builds (`w1-browser-exact`); near-equal fonts, ties at LOW, side and top edges of fields (`w1-text-ties`); `super` on clips and variables of placed fields (`w1-avm1-names`); a strip tie at LOW and morph leftovers (`w1-curve-steps`).
+
+## Interim CI #1 graded (`51911466002`, results commit `4c80e3a0c`)
+
+- **Trace: 5,474 pass / 81 / 75 of 5,630.** 53 new rows, all pass (5 + 4 + 7 + 16 + 6 + 15, as in rows 1 to 6). No other move.
+- **Pictures: 904 pass / 40 fail / 9 ignored of 953.** 33 new, all pass; `acid-text` fail to pass with 0 off (row 7). No other verdict changed. 18 rows are closer to their golden or exact.
+- Farther from their golden, all unchanged in verdict: `avm2/away3d_advanced_shallow_water_demo` 3,612 to 3,682 and `acid-text-6/frame5` 276 to 447 (both named in the font report: a misplaced line; a golden with only 0 and 255, which is not how Flash draws "advanced" text); `avm1_turned_widths_high` 255 to 258 and `lowq_static_text` 2,271 to 2,277 (one or two pixels).
+- Flash fixes: 216 applied, none stale or taken over upstream. No new upstream rows.
+
+| # | Landing | Trace | Pixels | Checked here before the commit |
+|---|---|---|---|---|
+| 10 | `w2-text-colour` | +6 new rows, pass, both modes | +6 new rows, pass; rows with tinted or faded text, a text of several colours or a tinted AVM2 object with a filter may come closer | see the commit |
