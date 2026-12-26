@@ -43,3 +43,7 @@ More leads for wave 2: a mouse release outside the canvas is never heard, `onMou
 Wave 2 is delivered. `w2-browser-text` is not landed: it conflicts with row 11 in the scene code, slot `w3-scene-merge` brings it onto master.
 
 ## Interim CI #2: `51924604213` (graphics, full, images, `38475b7f0`), rows 10 to 12
+
+- **Trace: 5,498 pass / 81 / 75 of 5,654.** 24 new rows (6 + 18), all pass; no other move.
+- **Pictures: 928 pass / 40 fail / 9 ignored of 977.** 24 new, all pass with the numbers of the reports; `avm1_nested_blend_crop_{low,high}` 264 and 343 to 0. No other picture changed by a single channel.
+- **`WASM link-smoke` failed**: row 11 calls `renderer_group_ground` in `tag.c` outside `#ifndef NO_GRAPHICS`. GCC only warns, so native no-graphics builds were green; the browser compiler refuses it. Only `build_test.sh trace_swf_4 wasm` shows it: **check both browser modes of a landing that adds a renderer call.**
