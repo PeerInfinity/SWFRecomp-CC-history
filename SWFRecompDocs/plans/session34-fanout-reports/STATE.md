@@ -1,6 +1,7 @@
-# Session 34: coordinator state (2026-12-25, before a WSL restart)
+# Session 34: coordinator state
 
-- No cloud slot launched, no CI run started, nothing changed in the main repo (master `daa946bd9`).
-- Baseline: graphics `51879825415`, no-graphics `51879827536`, as in the brief.
-- Next: finish the captures (`pre-launch-oracles/README.md`), write `BRIEFS_COMMON.md` (from session 33's), briefs and prompts, push, then launch wave 1 one slot after another.
-- The scratchpad is lost at a restart: copy session 33's `coord-scripts/` again (mind the old scratchpad path in every `S=` and the session link in `ci.sh`).
+- Wave 1 (8 slots) is out: `AGENT_LAUNCH_ORDER.md`. Watcher: `coord-scripts/watch_push.sh <state file>`, exits at every push to a `fanout/*` branch; start it again after each.
+- Main repo: `0a73f053a` (five goldens taken with the movie as the root) is not graded yet; it goes with interim #1.
+- Peers after the WSL restart: `user-decisions-liaison-26` (questions for the maintainer), `repo-cleanup-discussion-3` (REPORT BACK), `seedling-js-planning-81` (box slots). Look the sockets up with ListAgents.
+- **Must be asked before landing:** button actions at the mouse event (`w1-button-events-prototype.patch`).
+- To measure in a quiet window: `HIGH_SCENE` and `EXACT_BLEND` (`w1-browser-exact`), games N, Snake, Doodle Jump.
