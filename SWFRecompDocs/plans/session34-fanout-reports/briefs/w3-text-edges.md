@@ -1,0 +1,10 @@
+**Where text is cut: fields and static text (IMPLEMENTATION, pixels).** From the leads of `w2-text-colour-report.md`. Each is separate; a refutation is a result.
+
+1. **The letters of a field are cut one px too early at the bottom.** Flash draws them over the border's bottom row: 8 px (LOW) or 12 px (HIGH) for each field of the probes, with no transform too. AVM2 at LOW also misses the bottom right corner px of the border. Find the rule on all four sides (with and without a border, autosize, scrolled text, "advanced" text, where `w1-text-ties` found side and top edges that may lie 3 px further out, rotated fields).
+2. **Static text outside the bounds its tag gives.** Flash showed only the part inside them, seen once (the parent's text in `avm{1,2}_text_cxform_child`); `acid-text-6` leaves out the top pixel row of the first line. It may be the repaint region only. Movies: bounds that are too small on each side, drawn in frame 1, drawn again in frame 5, moved, in a sprite, under a filter; AVM1 and AVM2.
+3. **A second definition with an id that is taken:** Flash keeps the first DefineText. Does it for DefineShape, DefineSprite, DefineEditText, DefineFont, DefineBits*, DefineButton2, DefineSound, DefineMorphShape? One movie for each pair that matters, AVM1 and AVM2; Ruffle keeps the first for every character.
+4. **A device-font field with an alpha in AVM2:** its box is off by one level. Only if there is room.
+
+Write the movies first and push them with an interim report in your first hour (LOCAL ORACLE REQUESTS: `direct_shot.py`, LOW and HIGH); pictures come to `wave-3-captures/w3-text-edges/` and become `regression/` fixtures. The fixtures of `w2-text-colour` have a budget "past 20" that should fall to about 0 with item 1: lower it.
+Never commit a movie with a commercial font (`duplicate_font`).
+Files: the field paths of `action.c`, `avm2_text.c` and `tag.c`; the recompiler for item 3. Sibling: `w3-script-clips` (`render_display_list`, attached clips, button records), `w3-mouse-speed`.
