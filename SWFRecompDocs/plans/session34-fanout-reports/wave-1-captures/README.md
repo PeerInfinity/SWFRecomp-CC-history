@@ -5,3 +5,4 @@
 - `w1-pixel-small/`: `shoot_all.sh` of the slot; `.direct.png` = the movie as the pinned root, `.wrapper.png` = `run_image.py`.
   **Three movies were wrong as sent:** `crop_high_a2_v13`, `crop_low_a2_v13` and `twips_a2_v13` stopped in Flash with ReferenceError #1056 (a named child on a sealed class). Their pictures are of the same movies with a dynamic document class: `make_probes_dyn.py` beside the pictures. Take that change over before you make fixtures.
 - `w1-font-ramp/`: `direct_shot.py`, HIGH, one picture per movie (`<movie>.png`).
+- `w1-mouse-rest/`: `w1_mouse_switch`, `coord-scripts/mouse.sh`, two runs, equal.
