@@ -36,4 +36,4 @@ More leads for wave 2: a mouse release outside the canvas is never heard, `onMou
 
 | # | Landing | Trace | Pixels | Checked here before the commit |
 |---|---|---|---|---|
-| 10 | `w2-text-colour` | +6 new rows, pass, both modes | +6 new rows, pass; rows with tinted or faded text, a text of several colours or a tinted AVM2 object with a filter may come closer | see the commit |
+| 10 | `w2-text-colour` | +6 new rows, pass, both modes | +6 new rows, pass; rows with tinted or faded text, a text of several colours or a tinted AVM2 object with a filter may come closer | the six rows and three older ones, numbers as in the report; browser link (`9255b79e7`). No-graphics rows: still to run here |
