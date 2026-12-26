@@ -11,6 +11,9 @@ Baseline: graphics run `51879825415`, no-graphics `51879827536`, code `ecd4d7731
 | 4 | `w1-avm1-names` | +16 new rows, pass | none | combined check of #3 to #6 |
 | 5 | `w1-text-ties` | +6 new rows, pass | +6 new rows, pass; acid rows closer; `sprite_with_frames` further from its golden, which shows HIGH | the same |
 | 6 | `w1-pixel-small` | +15 new rows, pass | +15 new rows, pass; `edittext_selection_color` and `bitmapbuttons` further away by 1 or 2 levels, inside their limits | the same |
+| 7 | `70ac28bc0`: three expected pictures replaced by Flash's (`flash_fixes` 213 to 216) | none | `acid-text` fail to pass (0 off); `acid-chars` (3 channels, by 1) and `duplicate_font` (84 channels) stay failing | the three rows |
+| 8 | `8bffd1d6b`: mouse inside a canvas's border, padding and scaling (`w1-button-events` item 1) | none | none (browser only) | browser link |
+| 9 | `6b6307ab5`: `w1-browser-exact`, off by default | none | none | 8 picture rows pass; no browser link of this exact tree yet (Snake built from it plus the button prototype) |
 
 Merge of #5 and #6 in `lqa_glyph`: the place of the text object is `flash_text_place` of #6 at both qualities; #6's 1/8 px for fields with zones at LOW is dropped, because its one witness (`sprite_with_frames`) has a golden drawn at HIGH.
 
@@ -19,3 +22,7 @@ Leads for wave 2: static text and fields ignore the colour transform they are pl
 Limits lowered by #1 (look for a sibling's change first if one goes red by a few channels): table in `w1-curve-steps-report.md`.
 
 For closeout: register §1b (curve steps up to version 12) is closed by #1; the playbook can say how the fixed point works (points 16.16, steps 8.24, each cut down).
+
+Interim CI #1: run `51911466002`, graphics, `categories=full`, `images=true`, code `6b6307ab5` (landings 0 to 9). No no-graphics leg: none of them touches no-graphics-only code.
+
+More leads for wave 2: a mouse release outside the canvas is never heard, `onMouseWheel` never fires in browsers, the origin of an AVM2 frame rectangle is not added to the mouse, `verify_output.py --wasm` does not link for AVM1, order of keys and mouse within one gap (`w1-button-events`); still scenes built again each frame, `cm_unfold` without a limit, text lines 1 px low in `avm1_text_zones_static` in browser builds (`w1-browser-exact`); near-equal fonts, ties at LOW, side and top edges of fields (`w1-text-ties`); `super` on clips and variables of placed fields (`w1-avm1-names`); a strip tie at LOW and morph leftovers (`w1-curve-steps`).
