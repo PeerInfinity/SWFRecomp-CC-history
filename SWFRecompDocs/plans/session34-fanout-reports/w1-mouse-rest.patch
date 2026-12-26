@@ -1,0 +1,12490 @@
+diff --git a/SWFModernRuntime/include/actionmodern/action.h b/SWFModernRuntime/include/actionmodern/action.h
+index d3e12048..02d05d0a 100644
+--- a/SWFModernRuntime/include/actionmodern/action.h
++++ b/SWFModernRuntime/include/actionmodern/action.h
+@@ -123,6 +123,7 @@ struct MovieClip {
+ 	u8 mc_mouse_inside;    // 1 if mouse is currently inside this MC's hit area
+ 	u8 scroller_pending;   // 1 while a script-made `scroll` change still has its onScroller call queued
+ 	u8 mc_as_pressed;      // 1 if button was pressed while mouse was inside this MC
++	u8 mouse_off;          // `enabled` was false when the present mouse event reached the clip or button
+ 	u8 proto_read;         // s31 w2-init-action-order: `__proto__` was read once (action.c initFirstProtoRead)
+ 	u8 ts_stale_source;    // 1 if this MC was used as the source of a duplicateMovieClip call, or inherited the flag from such a source. Ruffle rejects `new TextSnapshot(mc)` for these in AVM1 (as_movie_clip() returns None), so we skip setting NATIVE_TEXTSNAPSHOT and getText returns undefined.
+ 	u8 mc_enterframe_eligible; // 0 on creation tick, set to 1 on next tick so onEnterFrame doesn't fire on creation frame
+diff --git a/SWFModernRuntime/src/actionmodern/action.c b/SWFModernRuntime/src/actionmodern/action.c
+index 0f324f2a..a4d8c0e4 100644
+--- a/SWFModernRuntime/src/actionmodern/action.c
++++ b/SWFModernRuntime/src/actionmodern/action.c
+@@ -49355,13 +49355,9 @@ int actionGetMCVisible(SWFAppContext* app_context, const char* instance_name, Mo
+ 	return mc->visible;
+ }
+ 
+-// Query button MC 'enabled' property for button state machine (tag.c)
+-int actionGetMCEnabled(SWFAppContext* app_context, const char* instance_name, MovieClip* parent)
++// The `enabled` of a clip or button.
++static int mcIsEnabled(MovieClip* mc)
+ {
+-	if (instance_name == NULL) return 1;
+-	if (parent == NULL) parent = &root_movieclip;
+-	MovieClip* mc = actionFindOrCreateMovieClip(app_context, instance_name, parent);
+-	if (mc == NULL) return 1;
+ 	// Check dynamic_props for 'enabled' property (may be overridden from prototype default of true)
+ 	ASObject* obj = (ASObject*)mc->dynamic_props;
+ 	if (obj != NULL)
+@@ -49389,6 +49385,25 @@ int actionGetMCEnabled(SWFAppContext* app_context, const char* instance_name, Mo
+ 	return 1;  // Default: enabled
+ }
+ 
++// A clip or button with `enabled` false still covers what is below it, but hears no
++// roll, press or release and holds none (regression/avm1_mouse_enabled, Flash Player
++// 32). One event asks once, before the first handler: a clip that its clip event or
++// its on() action switches off still gets the method of that event.
++int actionMouseAskEnabled(MovieClip* mc)
++{
++	mc->mouse_off = (u8) !mcIsEnabled(mc);
++	return !mc->mouse_off;
++}
++
++// The same for a button of the state machine in tag.c.
++int actionGetMCEnabled(SWFAppContext* app_context, const char* instance_name, MovieClip* parent)
++{
++	if (instance_name == NULL) return 1;
++	if (parent == NULL) parent = &root_movieclip;
++	MovieClip* mc = actionFindOrCreateMovieClip(app_context, instance_name, parent);
++	return mc == NULL || actionMouseAskEnabled(mc);
++}
++
+ // Static function objects for MCL methods
+ static ASFunction g_mcl_loadClip_func;
+ static ASFunction g_mcl_unloadClip_func;
+@@ -94023,12 +94038,25 @@ static int ng_defbutton_won_pick(void)
+ 	MovieClip* sp = NULL;
+ 	return ng_btn_last_pick(&sp, NULL) && sp == NULL;
+ }
+-static MovieClip* ng_roll_pick_topmost(float mx, float my);
++static MovieClip* ng_roll_pick_topmost(float mx, float my, int buttons);
+ static int ng_roll_pick_candidate(MovieClip* mc);
+ 
+-// The clip the mouse is on, NULL when it is on a button or on nothing. Every event of
+-// the mouse picks once and asks again after its handlers ran; `fresh` = resolve the
+-// hitAreas, which can run getters and so happens once in an event.
++// The clip or button that tag.c's pick of the buttons found, if it still stands.
++static MovieClip* picked_button_clip(void)
++{
++	extern MovieClip* tagPickedButton(void);
++	MovieClip* const mc = tagPickedButton();
++	if (mc == NULL) return NULL;
++	for (int i = 0; i < child_mc_count; i++)
++		if (child_mc_cache[i] == mc) return mc;
++	return NULL;
++}
++
++// The clip or button the mouse is on, NULL when it is on nothing or on a button
++// without a clip. A button hides what is below it whether it has actions, methods or
++// neither (regression/avm1_mouse_buttons, Flash Player 32). Every event of the mouse
++// picks once and asks again after its handlers ran; `fresh` = resolve the hitAreas,
++// which can run getters and so happens once in an event.
+ static MovieClip* g_mouse_picked;
+ extern int g_mouse_captured;   // tag.c
+ 
+@@ -94040,27 +94068,53 @@ MovieClip* actionMousePick(SWFAppContext* app_context, int fresh)
+ 		if (!g_pick_resting) ng_update_drag_droptarget();
+ 		mc_hit_area_pick_begin(app_context);
+ 	}
+-	g_mouse_picked = ng_defbutton_won_pick() ? NULL
+-		: ng_roll_pick_topmost(app_context->mouse.stage_x / 20.0f, app_context->mouse.stage_y / 20.0f);
++	extern int ng_btn_last_pick(MovieClip** sprite, unsigned* seq);
++	g_mouse_picked = ng_defbutton_won_pick() ? picked_button_clip()
++		: ng_roll_pick_topmost(app_context->mouse.stage_x / 20.0f, app_context->mouse.stage_y / 20.0f,
++		                       !ng_btn_last_pick(NULL, NULL));
+ 	return g_mouse_picked;
+ }
+ 
+ MovieClip* actionMousePicked(void) { return g_mouse_picked; }
+ 
+-// onPress of the clip that was picked, or of the button the mouse is on: its own
+-// methods ride on tag.c's button pick, and its hit area is asked here.
++// An AVM1 movie under AVM2 gets its mouse events one by one, without clip events and
++// before the state machine of the buttons: the methods ask for `enabled` themselves.
++static int g_mouse_methods_alone;
++
++// Is the clip or button switched off in this event? One that is lets go of the mouse,
++// so that a menu can be entered (regression/avm1_mouse_switch, Flash Player 32).
++// Only a mouse that rests on it with the button up stays noted: switched on again, it
++// is not entered anew (avm1/mouse_events_visible_enabled).
++static int mouse_switched_off(SWFAppContext* app_context, MovieClip* mc)
++{
++	extern int tagHasMouseClipEvents(const DisplayObject* obj);
++	// The state machine asked for a button, clip_mouse_event for a clip with clip events.
++	const int asked = !g_mouse_methods_alone && (mc->is_button_mc
++	    || (mc->display_obj != NULL && tagHasMouseClipEvents((const DisplayObject*) mc->display_obj)));
++	if (!asked) actionMouseAskEnabled(mc);
++	if (!mc->mouse_off) return 0;
++	const int held = mc->mc_as_pressed;
++	if (held) g_mouse_captured = 0;
++	mc->mc_as_pressed = 0;
++	if (mc != g_mouse_picked || app_context->mouse.button_down || held) {
++		mc->mc_mouse_inside = 0;
++		if (g_mouse_hovered_mc == mc) g_mouse_hovered_mc = NULL;
++	}
++	return 1;
++}
++
++// onPress of the clip or button that was picked.
+ void actionDispatchMCPressPicked(SWFAppContext* app_context)
+ {
+ 	const float mx = app_context->mouse.stage_x / 20.0f, my = app_context->mouse.stage_y / 20.0f;
+ 	MovieClip* const picked = g_mouse_picked;
+-	if (picked != NULL && !actionTracksAsMenu(picked)) g_mouse_captured = 1;
++	if (picked == NULL || mouse_switched_off(app_context, picked)) return;
++	if (!actionTracksAsMenu(picked)) g_mouse_captured = 1;
+ 
+ 	for (int i = 0; i < child_mc_count; i++) {
+ 		MovieClip* mc = child_mc_cache[i];
+ 		if (mc == NULL || mc_no_mouse_handlers_ng(mc)) continue;
+-		if (picked != NULL || !mc->is_button_mc) {
+-			if (mc != picked) continue;
+-		}
++		if (mc != picked) continue;
+ 		// Text fields don't receive onPress/onRelease — clicking them acquires focus instead
+ 		if (mc->ng_textfield_idx >= 0 || mc->ng_textfield_idx == -2) continue;
+ 		if (mc_removed_during_pick_ng(mc)) continue;
+@@ -94078,8 +94132,16 @@ void actionDispatchMCPressPicked(SWFAppContext* app_context)
+ void actionDispatchMCPress(SWFAppContext* app_context)
+ {
+ 	g_mouse_captured = 0;
++	g_mouse_methods_alone = 1;
+ 	actionMousePick(app_context, 1);
+ 	actionDispatchMCPressPicked(app_context);
++	g_mouse_methods_alone = 0;
++}
++
++// Is the mouse on this button, and not on one above it?
++static int picked_button_is(MovieClip* mc, float mx, float my)
++{
++	return mc == g_mouse_picked && ng_mc_pick_visible(mc) && mc_hit_covers_ng(mc, mx, my);
+ }
+ 
+ // onRelease / onReleaseOutside of the pressed clips. In two parts around the pick
+@@ -94099,8 +94161,10 @@ void actionDispatchMCReleasePart(SWFAppContext* app_context, int first)
+ 			continue;
+ 		}
+ 
++		if (mouse_switched_off(app_context, mc)) continue;
++
+ 		const int inside = ng_roll_pick_candidate(mc) ? mc == g_mouse_picked
+-			: g_mouse_picked == NULL && ng_mc_pick_visible(mc) && mc_hit_covers_ng(mc, mx, my);
++			: picked_button_is(mc, mx, my);
+ 
+ 		if (first && inside && mc->is_button_mc) continue;
+ 		mc->mc_as_pressed = 0;
+@@ -94114,9 +94178,11 @@ void actionDispatchMCReleasePart(SWFAppContext* app_context, int first)
+ 
+ void actionDispatchMCRelease(SWFAppContext* app_context)
+ {
++	g_mouse_methods_alone = 1;
+ 	actionMousePick(app_context, 1);
+ 	actionDispatchMCReleasePart(app_context, 1);
+ 	actionDispatchMCReleasePart(app_context, 0);
++	g_mouse_methods_alone = 0;
+ }
+ 
+ // Fire an AVM1 button's dynamically-assigned AS2 event handler (onPress,
+@@ -94279,14 +94345,17 @@ static int ng_roll_pick_order_cmp(MovieClip* a, MovieClip* b)
+ // The ONE button-mode sprite this mouse move picks (Ruffle mouse_pick_avm1,
+ // movie_clip.rs:2994): the first hit in render order. Non-button-mode clips
+ // do not occlude (require_button_mode => !check_non_interactive). Must run
+-// after mc_hit_area_pick_begin so hitArea resolution is in place.
+-static MovieClip* ng_roll_pick_topmost(float mx, float my)
++// after mc_hit_area_pick_begin so hitArea resolution is in place. `buttons`: those
++// with methods too, where tag.c's pick does not reach them (an AVM1 movie under AVM2).
++static MovieClip* ng_roll_pick_topmost(float mx, float my, int buttons)
+ {
+ 	MovieClip* picked = NULL;
+ 	const int index = clipIndexBegin();
+ 	for (int i = 0; i < child_mc_count; i++) {
+ 		MovieClip* mc = child_mc_cache[i];
+-		if (!ng_roll_pick_candidate(mc)) continue;
++		if (!ng_roll_pick_candidate(mc)
++		    && !(buttons && mc != NULL && mc->is_button_mc && !mc_no_mouse_handlers_ng(mc)
++		         && actionMCHasButtonHandlers(mc))) continue;
+ 		if (mc_removed_during_pick_ng(mc) || mc_is_avm1_gone_ng(mc)) continue;
+ 		if (!ng_mc_pick_visible(mc)) continue;
+ 		// The order test is cheap, the hit test is not: it goes last.
+@@ -94345,10 +94414,12 @@ void actionDispatchMCRoll(SWFAppContext* app_context, int leave)
+ 		if (roll_candidate)
+ 			now_inside = (mc == roll_picked);
+ 		else if (mc->is_button_mc)
+-			now_inside = roll_picked == NULL && ng_mc_pick_visible(mc) && mc_hit_covers_ng(mc, mx, my);
++			now_inside = picked_button_is(mc, mx, my);
+ 		else
+ 			now_inside = ng_mc_pick_visible(mc) &&
+ 			             (mx >= x1 && mx <= x2 && my >= y1 && my <= y2);
++		if ((roll_candidate || mc->is_button_mc) && (was_inside || now_inside || mc->mc_as_pressed)
++		    && mouse_switched_off(app_context, mc)) continue;
+ 		if (was_inside == now_inside || now_inside == leave) continue;
+ 		// With the button down a clip is entered by the press it holds. A menu needs
+ 		// none unless something else holds one; it is then the one that is pressed,
+@@ -94388,9 +94459,11 @@ void actionDispatchMCRoll(SWFAppContext* app_context, int leave)
+ 
+ void actionDispatchMCMouseMove(SWFAppContext* app_context)
+ {
++	g_mouse_methods_alone = 1;
+ 	actionMousePick(app_context, 1);
+ 	actionDispatchMCRoll(app_context, 1);
+ 	actionDispatchMCRoll(app_context, 0);
++	g_mouse_methods_alone = 0;
+ }
+ 
+ // The clips whose own onMouseMove, onMouseDown or onMouseUp an event of the mouse
+diff --git a/SWFModernRuntime/src/libswf/tag.c b/SWFModernRuntime/src/libswf/tag.c
+index 561e3372..68ece241 100644
+--- a/SWFModernRuntime/src/libswf/tag.c
++++ b/SWFModernRuntime/src/libswf/tag.c
+@@ -7561,10 +7561,14 @@ static int g_btn_path_n;
+ static int g_btn_pick_key[BTN_PICK_PATH_MAX];
+ static int g_btn_pick_key_n;               // 0 = no winner yet
+ static DisplayObject* g_btn_pick_obj;      // winning DefineButton entry
++static MovieClip* g_btn_pick_button;       // its clip, NULL for one without a name
+ static MovieClip* g_btn_pick_sprite;       // winning button-mode sprite
+ // s27 item 1: the last outermost pick's winner (read by ng_btn_last_pick).
+ static DisplayObject* g_btn_last_pick_obj;
+ static MovieClip* g_btn_last_pick_sprite;
++static MovieClip* g_btn_last_pick_button;
++// The clip of the button that won it. The clip can be gone since.
++MovieClip* tagPickedButton(void) { return g_btn_last_pick_button; }
+ 
+ // Do clip events make the clip one that takes the mouse? One of them is enough.
+ int tagHasMouseClipEvents(const DisplayObject* obj)
+@@ -7596,7 +7600,7 @@ static void btn_path_push(int v)
+ static void btn_path_pop(void) { if (g_btn_path_n > 0) g_btn_path_n--; }
+ 
+ // PICK phase: offer the entry at list index `idx` (current path + idx).
+-static void btn_pick_offer(DisplayObject* obj, MovieClip* sprite_mc, size_t idx)
++static void btn_pick_offer(DisplayObject* obj, MovieClip* button_mc, MovieClip* sprite_mc, size_t idx)
+ {
+ 	int key[BTN_PICK_PATH_MAX];
+ 	int n = g_btn_path_n < BTN_PICK_PATH_MAX - 1 ? g_btn_path_n : BTN_PICK_PATH_MAX - 1;
+@@ -7613,6 +7617,7 @@ static void btn_pick_offer(DisplayObject* obj, MovieClip* sprite_mc, size_t idx)
+ 	memcpy(g_btn_pick_key, key, (size_t) n * sizeof(int));
+ 	g_btn_pick_key_n = n;
+ 	g_btn_pick_obj = obj;
++	g_btn_pick_button = button_mc;
+ 	g_btn_pick_sprite = sprite_mc;
+ }
+ 
+@@ -7769,7 +7774,7 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
+ 					{
+ 						*found_hover = 1;
+ 						if (g_btn_phase == BTN_PHASE_PICK)
+-							btn_pick_offer(NULL, sprite_mc, i);
++							btn_pick_offer(NULL, NULL, sprite_mc, i);
+ 						continue;
+ 					}
+ 				}
+@@ -7876,15 +7881,17 @@ static void ng_update_button_states_in_dl(SWFAppContext* app_context,
+ 		// PICK phase: record this unit's hit, change nothing.
+ 		if (g_btn_phase == BTN_PHASE_PICK)
+ 		{
+-			if (hit_now) btn_pick_offer(obj, NULL, i);
++			if (hit_now) btn_pick_offer(obj, obj->instance_name == NULL ? NULL
++				: actionFindOrCreateMovieClip(app_context, obj->instance_name, parent_mc), NULL, i);
+ 			continue;
+ 		}
+ 
+ 		// When disabled: Ruffle-compatible state tracking.
+ 		if (!mc_enabled)
+ 		{
++			if (old_state >= 2) g_mouse_captured = 0;   // it held the mouse
+ 			int computed_is_over = (new_state == 1);
+-			if (!computed_is_over)
++			if (!computed_is_over || old_state >= 2)
+ 				new_state = 0;
+ 			else
+ 				new_state = old_state;
+@@ -8341,6 +8348,7 @@ int ng_update_button_states(SWFAppContext* app_context)
+ 	// re-enters here gets a full pick of its own, then the outer state returns.
+ 	int saved_phase = g_btn_phase;
+ 	DisplayObject* saved_obj = g_btn_pick_obj;
++	MovieClip* saved_button = g_btn_pick_button;
+ 	MovieClip* saved_sprite = g_btn_pick_sprite;
+ 	int saved_key_n = g_btn_pick_key_n;
+ 	int saved_path_n = g_btn_path_n;
+@@ -8353,6 +8361,7 @@ int ng_update_button_states(SWFAppContext* app_context)
+ 	const int index = clipIndexBegin();
+ 	g_btn_phase = BTN_PHASE_PICK;
+ 	g_btn_pick_obj = NULL;
++	g_btn_pick_button = NULL;
+ 	g_btn_pick_sprite = NULL;
+ 	g_btn_pick_key_n = 0;
+ 	int unit_hover = 0;
+@@ -8368,6 +8377,7 @@ int ng_update_button_states(SWFAppContext* app_context)
+ 	// actionDispatchMCMouseMove) defers to a DefineButton that won above it.
+ 	if (saved_phase == BTN_PHASE_LEGACY) {
+ 		g_btn_last_pick_obj = g_btn_pick_obj;
++		g_btn_last_pick_button = g_btn_pick_button;
+ 		g_btn_last_pick_sprite = g_btn_pick_sprite;
+ 		g_btn_last_pick_seq++;
+ 	}
+@@ -8404,6 +8414,7 @@ picked:
+ 	if (saved_phase == BTN_PHASE_LEGACY && !g_btn_pick_only) g_btn_was_down = app_context->mouse.button_down;
+ 	g_btn_phase = saved_phase;
+ 	g_btn_pick_obj = saved_obj;
++	g_btn_pick_button = saved_button;
+ 	g_btn_pick_sprite = saved_sprite;
+ 	g_btn_pick_key_n = saved_key_n;
+ 	g_btn_path_n = saved_path_n;
+@@ -14623,6 +14634,7 @@ static int loaded_shell_alive(const LoadedShell* s)
+ extern MovieClip* actionMousePick(SWFAppContext*, int fresh);
+ extern MovieClip* actionMousePicked(void);
+ extern int actionTracksAsMenu(MovieClip* mc);
++extern int actionMouseAskEnabled(MovieClip* mc);
+ 
+ // All that the mouse leaves comes before all that it enters.
+ enum { ROLL_LEAVE = 1, ROLL_ENTER = 2 };
+@@ -14650,6 +14662,12 @@ static void clip_mouse_event(SWFAppContext* app_context, DisplayObject* d, Movie
+ {
+ 	const int in = mc == actionMousePicked() && (mc->display_obj == NULL || mc->display_obj == (void*)d);
+ 	const int down = app_context->mouse.button_down;
++	if (!actionMouseAskEnabled(mc)) {   // as mouse_switched_off (action.c)
++		if (d->clip_mc_pressed) g_mouse_captured = 0;
++		if (!in || down || d->clip_mc_pressed) d->clip_mouse_inside = 0;
++		d->clip_mc_pressed = 0;
++		return;
++	}
+ 	if (kind == CLIP_MOUSE_PRESS) {
+ 		if (!in) return;
+ 		d->clip_mc_pressed = 1;
+diff --git a/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md b/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md
+index 5299452e..1ce03b6a 100644
+--- a/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md
++++ b/ruffle-tests/policy/RUFFLE_VS_FLASH_DIFFERENCES.md
+@@ -2734,3 +2734,18 @@ What Flash Player 32 does. Ruffle was not run on these movies; where a line name
+ Captures: `SWFRecomp-CC-history:SWFRecompDocs/plans/session33-fanout-reports/wave-7-captures/w7-event-order/`. Rows: `regression/avm1_loads_*`, `avm1_hit_*`, `avm1_mouse_order`, `_resting`, `_drag`, `_cover`, `_let_go`, `_menu`, `avm1_empty_bounds_seen`.
+ **Not matched:** the empty bounds of turned clips nested in turned clips, up to 1.6 px in 20 million (`w7_empty_bounds`).
+ **Decision:** match Flash.
++
++## s34 Buttons that overlap, and `enabled = false`, AVM1 (2026-12-26)
++
++What Flash Player 32 does, the same at SWF 6, 7, 8 and 10. Ruffle was not run on these movies; where a line names it, that is from its source.
++
++- **A button hides what is below it**, whether it has `on()` actions, methods or neither. The methods of a button follow this as its `on()` actions do.
++- **Switched off, it still hides.** A clip or button with `enabled = false` hears no roll, press or release, and what is below it hears none either. A parent that is switched off and has no mouse handler of its own does not matter to its children.
++- **`enabled` is read once for an event.** The method still follows the clip event or `on()` action that switched the clip off.
++- **Switched off while pressed**, it gets no `release`, `releaseOutside` or `dragOut`, and it holds the mouse no longer: a menu is entered with the button still down. Switched on again after the release, it gets no rollOut.
++- **Switched off and on under a mouse that stays on it with the button up:** no new rollOver, and rollOut when the mouse leaves. Entered while switched off: rollOver as soon as it is on again.
++- **Menus:** one that is switched off is not entered. A press on something switched off counts as a press on nothing.
++- Ruffle asks `enabled` in `filter_clip_event` (clips) and `event_dispatch` (buttons), separately for each event it derives.
++
++Captures: `SWFRecomp-CC-history:SWFRecompDocs/plans/session34-fanout-reports/pre-launch-oracles/mouse/` and `SWFRecomp-CC-history:SWFRecompDocs/plans/session34-fanout-reports/wave-1-captures/w1-mouse-rest/`. Rows: `regression/avm1_mouse_buttons`, `_enabled`, `_menus_off`, `_switch`.
++**Decision:** match Flash.
+diff --git a/ruffle-tests/tests/swfs/regression/README.md b/ruffle-tests/tests/swfs/regression/README.md
+index 1d7f9fa7..59db870b 100644
+--- a/ruffle-tests/tests/swfs/regression/README.md
++++ b/ruffle-tests/tests/swfs/regression/README.md
+@@ -453,6 +453,10 @@ arms cannot be reached any other way.
+ | `avm1_mouse_cover` | **One clip or button is under the mouse** (`actionMousePick`): a clip with a mouse clip event, even only one of them, covers what is below it and what is in it, as one with methods does; an invisible one does not. Plays `input.json`. **Golden = FP32 LNX** (`SWFRecomp-CC-history:SWFRecompDocs/plans/session33-fanout-reports/wave-7-captures/w7-event-order/w7_mouse_cover.1.txt`; `make_probes.py`, history repo, `session33-fanout-reports/w7-event-order/`). Two equal runs. |
+ | `avm1_mouse_let_go` | **`onClipEvent(releaseOutside)`**, and `release` only where the clip was pressed and is still under the mouse. Plays `input.json`. **Golden = FP32 LNX** (`SWFRecomp-CC-history:SWFRecompDocs/plans/session33-fanout-reports/wave-7-captures/w7-event-order/w7_mouse_let_go.1.txt`; `make_probes.py`, history repo, `session33-fanout-reports/w7-event-order/`). Two equal runs. |
+ | `avm1_mouse_menu` | **`TrackAsMenu`** of the DefineButton2 tag and `trackAsMenu` set by scripts, on buttons and clips: with the mouse button held, menus are entered unless something that is no menu was pressed (`g_mouse_captured`, `tagSetButtonMenu`). Plays `input.json`. **Golden = FP32 LNX** (`SWFRecomp-CC-history:SWFRecompDocs/plans/session33-fanout-reports/wave-7-captures/w7-event-order/w7_mouse_menu.1.txt`; `make_probes.py`, history repo, `session33-fanout-reports/w7-event-order/`). Two equal runs. |
++| `avm1_mouse_buttons` | **A button hides what is below it** (s34 `w1-mouse-rest`; `actionMousePick`, `picked_button_is`): pairs of overlapping buttons and clips, with methods, with `on()`, with both; also a button with neither over one with methods. Plays `input.json`. **Golden = FP32 LNX** (`SWFRecomp-CC-history:SWFRecompDocs/plans/session34-fanout-reports/pre-launch-oracles/mouse/buttons_v8/flash.1.txt`; `make_probes.py` there). Two equal runs, and SWF 6, 7, 8 and 10 give the same. |
++| `avm1_mouse_enabled` | **`enabled = false`** on clips with clip events, methods or both, and on buttons (`mouse_switched_off`): nothing is heard, but what is below stays covered; switched off by its own press or roll; a parent or a child switched off. Plays `input.json`. **Golden = FP32 LNX** (`SWFRecomp-CC-history:SWFRecompDocs/plans/session34-fanout-reports/pre-launch-oracles/mouse/enabled_v8/flash.1.txt`; `make_probes.py` there). Two equal runs, and SWF 6, 7, 8 and 10 give the same. |
++| `avm1_mouse_menus_off` | **`trackAsMenu` with `enabled = false`**, the mouse button held and dragged across: a menu switched off is not entered, and a press on something switched off holds nothing, so menus are entered from it. Plays `input.json`. **Golden = FP32 LNX** (`SWFRecomp-CC-history:SWFRecompDocs/plans/session34-fanout-reports/pre-launch-oracles/mouse/menus_v8/flash.1.txt`; `make_probes.py` there). Two equal runs, and SWF 6, 7, 8 and 10 give the same. |
++| `avm1_mouse_switch` | **`enabled` switched while the mouse is on a clip or button, or holds it** (`actionMouseAskEnabled`): asked once an event, so the method still follows the clip event or `on()` action that switched it off; off and on again is no new roll; a pressed clip that is switched off holds the mouse no longer. Plays `input.json`. **Golden = FP32 LNX** (`SWFRecomp-CC-history:SWFRecompDocs/plans/session34-fanout-reports/wave-1-captures/w1-mouse-rest/flash.1.txt`; `w1-mouse-rest/make_probes.py` in the reports of s34). Two equal runs. |
+ | `avm1_empty_bounds_seen` | **`getBounds` of an empty clip seen from a scaled or turned clip** (s33 `w7-event-order`; `action.c` `emptyBoundsSeenFrom`): the point 0x7FFFFFF taken through each matrix. **Golden = FP32 LNX** (`SWFRecomp-CC-history:SWFRecompDocs/plans/session33-fanout-reports/wave-5-captures/w5-clip-properties/requests-2/w5_empty_bounds.lnx.txt`). |
+ | `scan_vertices_grow` | **The room for dynamic vertices grows inside a frame** (s33 `w7-scan-memory`; `render_webgpu.c` `dyn_vtx_*`): frame 1 is one square, frame 2 needs more than 262,144 vertices for its scanned edges, frame 3 more than 524,288, frames 4 and 5 are 2 and 1 again. Whole pixels, so the pictures are known by construction (`create_test_swf.py`); exact. The harness draws a frame again for its picture: build with `-DDYN_VTX_REGROW` to see the frame that grows. |
+ | `avm1_curve_steps_v08_high`, `avm1_curve_steps_v13_high`, `avm1_circle_steps_v08_high`, `avm1_many_curves_high`, `avm1_many_curves_low` | **How a curve is stepped down the rows** (s34 `w1-curve-steps`; `render_webgpu.c` `lqs_bent_fixed`, `lqs_bent`; `_lib/curve_steps.py`). Roots up to version 12: points in 16.16, steps in 8.24, every step cut down, so an exact landing on a row can fall just short of it. The rule was fitted on the three HIGH pictures of version 8; the LOW one was held out. Version 13 steps in float. All exact. **Goldens = FP32 LNX, `direct_shot.py`** (`SWFRecomp-CC-history:SWFRecompDocs/plans/session34-fanout-reports/pre-launch-oracles/circles/`; the 240 curves: `session33-fanout-reports/wave-5-captures/w5-version-edges/curves_avm1.direct_high.png` and `.direct.png`) |
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_buttons/input.json b/ruffle-tests/tests/swfs/regression/avm1_mouse_buttons/input.json
+new file mode 100644
+index 00000000..a436c562
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_mouse_buttons/input.json
+@@ -0,0 +1,3070 @@
++[
++{
++"type": "Wait"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++70,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++30,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++50,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++50,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++70,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++70,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++70,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++50,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++70,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++70,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++50,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++30,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++70,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++70,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++50,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++50,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++120,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++140,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++160,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++140,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++120,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++120,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++120,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++120,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++140,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++140,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++140,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++160,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++160,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++160,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++120,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++120,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++140,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++140,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++120,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++120,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++160,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++160,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++140,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++140,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++120,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++120,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++160,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++160,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++140,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++140,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++140,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++140,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++210,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++230,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++250,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++230,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++210,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++210,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++210,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++210,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++230,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++230,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++230,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++250,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++250,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++250,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++210,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++210,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++230,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++230,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++210,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++210,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++250,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++250,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++230,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++230,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++210,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++210,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++250,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++250,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++230,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++230,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++230,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++230,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++70,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++30,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++50,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++50,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++70,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++70,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++70,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++50,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++70,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++70,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++50,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++30,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++70,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++70,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++50,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++50,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++120,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++140,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++160,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++140,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++120,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++120,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++120,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++120,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++140,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++140,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++140,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++160,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++160,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++160,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++120,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++120,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++140,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++140,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++120,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++120,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++160,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++160,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++140,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++140,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++120,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++120,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++160,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++160,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++140,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++140,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++140,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++140,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++210,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++230,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++250,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++230,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++210,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++210,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++210,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++210,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++230,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++230,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++230,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++250,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++250,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++250,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++210,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++210,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++230,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++230,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++210,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++210,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++250,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++250,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++230,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++230,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++210,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++210,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++250,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++250,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++230,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++230,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++230,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++230,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++70,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++30,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++50,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++50,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++70,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++70,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++70,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++50,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++70,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++70,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++50,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++30,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++70,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++70,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++50,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++50,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++50,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++}
++]
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_buttons/output.txt b/ruffle-tests/tests/swfs/regression/avm1_mouse_buttons/output.txt
+new file mode 100644
+index 00000000..05c6c07b
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_mouse_buttons/output.txt
+@@ -0,0 +1,608 @@
++ready
++move 290 290
++move 30 40
++  a1.onRollOver
++move 50 40
++  a1.onRollOut
++  b1.onRollOver
++move 70 40
++move 50 40
++move 30 40
++  b1.onRollOut
++  a1.onRollOver
++move 290 290
++  a1.onRollOut
++move 30 40
++  a1.onRollOver
++down 30 40
++  a1.onPress
++up 30 40
++  a1.onRelease
++move 290 290
++  a1.onRollOut
++move 50 40
++  b1.onRollOver
++down 50 40
++  b1.onPress
++up 50 40
++  b1.onRelease
++move 290 290
++  b1.onRollOut
++move 70 40
++  b1.onRollOver
++down 70 40
++  b1.onPress
++up 70 40
++  b1.onRelease
++move 290 290
++  b1.onRollOut
++move 30 40
++  a1.onRollOver
++down 30 40
++  a1.onPress
++move 50 40
++  a1.onDragOut
++up 50 40
++  a1.onReleaseOutside
++  b1.onRollOver
++move 290 290
++  b1.onRollOut
++move 30 40
++  a1.onRollOver
++down 30 40
++  a1.onPress
++move 70 40
++  a1.onDragOut
++up 70 40
++  a1.onReleaseOutside
++  b1.onRollOver
++move 290 290
++  b1.onRollOut
++move 50 40
++  b1.onRollOver
++down 50 40
++  b1.onPress
++move 30 40
++  b1.onDragOut
++up 30 40
++  b1.onReleaseOutside
++  a1.onRollOver
++move 290 290
++  a1.onRollOut
++move 70 40
++  b1.onRollOver
++down 70 40
++  b1.onPress
++move 50 40
++up 50 40
++  b1.onRelease
++move 290 290
++  b1.onRollOut
++down 290 290
++move 50 40
++up 50 40
++  b1.onRollOver
++move 290 290
++  b1.onRollOut
++move 120 40
++  a2 on(rollOver)
++  a2.onRollOver
++move 140 40
++  a2 on(rollOut)
++  a2.onRollOut
++  b2 on(rollOver)
++  b2.onRollOver
++move 160 40
++move 140 40
++move 120 40
++  b2 on(rollOut)
++  b2.onRollOut
++  a2 on(rollOver)
++  a2.onRollOver
++move 290 290
++  a2 on(rollOut)
++  a2.onRollOut
++move 120 40
++  a2 on(rollOver)
++  a2.onRollOver
++down 120 40
++  a2 on(press)
++  a2.onPress
++up 120 40
++  a2 on(release)
++  a2.onRelease
++move 290 290
++  a2 on(rollOut)
++  a2.onRollOut
++move 140 40
++  b2 on(rollOver)
++  b2.onRollOver
++down 140 40
++  b2 on(press)
++  b2.onPress
++up 140 40
++  b2 on(release)
++  b2.onRelease
++move 290 290
++  b2 on(rollOut)
++  b2.onRollOut
++move 160 40
++  b2 on(rollOver)
++  b2.onRollOver
++down 160 40
++  b2 on(press)
++  b2.onPress
++up 160 40
++  b2 on(release)
++  b2.onRelease
++move 290 290
++  b2 on(rollOut)
++  b2.onRollOut
++move 120 40
++  a2 on(rollOver)
++  a2.onRollOver
++down 120 40
++  a2 on(press)
++  a2.onPress
++move 140 40
++  a2 on(dragOut)
++  a2.onDragOut
++up 140 40
++  a2 on(releaseOutside)
++  a2.onReleaseOutside
++  b2 on(rollOver)
++  b2.onRollOver
++move 290 290
++  b2 on(rollOut)
++  b2.onRollOut
++move 120 40
++  a2 on(rollOver)
++  a2.onRollOver
++down 120 40
++  a2 on(press)
++  a2.onPress
++move 160 40
++  a2 on(dragOut)
++  a2.onDragOut
++up 160 40
++  a2 on(releaseOutside)
++  a2.onReleaseOutside
++  b2 on(rollOver)
++  b2.onRollOver
++move 290 290
++  b2 on(rollOut)
++  b2.onRollOut
++move 140 40
++  b2 on(rollOver)
++  b2.onRollOver
++down 140 40
++  b2 on(press)
++  b2.onPress
++move 120 40
++  b2 on(dragOut)
++  b2.onDragOut
++up 120 40
++  b2 on(releaseOutside)
++  b2.onReleaseOutside
++  a2 on(rollOver)
++  a2.onRollOver
++move 290 290
++  a2 on(rollOut)
++  a2.onRollOut
++move 160 40
++  b2 on(rollOver)
++  b2.onRollOver
++down 160 40
++  b2 on(press)
++  b2.onPress
++move 140 40
++up 140 40
++  b2 on(release)
++  b2.onRelease
++move 290 290
++  b2 on(rollOut)
++  b2.onRollOut
++down 290 290
++move 140 40
++up 140 40
++  b2 on(rollOver)
++  b2.onRollOver
++move 290 290
++  b2 on(rollOut)
++  b2.onRollOut
++move 210 40
++  x3 on(rollOver)
++move 230 40
++  x3 on(rollOut)
++  b3.onRollOver
++move 250 40
++move 230 40
++move 210 40
++  b3.onRollOut
++  x3 on(rollOver)
++move 290 290
++  x3 on(rollOut)
++move 210 40
++  x3 on(rollOver)
++down 210 40
++  x3 on(press)
++up 210 40
++  x3 on(release)
++move 290 290
++  x3 on(rollOut)
++move 230 40
++  b3.onRollOver
++down 230 40
++  b3.onPress
++up 230 40
++  b3.onRelease
++move 290 290
++  b3.onRollOut
++move 250 40
++  b3.onRollOver
++down 250 40
++  b3.onPress
++up 250 40
++  b3.onRelease
++move 290 290
++  b3.onRollOut
++move 210 40
++  x3 on(rollOver)
++down 210 40
++  x3 on(press)
++move 230 40
++  x3 on(dragOut)
++up 230 40
++  x3 on(releaseOutside)
++  b3.onRollOver
++move 290 290
++  b3.onRollOut
++move 210 40
++  x3 on(rollOver)
++down 210 40
++  x3 on(press)
++move 250 40
++  x3 on(dragOut)
++up 250 40
++  x3 on(releaseOutside)
++  b3.onRollOver
++move 290 290
++  b3.onRollOut
++move 230 40
++  b3.onRollOver
++down 230 40
++  b3.onPress
++move 210 40
++  b3.onDragOut
++up 210 40
++  b3.onReleaseOutside
++  x3 on(rollOver)
++move 290 290
++  x3 on(rollOut)
++move 250 40
++  b3.onRollOver
++down 250 40
++  b3.onPress
++move 230 40
++up 230 40
++  b3.onRelease
++move 290 290
++  b3.onRollOut
++down 290 290
++move 230 40
++up 230 40
++  b3.onRollOver
++move 290 290
++  b3.onRollOut
++move 30 120
++  a4.onRollOver
++move 50 120
++  a4.onRollOut
++  x4 on(rollOver)
++move 70 120
++move 50 120
++move 30 120
++  x4 on(rollOut)
++  a4.onRollOver
++move 290 290
++  a4.onRollOut
++move 30 120
++  a4.onRollOver
++down 30 120
++  a4.onPress
++up 30 120
++  a4.onRelease
++move 290 290
++  a4.onRollOut
++move 50 120
++  x4 on(rollOver)
++down 50 120
++  x4 on(press)
++up 50 120
++  x4 on(release)
++move 290 290
++  x4 on(rollOut)
++move 70 120
++  x4 on(rollOver)
++down 70 120
++  x4 on(press)
++up 70 120
++  x4 on(release)
++move 290 290
++  x4 on(rollOut)
++move 30 120
++  a4.onRollOver
++down 30 120
++  a4.onPress
++move 50 120
++  a4.onDragOut
++up 50 120
++  a4.onReleaseOutside
++  x4 on(rollOver)
++move 290 290
++  x4 on(rollOut)
++move 30 120
++  a4.onRollOver
++down 30 120
++  a4.onPress
++move 70 120
++  a4.onDragOut
++up 70 120
++  a4.onReleaseOutside
++  x4 on(rollOver)
++move 290 290
++  x4 on(rollOut)
++move 50 120
++  x4 on(rollOver)
++down 50 120
++  x4 on(press)
++move 30 120
++  x4 on(dragOut)
++up 30 120
++  x4 on(releaseOutside)
++  a4.onRollOver
++move 290 290
++  a4.onRollOut
++move 70 120
++  x4 on(rollOver)
++down 70 120
++  x4 on(press)
++move 50 120
++up 50 120
++  x4 on(release)
++move 290 290
++  x4 on(rollOut)
++down 290 290
++move 50 120
++up 50 120
++  x4 on(rollOver)
++move 290 290
++  x4 on(rollOut)
++move 120 120
++  a5.onRollOver
++move 140 120
++  a5.onRollOut
++  b5.onRollOver
++move 160 120
++move 140 120
++move 120 120
++  b5.onRollOut
++  a5.onRollOver
++move 290 290
++  a5.onRollOut
++move 120 120
++  a5.onRollOver
++down 120 120
++  a5.onPress
++up 120 120
++  a5.onRelease
++move 290 290
++  a5.onRollOut
++move 140 120
++  b5.onRollOver
++down 140 120
++  b5.onPress
++up 140 120
++  b5.onRelease
++move 290 290
++  b5.onRollOut
++move 160 120
++  b5.onRollOver
++down 160 120
++  b5.onPress
++up 160 120
++  b5.onRelease
++move 290 290
++  b5.onRollOut
++move 120 120
++  a5.onRollOver
++down 120 120
++  a5.onPress
++move 140 120
++  a5.onDragOut
++up 140 120
++  a5.onReleaseOutside
++  b5.onRollOver
++move 290 290
++  b5.onRollOut
++move 120 120
++  a5.onRollOver
++down 120 120
++  a5.onPress
++move 160 120
++  a5.onDragOut
++up 160 120
++  a5.onReleaseOutside
++  b5.onRollOver
++move 290 290
++  b5.onRollOut
++move 140 120
++  b5.onRollOver
++down 140 120
++  b5.onPress
++move 120 120
++  b5.onDragOut
++up 120 120
++  b5.onReleaseOutside
++  a5.onRollOver
++move 290 290
++  a5.onRollOut
++move 160 120
++  b5.onRollOver
++down 160 120
++  b5.onPress
++move 140 120
++up 140 120
++  b5.onRelease
++move 290 290
++  b5.onRollOut
++down 290 290
++move 140 120
++up 140 120
++  b5.onRollOver
++move 290 290
++  b5.onRollOut
++move 210 120
++  a6.onRollOver
++move 230 120
++  a6.onRollOut
++  b6.onRollOver
++move 250 120
++move 230 120
++move 210 120
++  b6.onRollOut
++  a6.onRollOver
++move 290 290
++  a6.onRollOut
++move 210 120
++  a6.onRollOver
++down 210 120
++  a6.onPress
++up 210 120
++  a6.onRelease
++move 290 290
++  a6.onRollOut
++move 230 120
++  b6.onRollOver
++down 230 120
++  b6.onPress
++up 230 120
++  b6.onRelease
++move 290 290
++  b6.onRollOut
++move 250 120
++  b6.onRollOver
++down 250 120
++  b6.onPress
++up 250 120
++  b6.onRelease
++move 290 290
++  b6.onRollOut
++move 210 120
++  a6.onRollOver
++down 210 120
++  a6.onPress
++move 230 120
++  a6.onDragOut
++up 230 120
++  a6.onReleaseOutside
++  b6.onRollOver
++move 290 290
++  b6.onRollOut
++move 210 120
++  a6.onRollOver
++down 210 120
++  a6.onPress
++move 250 120
++  a6.onDragOut
++up 250 120
++  a6.onReleaseOutside
++  b6.onRollOver
++move 290 290
++  b6.onRollOut
++move 230 120
++  b6.onRollOver
++down 230 120
++  b6.onPress
++move 210 120
++  b6.onDragOut
++up 210 120
++  b6.onReleaseOutside
++  a6.onRollOver
++move 290 290
++  a6.onRollOut
++move 250 120
++  b6.onRollOver
++down 250 120
++  b6.onPress
++move 230 120
++up 230 120
++  b6.onRelease
++move 290 290
++  b6.onRollOut
++down 290 290
++move 230 120
++up 230 120
++  b6.onRollOver
++move 290 290
++  b6.onRollOut
++move 30 200
++  a7.onRollOver
++move 50 200
++  a7.onRollOut
++move 70 200
++move 50 200
++move 30 200
++  a7.onRollOver
++move 290 290
++  a7.onRollOut
++move 30 200
++  a7.onRollOver
++down 30 200
++  a7.onPress
++up 30 200
++  a7.onRelease
++move 290 290
++  a7.onRollOut
++move 50 200
++down 50 200
++up 50 200
++move 290 290
++move 70 200
++down 70 200
++up 70 200
++move 290 290
++move 30 200
++  a7.onRollOver
++down 30 200
++  a7.onPress
++move 50 200
++  a7.onDragOut
++up 50 200
++  a7.onReleaseOutside
++move 290 290
++move 30 200
++  a7.onRollOver
++down 30 200
++  a7.onPress
++move 70 200
++  a7.onDragOut
++up 70 200
++  a7.onReleaseOutside
++move 290 290
++move 50 200
++down 50 200
++move 30 200
++up 30 200
++  a7.onRollOver
++move 290 290
++  a7.onRollOut
++move 70 200
++down 70 200
++move 50 200
++up 50 200
++move 290 290
++down 290 290
++move 50 200
++up 50 200
++move 290 290
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_buttons/test.swf b/ruffle-tests/tests/swfs/regression/avm1_mouse_buttons/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9dbbffd3b63e38a36ec7a0c76daa30a0fbf8f79
+GIT binary patch
+literal 6632
+zcmb`MO>Y}j6o!xUVLM+<C;=MRLS986B&66$v!sHEuG%0Ff?b)BErgV2B0DL`&WHty
+zL?u?U0g0-AfejK1w%PVSu;_2dCY*cj%)NJf&pFdYyGVQe&U?;%&*M82yPtpaRr}Qz
+zzzMAU4e-wt-fzHXb2m3Pe?kMkg&{P4!++cWz{c8l02f=Wk9z<8(fw-*FPG*}`K8%x
+z;9m=HA1`^<Uc{fUZeGDZ|F&P^&nCdKd#Q^`{x(3bm-Ktt@dxAV=;-k2X#62;!(Etz
+z{Pv7?c50+8Y>;nw>0~^bOsuC}^^A^2$z)`ujfylJC*L31a$V?Ec0p3H3&12f4#e%y
+zRz&CIhanZVv08krREZU6v$3qi#40>oEGx0G0x61BsTjp-^RdncGOa+Hjb$Y!R^j1d
+zS&5AmNKvdx#VFR25NlV7<+UglNn9-JVPlcR$MRAfE36pBS{7pMDY3j3#UhD|Wj$;x
+zlK5C&ierTpgIK>dw;Qksn^%2Eb^up%xO(?$b(-$Lv*z|Z-c34}(<?~&X1M?@=)AyX
+zO3OuPL+2W<;Cx`zCR)3f(>|mFQ>lf^JN@<N$*x(oVF~UG*Poy7noE~Z>s<c)3X(mu
+zT*f<5=LIfPTCSMo^*pNgjJj&;UPDUDHRIiCwISIz>MgVE<1*ccPv(Ex1jzAL@pznN
+zr_jyU0J7tU+1X_DFnc<J-|2pNK$kqh7x1<eT#Rqp$LCMX#qj7sK9Bb#crdG9l=}8z
+zDEU4I*^kGSK0|!rjrCb^dA>d=x_k;braC)$V?7qYycZtjtEShN#RH>g_73E4(Y<=-
+z<3Ov<qV&^V$$xfQ*f-0kinF7{yAeiq{Dpb$6yDpA-*T<3z&mYUdwAHsg~Yq@fr!cM
+zCB;E0irj_#J-30GEBIP8!2|Og!~<DWsZ7vmyq}WLHT(oiDRSfK)%m3kfY}-ESNM55
+z$B(*;{KzZtBd5a8_LcaNyPjWIq$JEwK;uVMWPUzL3CZ4j$`j!2+ywD<tMg0x`uQ_{
+zg`c;J-9>)n75LG<6@Ip_#E;zd{K6t4KR-do$O3TZ&rHy15r3bA=SQ0;rO1uXN1b1)
+z^CQ2)&)YeE<QDmnSKt@)Eg;RjYiZjOKXTXevzxa?M1E9DJ%2hspQMDuBq^ns-=L1)
+zKs|r>8<2YbQfFuR8Mn;OcqM+mFVBzqiu{cGHTVTZWPYZW%Fk3G0Q?ikB`G1z@N;%<
+zg7`b9e*ThOl^^+)^XKhicaa}?1%5$amY?k_@gsLVzp#kN&ri@Xnz?_P2|6u0K|Tr3
+zk2X<Cv3swM-=5CT_%(jc&hj&EnV<1W{Cr=YAN3Xa8TV`O3yR46OfBvFC8mnP&m}1#
+zRnMQda}&hRar*g7DMR_$BH~Yeg`c;J-9>)n75D{xS$?*!#E;zd{K6t4KR-dosCxdW
+ziqn({^8CD=n;?Gh*7+s(^z&!@3O{cbyNmqDEAXRz+rBJ6+gIX8?s|S<5s{ytpkq|!
+zM^&5_@$*S|e%{Va5WgwW`K3BP@+<tjUF<IMBd@?O=*#l6eI<V6uICpP5&8KEI!0A~
+zRK;l#Kc9r>=k44C@vAMJU$U>CKjT;UdArzM<VRkCAMIN^f3$6hAGz!K+0EM`B0oPt
+g$EeDWsyHp;=acaKyxmQ3JW7TafZu!G$Nz=-A6^4LX8-^I
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_buttons/test.toml b/ruffle-tests/tests/swfs/regression/avm1_mouse_buttons/test.toml
+new file mode 100644
+index 00000000..689677df
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_mouse_buttons/test.toml
+@@ -0,0 +1 @@
++num_ticks = 299
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_enabled/input.json b/ruffle-tests/tests/swfs/regression/avm1_mouse_enabled/input.json
+new file mode 100644
+index 00000000..3926d90a
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_mouse_enabled/input.json
+@@ -0,0 +1,2016 @@
++[
++{
++"type": "Wait"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++35,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++35,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++35,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++63
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++35,
++63
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++90,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++90,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++90,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++63
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++90,
++63
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++145,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++145,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++145,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++63
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++145,
++63
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++200,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++200,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++200,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++63
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++200,
++63
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++255,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++255,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++255,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++255,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++255,
++35
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++255,
++35
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++255,
++63
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++255,
++63
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++35,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++35,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++35,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++118
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++35,
++118
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++90,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++90,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++90,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++118
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++90,
++118
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++145,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++145,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++145,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++118
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++145,
++118
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++200,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++200,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++200,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++118
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++200,
++118
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++255,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++255,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++255,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++255,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++255,
++90
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++255,
++90
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++255,
++118
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++255,
++118
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++173
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++35,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++35,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++35,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++173
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++35,
++173
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++35,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++173
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++35,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++173
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++90,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++90,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++90,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++173
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++90,
++173
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++90,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++173
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++90,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++173
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++145,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++145,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++145,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++173
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++145,
++173
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++145,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++173
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++145,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++145,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++173
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++200,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++200,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++200,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++173
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++200,
++173
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++200,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++173
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++200,
++145
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++200,
++145
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++35,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++35,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++35,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++90,
++200
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++90,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++90,
++200
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++}
++]
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_enabled/output.txt b/ruffle-tests/tests/swfs/regression/avm1_mouse_enabled/output.txt
+new file mode 100644
+index 00000000..52e44c1f
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_mouse_enabled/output.txt
+@@ -0,0 +1,293 @@
++ready
++move 35 35
++move 290 290
++  all on
++move 35 35
++down 35 35
++up 35 35
++move 290 290
++  all on
++move 35 35
++down 35 35
++move 35 63
++up 35 63
++move 290 290
++  all on
++move 90 35
++move 290 290
++  all on
++move 90 35
++down 90 35
++up 90 35
++move 290 290
++  all on
++move 90 35
++down 90 35
++move 90 63
++up 90 63
++move 290 290
++  all on
++move 145 35
++move 290 290
++  all on
++move 145 35
++down 145 35
++up 145 35
++move 290 290
++  all on
++move 145 35
++down 145 35
++move 145 63
++up 145 63
++move 290 290
++  all on
++move 200 35
++move 290 290
++  all on
++move 200 35
++down 200 35
++up 200 35
++move 290 290
++  all on
++move 200 35
++down 200 35
++move 200 63
++up 200 63
++move 290 290
++  all on
++move 255 35
++move 290 290
++  all on
++move 255 35
++down 255 35
++up 255 35
++move 290 290
++  all on
++move 255 35
++down 255 35
++move 255 63
++up 255 63
++move 290 290
++  all on
++move 35 90
++move 290 290
++  all on
++move 35 90
++down 35 90
++up 35 90
++move 290 290
++  all on
++move 35 90
++down 35 90
++move 35 118
++up 35 118
++move 290 290
++  all on
++move 90 90
++move 290 290
++  all on
++move 90 90
++down 90 90
++up 90 90
++move 290 290
++  all on
++move 90 90
++down 90 90
++move 90 118
++up 90 118
++move 290 290
++  all on
++move 145 90
++move 290 290
++  all on
++move 145 90
++down 145 90
++up 145 90
++move 290 290
++  all on
++move 145 90
++down 145 90
++move 145 118
++up 145 118
++move 290 290
++  all on
++move 200 90
++move 290 290
++  all on
++move 200 90
++down 200 90
++up 200 90
++move 290 290
++  all on
++move 200 90
++down 200 90
++move 200 118
++up 200 118
++move 290 290
++  all on
++move 255 90
++move 290 290
++  all on
++move 255 90
++down 255 90
++up 255 90
++move 290 290
++  all on
++move 255 90
++down 255 90
++move 255 118
++up 255 118
++move 290 290
++  all on
++move 35 145
++  h0.onRollOver
++move 35 173
++  h0.onRollOut
++move 290 290
++  all on
++move 35 145
++  h0.onRollOver
++down 35 145
++  h0.onPress off
++up 35 145
++move 290 290
++  all on
++move 35 145
++  h0.onRollOver
++down 35 145
++  h0.onPress off
++move 35 173
++up 35 173
++move 290 290
++  all on
++move 35 145
++  h0.onRollOver
++down 35 145
++  h0.onPress off
++move 35 173
++move 35 145
++up 35 145
++move 290 290
++  all on
++move 90 145
++  h1.onRollOver off
++move 90 173
++move 290 290
++  all on
++move 90 145
++  h1.onRollOver off
++down 90 145
++up 90 145
++move 290 290
++  all on
++move 90 145
++  h1.onRollOver off
++down 90 145
++move 90 173
++up 90 173
++move 290 290
++  all on
++move 90 145
++  h1.onRollOver off
++down 90 145
++move 90 173
++move 90 145
++up 90 145
++move 290 290
++  all on
++move 145 145
++  k0 onClipEvent(rollOver)
++  k0.onRollOver
++move 145 173
++  k0 onClipEvent(rollOut)
++  k0.onRollOut
++move 290 290
++  all on
++move 145 145
++  k0 onClipEvent(rollOver)
++  k0.onRollOver
++down 145 145
++  k0 onClipEvent(press)
++  k0.onPress
++up 145 145
++move 290 290
++  all on
++move 145 145
++  k0 onClipEvent(rollOver)
++  k0.onRollOver
++down 145 145
++  k0 onClipEvent(press)
++  k0.onPress
++move 145 173
++up 145 173
++move 290 290
++  all on
++move 145 145
++  k0 onClipEvent(rollOver)
++  k0.onRollOver
++down 145 145
++  k0 onClipEvent(press)
++  k0.onPress
++move 145 173
++move 145 145
++up 145 145
++move 290 290
++  all on
++move 200 145
++  k1 onClipEvent(rollOver)
++  k1.onRollOver
++move 200 173
++move 290 290
++  all on
++move 200 145
++  k1 onClipEvent(rollOver)
++  k1.onRollOver
++down 200 145
++up 200 145
++move 290 290
++  all on
++move 200 145
++  k1 onClipEvent(rollOver)
++  k1.onRollOver
++down 200 145
++move 200 173
++up 200 173
++move 290 290
++  all on
++move 200 145
++  k1 onClipEvent(rollOver)
++  k1.onRollOver
++down 200 145
++move 200 173
++move 200 145
++up 200 145
++move 290 290
++  all on
++move 35 200
++  p1.in.onRollOver
++move 290 290
++  all on
++  p1.in.onRollOut
++move 35 200
++  p1.in.onRollOver
++down 35 200
++  p1.in.onPress
++up 35 200
++  p1.in.onRelease
++move 290 290
++  all on
++  p1.in.onRollOut
++move 90 200
++  p2.onRollOver
++move 290 290
++  all on
++  p2.onRollOut
++move 90 200
++  p2.onRollOver
++down 90 200
++  p2.onPress
++up 90 200
++  p2.onRelease
++move 290 290
++  all on
++  p2.onRollOut
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_enabled/test.swf b/ruffle-tests/tests/swfs/regression/avm1_mouse_enabled/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..6cc2658514eed9739ec722d237ff2b80e52ef5a9
+GIT binary patch
+literal 12766
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_enabled/test.toml b/ruffle-tests/tests/swfs/regression/avm1_mouse_enabled/test.toml
+new file mode 100644
+index 00000000..06b73501
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_mouse_enabled/test.toml
+@@ -0,0 +1 @@
++num_ticks = 198
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_menus_off/input.json b/ruffle-tests/tests/swfs/regression/avm1_mouse_menus_off/input.json
+new file mode 100644
+index 00000000..2540e76d
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_mouse_menus_off/input.json
+@@ -0,0 +1,3250 @@
++[
++{
++"type": "Wait"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++198,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++254,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++198,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++254,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++86,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++86,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++86,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++198,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++86,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++86,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++254,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++142,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++142,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++142,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++142,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++198,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++142,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++142,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++254,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++254,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++198,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++254,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++86,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++86,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++86,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++86,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++198,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++86,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++254,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++198,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++254,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++254,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++254,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++290,
++290
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++254,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++254,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++198,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++254,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++120
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++254,
++120
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++40
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++254,
++40
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++}
++]
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_menus_off/output.txt b/ruffle-tests/tests/swfs/regression/avm1_mouse_menus_off/output.txt
+new file mode 100644
+index 00000000..90153e96
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_mouse_menus_off/output.txt
+@@ -0,0 +1,471 @@
++ready
++move 290 290
++down 290 290
++move 30 40
++  c1.onDragOver
++move 86 40
++  c1.onDragOut
++move 142 40
++  e1 onClipEvent(dragOver)
++move 198 40
++  e1 onClipEvent(dragOut)
++move 254 40
++move 290 290
++up 290 290
++down 290 290
++move 30 120
++  mb.onDragOver
++move 86 120
++  mb.onDragOut
++move 142 120
++move 198 120
++move 254 120
++move 290 290
++up 290 290
++down 290 290
++move 86 40
++up 86 40
++move 290 290
++down 290 290
++move 198 40
++up 198 40
++move 290 290
++down 290 290
++move 86 120
++up 86 120
++move 290 290
++down 290 290
++move 254 40
++up 254 40
++move 290 290
++move 30 40
++  c1.onRollOver
++down 30 40
++  c1.onPress
++move 86 40
++  c1.onDragOut
++move 142 40
++  e1 onClipEvent(dragOver)
++move 198 40
++  e1 onClipEvent(dragOut)
++move 254 40
++move 290 290
++up 290 290
++move 30 40
++  c1.onRollOver
++down 30 40
++  c1.onPress
++move 30 120
++  c1.onDragOut
++  mb.onDragOver
++move 86 120
++  mb.onDragOut
++move 142 120
++move 198 120
++move 254 120
++move 290 290
++up 290 290
++move 30 40
++  c1.onRollOver
++down 30 40
++  c1.onPress
++move 86 40
++  c1.onDragOut
++up 86 40
++move 290 290
++move 30 40
++  c1.onRollOver
++down 30 40
++  c1.onPress
++move 198 40
++  c1.onDragOut
++up 198 40
++move 290 290
++move 30 40
++  c1.onRollOver
++down 30 40
++  c1.onPress
++move 86 120
++  c1.onDragOut
++up 86 120
++move 290 290
++move 30 40
++  c1.onRollOver
++down 30 40
++  c1.onPress
++move 254 40
++  c1.onDragOut
++up 254 40
++move 290 290
++move 86 40
++down 86 40
++move 30 40
++  c1.onDragOver
++move 142 40
++  c1.onDragOut
++  e1 onClipEvent(dragOver)
++move 198 40
++  e1 onClipEvent(dragOut)
++move 254 40
++move 290 290
++up 290 290
++move 86 40
++down 86 40
++move 30 120
++  mb.onDragOver
++move 86 120
++  mb.onDragOut
++move 142 120
++move 198 120
++move 254 120
++move 290 290
++up 290 290
++move 86 40
++down 86 40
++move 198 40
++up 198 40
++move 290 290
++move 86 40
++down 86 40
++move 86 120
++up 86 120
++move 290 290
++move 86 40
++down 86 40
++move 254 40
++up 254 40
++move 290 290
++move 142 40
++  e1 onClipEvent(rollOver)
++down 142 40
++  e1 onClipEvent(press)
++move 30 40
++  e1 onClipEvent(dragOut)
++  c1.onDragOver
++move 86 40
++  c1.onDragOut
++move 198 40
++move 254 40
++move 290 290
++up 290 290
++move 142 40
++  e1 onClipEvent(rollOver)
++down 142 40
++  e1 onClipEvent(press)
++move 30 120
++  e1 onClipEvent(dragOut)
++  mb.onDragOver
++move 86 120
++  mb.onDragOut
++move 142 120
++move 198 120
++move 254 120
++move 290 290
++up 290 290
++move 142 40
++  e1 onClipEvent(rollOver)
++down 142 40
++  e1 onClipEvent(press)
++move 86 40
++  e1 onClipEvent(dragOut)
++up 86 40
++move 290 290
++move 142 40
++  e1 onClipEvent(rollOver)
++down 142 40
++  e1 onClipEvent(press)
++move 198 40
++  e1 onClipEvent(dragOut)
++up 198 40
++move 290 290
++move 142 40
++  e1 onClipEvent(rollOver)
++down 142 40
++  e1 onClipEvent(press)
++move 86 120
++  e1 onClipEvent(dragOut)
++up 86 120
++move 290 290
++move 142 40
++  e1 onClipEvent(rollOver)
++down 142 40
++  e1 onClipEvent(press)
++move 254 40
++  e1 onClipEvent(dragOut)
++up 254 40
++move 290 290
++move 198 40
++down 198 40
++move 30 40
++  c1.onDragOver
++move 86 40
++  c1.onDragOut
++move 142 40
++  e1 onClipEvent(dragOver)
++move 254 40
++  e1 onClipEvent(dragOut)
++move 290 290
++up 290 290
++move 198 40
++down 198 40
++move 30 120
++  mb.onDragOver
++move 86 120
++  mb.onDragOut
++move 142 120
++move 198 120
++move 254 120
++move 290 290
++up 290 290
++move 198 40
++down 198 40
++move 86 40
++up 86 40
++move 290 290
++move 198 40
++down 198 40
++move 86 120
++up 86 120
++move 290 290
++move 198 40
++down 198 40
++move 254 40
++up 254 40
++move 290 290
++move 30 120
++  mb on(rollOver)
++  mb.onRollOver
++down 30 120
++  mb on(press)
++  mb.onPress
++move 30 40
++  mb.onDragOut
++  c1.onDragOver
++move 86 40
++  c1.onDragOut
++move 142 40
++  e1 onClipEvent(dragOver)
++move 198 40
++  e1 onClipEvent(dragOut)
++move 254 40
++move 290 290
++up 290 290
++move 30 120
++  mb on(rollOver)
++  mb.onRollOver
++down 30 120
++  mb on(press)
++  mb.onPress
++move 86 120
++  mb.onDragOut
++move 142 120
++move 198 120
++move 254 120
++move 290 290
++up 290 290
++move 30 120
++  mb on(rollOver)
++  mb.onRollOver
++down 30 120
++  mb on(press)
++  mb.onPress
++move 86 40
++  mb.onDragOut
++up 86 40
++move 290 290
++move 30 120
++  mb on(rollOver)
++  mb.onRollOver
++down 30 120
++  mb on(press)
++  mb.onPress
++move 198 40
++  mb.onDragOut
++up 198 40
++move 290 290
++move 30 120
++  mb on(rollOver)
++  mb.onRollOver
++down 30 120
++  mb on(press)
++  mb.onPress
++move 86 120
++  mb.onDragOut
++up 86 120
++move 290 290
++move 30 120
++  mb on(rollOver)
++  mb.onRollOver
++down 30 120
++  mb on(press)
++  mb.onPress
++move 254 40
++  mb.onDragOut
++up 254 40
++move 290 290
++move 86 120
++down 86 120
++move 30 40
++  c1.onDragOver
++move 86 40
++  c1.onDragOut
++move 142 40
++  e1 onClipEvent(dragOver)
++move 198 40
++  e1 onClipEvent(dragOut)
++move 254 40
++move 290 290
++up 290 290
++move 86 120
++down 86 120
++move 30 120
++  mb.onDragOver
++move 142 120
++  mb.onDragOut
++move 198 120
++move 254 120
++move 290 290
++up 290 290
++move 86 120
++down 86 120
++move 86 40
++up 86 40
++move 290 290
++move 86 120
++down 86 120
++move 198 40
++up 198 40
++move 290 290
++move 86 120
++down 86 120
++move 254 40
++up 254 40
++move 290 290
++move 198 120
++  push on(rollOver)
++  push.onRollOver
++down 198 120
++  push on(press)
++  push.onPress
++move 30 40
++  push on(dragOut)
++  push.onDragOut
++move 86 40
++move 142 40
++move 198 40
++move 254 40
++move 290 290
++up 290 290
++  push on(releaseOutside)
++  push.onReleaseOutside
++move 198 120
++  push on(rollOver)
++  push.onRollOver
++down 198 120
++  push on(press)
++  push.onPress
++move 30 120
++  push on(dragOut)
++  push.onDragOut
++move 86 120
++move 142 120
++move 254 120
++move 290 290
++up 290 290
++  push on(releaseOutside)
++  push.onReleaseOutside
++move 198 120
++  push on(rollOver)
++  push.onRollOver
++down 198 120
++  push on(press)
++  push.onPress
++move 86 40
++  push on(dragOut)
++  push.onDragOut
++up 86 40
++  push on(releaseOutside)
++  push.onReleaseOutside
++move 290 290
++move 198 120
++  push on(rollOver)
++  push.onRollOver
++down 198 120
++  push on(press)
++  push.onPress
++move 198 40
++  push on(dragOut)
++  push.onDragOut
++up 198 40
++  push on(releaseOutside)
++  push.onReleaseOutside
++move 290 290
++move 198 120
++  push on(rollOver)
++  push.onRollOver
++down 198 120
++  push on(press)
++  push.onPress
++move 86 120
++  push on(dragOut)
++  push.onDragOut
++up 86 120
++  push on(releaseOutside)
++  push.onReleaseOutside
++move 290 290
++move 198 120
++  push on(rollOver)
++  push.onRollOver
++down 198 120
++  push on(press)
++  push.onPress
++move 254 40
++  push on(dragOut)
++  push.onDragOut
++up 254 40
++  push on(releaseOutside)
++  push.onReleaseOutside
++move 290 290
++move 254 120
++down 254 120
++move 30 40
++  c1.onDragOver
++move 86 40
++  c1.onDragOut
++move 142 40
++  e1 onClipEvent(dragOver)
++move 198 40
++  e1 onClipEvent(dragOut)
++move 254 40
++move 290 290
++up 290 290
++move 254 120
++down 254 120
++move 30 120
++  mb.onDragOver
++move 86 120
++  mb.onDragOut
++move 142 120
++move 198 120
++move 290 290
++up 290 290
++move 254 120
++down 254 120
++move 86 40
++up 86 40
++move 290 290
++move 254 120
++down 254 120
++move 198 40
++up 198 40
++move 290 290
++move 254 120
++down 254 120
++move 86 120
++up 86 120
++move 290 290
++move 254 120
++down 254 120
++move 254 40
++up 254 40
++move 290 290
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_menus_off/test.swf b/ruffle-tests/tests/swfs/regression/avm1_mouse_menus_off/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..6129cadcb6157cfc1c19cfd75ae97aafd0fc5d95
+GIT binary patch
+literal 6213
+zcmb_gOK%)S5U%xOcbyPof<x?hZ4DfjAS9&SNL(?*At&1igy2T@F@lKQoz*@JzFFeH
+zg$Tr9gai^?;16&?;*cxX{DE-cz;8fErmB0odwQm-cah?Q?cJ)cs_Xl{?s>fZ!F%<)
+z+W=#@{2RdU=dfRaJ1Z9#7e7J;K7>A0zQKPk0ATaVeSou_+N;rDKQw+lhsPT$82PeV
+zt>B+EIKY%g^~d<T3YAN6mA=KF2L4H(2Z*9!H%dmgCdpuMavD!wfhO$23Z&NxvH6Tb
+zJ6JK@bfNJio=!EU?qlLX+?mEYwCRQVlg`H{x?BSyZxt$(tpafA>5gkP(G?Lneb85h
+z^;k7wtRyg&i<QPwA#N;<VaHM-ek>O%kCm_JjrAuAR0nWs?E|WHowyj!r=JuD+atZU
+zN>M%9E-9wOG*CO-9yTf9+<1F{s(D3o1MZV<-g-*P?Rx7eY4@<cPBt`l{Hofl;1pZ^
+zHuPG6pH}eG_Rp(PuMLl?ucKvuS;cQ|es}%{#4SSpi{GsQ?Bl=MC2<RRxife$zIz&v
+zX1DB=#AHNSYDI;t%v5AkoEKiEyq9R@d|pl^s`(<NH@NiNZlWECxk7(R)Iz~|prB80
+zMJ|{V340pu)`+_&#9f=dEpyjiiaS3`=8nyixhtg0+%btPcYa=gJ0>wJ=(t-)?i$}7
+zpfO{XyI#BucZDpGJ3de3u9z-z$0c&y74l^6xJ1Vt?%*n3aJF}@{xs~;ey%|c_cMM<
+z;9<2{hjrY`U;GW-E__{WZr~oh`2;`G5k>J!n)834cN^YVZ9Rv(rv~uRBuQq_NUs1S
+zqoZU#jgOMk7`|60$)QRa;un#Zyn(pShm;J*_tI6`i}&)yD1K(*&69k{^*KyF8+m>D
+z_{CG}bJ@=G{y6LM7Nj`UeEigU;8BSO>v8%F^?En6N!IK-q{wg-^;)mxVm=oJuhy#Y
+z^H~Pp%I*jp978-B$xcS^&^<$jy$0#CwzUrMNZnUoM%cbth)3h~4=3|3LRpbrNN?B$
+z6f*c)iorv=hrug)R>fn`#(2D%MCI@dnh=jhPtGQt-luO)kK)lB(iK>*c%~(x+KYs4
+zhlM75NN5XZg(kEtG+`y7U0+^k)mIdn&`SuNE0P_nj9IBxP-v<W5ZX>+)YONR-6|F?
+zGPtzRNOe5wbO&)?xdDo9z}ux`Ix-j92Ja32N8+Nkc(q(`+QeZK5<X-?3uh@Lv}{7c
+zN+xuDc@wI>q6rDTgb8y+WD`=Ypb4o;z=U=Z!GsnrGPsOwl+cUZfHwhQHw?Q$Hz<6-
+z4GzxDqR^rn6jpFUt}p8b-B)shLN9hhzKG}sRV(BMRYi7#n}m0RgR=}Ki}Xvv`Vl^)
+zpM{IvW&H>%>F4_L`l-I6euQ2^zg!VnKg*!iNM94oy~B{I*jVZ6k2lU4gMxk*9%3+f
+zrNEo<@FwksH>tu0M0Rj)i3%->tgwQ}xxTE(y00X%LN69MUqlpH)e3D=RYexrO~Q-p
+z;39*|9NDT(@W`&>n@4&U<Na_Wduc~0^0s$17*D*Adnsi~lxA`jO1?06QrQwXXE?O(
+z?|GxxpLK_;Ap2u4d;Mg%(1m!1xO$vN3akn)aW&LbzE28MnPBNK!N+P|S#ucmZW~eP
+zA&18^sv1=syrd~TpHTObqV`dcT620DB%`L^m(|jsWhL#Spqf3Tqp8KI=rJg0Xz+}J
+W-XvlD*bO|1JN+}j*DVM5vg$vDiT`H+
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_menus_off/test.toml b/ruffle-tests/tests/swfs/regression/avm1_mouse_menus_off/test.toml
+new file mode 100644
+index 00000000..c64a539a
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_mouse_menus_off/test.toml
+@@ -0,0 +1 @@
++num_ticks = 318
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_switch/input.json b/ruffle-tests/tests/swfs/regression/avm1_mouse_switch/input.json
+new file mode 100644
+index 00000000..86b1f370
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_mouse_switch/input.json
+@@ -0,0 +1,1696 @@
++[
++{
++"type": "Wait"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++60
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++30,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++60
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++30,
++60
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++60
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++86,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++86,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++60
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++60
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++60
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++142,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++142,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++142,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++60
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++142,
++60
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++60
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++198,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++60
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++198,
++60
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++60
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++254,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++254,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++30
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++254,
++30
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++60
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++254,
++60
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++130
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++30,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++30,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++130
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++30,
++130
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++130
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++86,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++86,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++130
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++86,
++130
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++130
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++142,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++142,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++142,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++130
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++142,
++130
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++130
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++198,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++130
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++198,
++130
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++130
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++254,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++254,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++100
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++254,
++100
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++130
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++254,
++130
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++20,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++40,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++20,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++40,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++40,
++170
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++40,
++170
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++30,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++40,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++76,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++96,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++76,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++96,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++96,
++170
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++96,
++170
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++86,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++96,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++132,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++152,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++132,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++152,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++152,
++170
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++152,
++170
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++142,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++152,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++198,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseDown",
++"pos": [
++198,
++170
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++254,
++170
++]
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseUp",
++"pos": [
++254,
++170
++],
++"btn": "Left"
++},
++{
++"type": "Wait"
++},
++{
++"type": "MouseMove",
++"pos": [
++290,
++290
++]
++},
++{
++"type": "Wait"
++}
++]
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_switch/output.txt b/ruffle-tests/tests/swfs/regression/avm1_mouse_switch/output.txt
+new file mode 100644
+index 00000000..1522b810
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_mouse_switch/output.txt
+@@ -0,0 +1,432 @@
++ready
++move 30 30
++  s_press onClipEvent(rollOver)
++  s_press.onRollOver
++move 30 60
++  s_press onClipEvent(rollOut)
++  s_press.onRollOut
++move 290 290
++  all on
++move 30 30
++  s_press onClipEvent(rollOver)
++  s_press.onRollOver
++down 30 30
++  s_press onClipEvent(press)
++  s_press.onPress
++up 30 30
++move 290 290
++  all on
++move 30 30
++  s_press onClipEvent(rollOver)
++  s_press.onRollOver
++down 30 30
++  s_press onClipEvent(press)
++  s_press.onPress
++move 30 60
++up 30 60
++move 290 290
++  all on
++move 86 30
++  s_release onClipEvent(rollOver)
++  s_release.onRollOver
++move 86 60
++  s_release onClipEvent(rollOut)
++  s_release.onRollOut
++move 290 290
++  all on
++move 86 30
++  s_release onClipEvent(rollOver)
++  s_release.onRollOver
++down 86 30
++  s_release onClipEvent(press)
++  s_release.onPress
++up 86 30
++  s_release onClipEvent(release)
++  s_release.onRelease
++move 290 290
++  all on
++  s_release onClipEvent(rollOut)
++  s_release.onRollOut
++move 86 30
++  s_release onClipEvent(rollOver)
++  s_release.onRollOver
++down 86 30
++  s_release onClipEvent(press)
++  s_release.onPress
++move 86 60
++  s_release onClipEvent(dragOut)
++  s_release.onDragOut
++up 86 60
++  s_release onClipEvent(releaseOutside)
++  s_release.onReleaseOutside
++move 290 290
++  all on
++move 142 30
++  s_rollOut onClipEvent(rollOver)
++  s_rollOut.onRollOver
++move 142 60
++  s_rollOut onClipEvent(rollOut)
++  s_rollOut.onRollOut
++move 290 290
++  all on
++move 142 30
++  s_rollOut onClipEvent(rollOver)
++  s_rollOut.onRollOver
++down 142 30
++  s_rollOut onClipEvent(press)
++  s_rollOut.onPress
++up 142 30
++  s_rollOut onClipEvent(release)
++  s_rollOut.onRelease
++move 290 290
++  all on
++  s_rollOut onClipEvent(rollOut)
++  s_rollOut.onRollOut
++move 142 30
++down 142 30
++move 142 60
++up 142 60
++move 290 290
++  all on
++move 198 30
++  s_dragOut onClipEvent(rollOver)
++  s_dragOut.onRollOver
++move 198 60
++  s_dragOut onClipEvent(rollOut)
++  s_dragOut.onRollOut
++move 290 290
++  all on
++move 198 30
++  s_dragOut onClipEvent(rollOver)
++  s_dragOut.onRollOver
++down 198 30
++  s_dragOut onClipEvent(press)
++  s_dragOut.onPress
++up 198 30
++  s_dragOut onClipEvent(release)
++  s_dragOut.onRelease
++move 290 290
++  all on
++  s_dragOut onClipEvent(rollOut)
++  s_dragOut.onRollOut
++move 198 30
++  s_dragOut onClipEvent(rollOver)
++  s_dragOut.onRollOver
++down 198 30
++  s_dragOut onClipEvent(press)
++  s_dragOut.onPress
++move 198 60
++  s_dragOut onClipEvent(dragOut)
++  s_dragOut.onDragOut
++up 198 60
++move 290 290
++  all on
++move 254 30
++  s_releaseOutside onClipEvent(rollOver)
++  s_releaseOutside.onRollOver
++move 254 60
++  s_releaseOutside onClipEvent(rollOut)
++  s_releaseOutside.onRollOut
++move 290 290
++  all on
++move 254 30
++  s_releaseOutside onClipEvent(rollOver)
++  s_releaseOutside.onRollOver
++down 254 30
++  s_releaseOutside onClipEvent(press)
++  s_releaseOutside.onPress
++up 254 30
++  s_releaseOutside onClipEvent(release)
++  s_releaseOutside.onRelease
++move 290 290
++  all on
++  s_releaseOutside onClipEvent(rollOut)
++  s_releaseOutside.onRollOut
++move 254 30
++  s_releaseOutside onClipEvent(rollOver)
++  s_releaseOutside.onRollOver
++down 254 30
++  s_releaseOutside onClipEvent(press)
++  s_releaseOutside.onPress
++move 254 60
++  s_releaseOutside onClipEvent(dragOut)
++  s_releaseOutside.onDragOut
++up 254 60
++  s_releaseOutside onClipEvent(releaseOutside)
++  s_releaseOutside.onReleaseOutside
++move 290 290
++  all on
++move 30 100
++  b_press on(rollOver)
++  b_press.onRollOver
++move 30 130
++  b_press on(rollOut)
++  b_press.onRollOut
++move 290 290
++  all on
++move 30 100
++  b_press on(rollOver)
++  b_press.onRollOver
++down 30 100
++  b_press on(press)
++  b_press.onPress
++up 30 100
++move 290 290
++  all on
++move 30 100
++  b_press on(rollOver)
++  b_press.onRollOver
++down 30 100
++  b_press on(press)
++  b_press.onPress
++move 30 130
++up 30 130
++move 290 290
++  all on
++move 86 100
++  b_release on(rollOver)
++  b_release.onRollOver
++move 86 130
++  b_release on(rollOut)
++  b_release.onRollOut
++move 290 290
++  all on
++move 86 100
++  b_release on(rollOver)
++  b_release.onRollOver
++down 86 100
++  b_release on(press)
++  b_release.onPress
++up 86 100
++  b_release on(release)
++  b_release.onRelease
++move 290 290
++  all on
++  b_release on(rollOut)
++  b_release.onRollOut
++move 86 100
++  b_release on(rollOver)
++  b_release.onRollOver
++down 86 100
++  b_release on(press)
++  b_release.onPress
++move 86 130
++  b_release on(dragOut)
++  b_release.onDragOut
++up 86 130
++  b_release on(releaseOutside)
++  b_release.onReleaseOutside
++move 290 290
++  all on
++move 142 100
++  b_rollOut on(rollOver)
++  b_rollOut.onRollOver
++move 142 130
++  b_rollOut on(rollOut)
++  b_rollOut.onRollOut
++move 290 290
++  all on
++move 142 100
++  b_rollOut on(rollOver)
++  b_rollOut.onRollOver
++down 142 100
++  b_rollOut on(press)
++  b_rollOut.onPress
++up 142 100
++  b_rollOut on(release)
++  b_rollOut.onRelease
++move 290 290
++  all on
++  b_rollOut on(rollOut)
++  b_rollOut.onRollOut
++move 142 100
++down 142 100
++move 142 130
++up 142 130
++move 290 290
++  all on
++move 198 100
++  b_dragOut on(rollOver)
++  b_dragOut.onRollOver
++move 198 130
++  b_dragOut on(rollOut)
++  b_dragOut.onRollOut
++move 290 290
++  all on
++move 198 100
++  b_dragOut on(rollOver)
++  b_dragOut.onRollOver
++down 198 100
++  b_dragOut on(press)
++  b_dragOut.onPress
++up 198 100
++  b_dragOut on(release)
++  b_dragOut.onRelease
++move 290 290
++  all on
++  b_dragOut on(rollOut)
++  b_dragOut.onRollOut
++move 198 100
++  b_dragOut on(rollOver)
++  b_dragOut.onRollOver
++down 198 100
++  b_dragOut on(press)
++  b_dragOut.onPress
++move 198 130
++  b_dragOut on(dragOut)
++  b_dragOut.onDragOut
++up 198 130
++move 290 290
++  all on
++move 254 100
++  b_releaseOutside on(rollOver)
++  b_releaseOutside.onRollOver
++move 254 130
++  b_releaseOutside on(rollOut)
++  b_releaseOutside.onRollOut
++move 290 290
++  all on
++move 254 100
++  b_releaseOutside on(rollOver)
++  b_releaseOutside.onRollOver
++down 254 100
++  b_releaseOutside on(press)
++  b_releaseOutside.onPress
++up 254 100
++  b_releaseOutside on(release)
++  b_releaseOutside.onRelease
++move 290 290
++  all on
++  b_releaseOutside on(rollOut)
++  b_releaseOutside.onRollOut
++move 254 100
++  b_releaseOutside on(rollOver)
++  b_releaseOutside.onRollOver
++down 254 100
++  b_releaseOutside on(press)
++  b_releaseOutside.onPress
++move 254 130
++  b_releaseOutside on(dragOut)
++  b_releaseOutside.onDragOut
++up 254 130
++  b_releaseOutside on(releaseOutside)
++  b_releaseOutside.onReleaseOutside
++move 290 290
++  all on
++move 20 170
++  r0 onClipEvent(rollOver)
++  r0.onRollOver
++move 30 170
++  r0 off
++move 40 170
++  r0 on
++move 290 290
++  all on
++  r0 onClipEvent(rollOut)
++  r0.onRollOut
++move 20 170
++  r0 onClipEvent(rollOver)
++  r0.onRollOver
++move 30 170
++  r0 off
++move 40 170
++  r0 on
++down 40 170
++  r0 onClipEvent(press)
++  r0.onPress
++up 40 170
++  r0 onClipEvent(release)
++  r0.onRelease
++move 290 290
++  all on
++  r0 onClipEvent(rollOut)
++  r0.onRollOut
++move 30 170
++  r0 off
++move 40 170
++  r0 on
++  r0 onClipEvent(rollOver)
++  r0.onRollOver
++move 290 290
++  all on
++  r0 onClipEvent(rollOut)
++  r0.onRollOut
++move 76 170
++  r1.onRollOver
++move 86 170
++  r1 off
++move 96 170
++  r1 on
++move 290 290
++  all on
++  r1.onRollOut
++move 76 170
++  r1.onRollOver
++move 86 170
++  r1 off
++move 96 170
++  r1 on
++down 96 170
++  r1.onPress
++up 96 170
++  r1.onRelease
++move 290 290
++  all on
++  r1.onRollOut
++move 86 170
++  r1 off
++move 96 170
++  r1 on
++  r1.onRollOver
++move 290 290
++  all on
++  r1.onRollOut
++move 132 170
++  r2 on(rollOver)
++  r2.onRollOver
++move 142 170
++  r2 off
++move 152 170
++  r2 on
++move 290 290
++  all on
++  r2 on(rollOut)
++  r2.onRollOut
++move 132 170
++  r2 on(rollOver)
++  r2.onRollOver
++move 142 170
++  r2 off
++move 152 170
++  r2 on
++down 152 170
++  r2 on(press)
++  r2.onPress
++up 152 170
++  r2 on(release)
++  r2.onRelease
++move 290 290
++  all on
++  r2 on(rollOut)
++  r2.onRollOut
++move 142 170
++  r2 off
++move 152 170
++  r2 on
++  r2 on(rollOver)
++  r2.onRollOver
++move 290 290
++  all on
++  r2 on(rollOut)
++  r2.onRollOut
++move 198 170
++  t0.onRollOver
++down 198 170
++  t0.onPress off
++move 254 170
++  m0.onDragOver
++up 254 170
++  m0.onRelease
++move 290 290
++  all on
++  m0.onRollOut
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_switch/test.swf b/ruffle-tests/tests/swfs/regression/avm1_mouse_switch/test.swf
+new file mode 100644
+index 0000000000000000000000000000000000000000..69c64566f0ea38ab4dca6ea6d985acfbd8276a33
+GIT binary patch
+literal 14217
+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
+a*IU_8{~k^M@?p?h>Rt!@Mc*0xrNO_6oAB-c
+
+literal 0
+HcmV?d00001
+
+diff --git a/ruffle-tests/tests/swfs/regression/avm1_mouse_switch/test.toml b/ruffle-tests/tests/swfs/regression/avm1_mouse_switch/test.toml
+new file mode 100644
+index 00000000..b96784fe
+--- /dev/null
++++ b/ruffle-tests/tests/swfs/regression/avm1_mouse_switch/test.toml
+@@ -0,0 +1 @@
++num_ticks = 168

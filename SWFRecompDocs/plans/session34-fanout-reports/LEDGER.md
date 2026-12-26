@@ -6,6 +6,7 @@ Baseline: graphics run `51879825415`, no-graphics `51879827536`, code `ecd4d7731
 |---|---|---|---|---|
 | 0 | `0a73f053a`: five root pictures | no change | five rows measured against new pictures, all pass | the five rows |
 | 1 | `w1-curve-steps` | +5 new rows, all pass | +5 new rows, pass and exact; 13 rows and four root rows closer; no verdict changes | 19 rows with pictures: every number as in the report; browser link |
+| 2 | `w1-mouse-rest` | +4 new rows, all pass, both modes | no change (`avm1/mouse_events_visible_enabled` keeps its 3,610) | 12 mouse rows in graphics, 10 in no-graphics; the four goldens equal the captures; browser link |
 
 Limits lowered by #1 (look for a sibling's change first if one goes red by a few channels): table in `w1-curve-steps-report.md`.
 
