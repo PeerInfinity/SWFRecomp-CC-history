@@ -66,3 +66,5 @@ CI on rows 13 to 16: graphics (images) `51937965572` or `51937963465`, no-graphi
 Graphics `51947942400` (full, images), no-graphics `51947957017` (full), code `a5ba2aa05`. Expected: rows 13 to 17 on interim 2, so 27 new rows, all pass, on both axes.
 
 **Rows 13 to 16, no-graphics `51937965572` (results `20e16ecb1`): 5,523 pass / 81 / 77 of 5,681.** Against `91e749ca3` 104 new rows, all pass; no other move.
+
+**Rows 13 to 16, graphics `51937963465`: no grade.** Shard 25 lost its runner in the Gnash step (95 minutes, GitHub ended it as failed; the other 29 shards were green). The same Gnash rows run here in graphics: 16 rows, nothing hangs, all with their committed status. The run was cancelled before it could publish results without those rows; the FINAL graphics run grades rows 13 to 17 together.
