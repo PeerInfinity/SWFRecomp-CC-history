@@ -1,4 +1,4 @@
-**SECOND DELIVERY, final.** Patch: `w4-cached-low.patch` beside this file. It holds everything of the first delivery and applies to `origin/master` `d914961c`. Upstream mirror `406411b2570d`.
+**SECOND DELIVERY, final.** Patch: `w4-cached-low.patch` beside this file. It holds everything of the first delivery and applies to `origin/master` `7273812f`. **It is already on master as `3d0c42ea`, with the same code as this branch;** the last sweep below finished after that. Upstream mirror `406411b2570d`.
 
 # w4-cached-low: cached clips, groups and masks that are bitmaps
 
@@ -90,14 +90,14 @@ Run `categories=full`, graphics **and** no-graphics (`action.c` is shared).
 | `from_shumway/acid/acid`, pictures 01 to 18 | **not Flash** | 4,238 to 4,326 | 256 fewer each, also against Flash's captures (01, 09 and 18 compared) |
 | `from_shumway/acid/acid-gradient-2` | **not Flash** | 456 | 244 |
 
-The rows the coordinator named (`acid-mask`, `acid-shapes`, `acid-video`, `acid-child`, `text_curved_mask_high`, `avm2_layer_group_*`, `avm2_child_shapes_high`, `avm*_translucent_bitmap_*`, `avm*_invisible_paint_*`, `cache_as_bitmap/edittext_selection`) are identical to master, byte for byte.
+The rows the coordinator named (`acid-mask`, `acid-shapes`, `acid-video`, `acid-child`, `text_curved_mask_high`, `avm2_layer_group_*`, `avm2_child_shapes_high`, `avm*_translucent_bitmap_*`, `avm*_invisible_paint_*`, `cache_as_bitmap/edittext_selection`) are identical to master.
 
 ## Checks
 
 - **Sweep 1**, on master `8db0a63b`: 453 tests on both legs. It is the canary list, the scene's rows, all of `cache_as_bitmap`, and the 63 other image tests whose SWF uses a colour transform or alpha. It found the lost crop.
 - **Sweep 2**, on `d914961c` with that fault fixed: 249 tests on both legs, every row that moved in sweep 1 among them. Only what the ledger names moved, and `avm2_textline_cff_steps`, which is fixed since.
-- **After the last edit** (four lines, cff text only): the three cff rows equal master's, and 15 headline rows were run again.
-- **Trace rows:** 94 around `draw()`, `cacheAsBitmap`, attached and drawn clips, in both modes, both legs, on `d914961c`. 88 pass before, 90 after; the two new rows gain and none is lost.
+- **Sweep 3**, on the delivered tree (`7273812f`): 192 tests on both legs, every row that moved before, the filters, the text fields and the scene's rows among them. **Only what the ledger names moved.** The before and after numbers in this report are from it, or equal to it.
+- **Trace rows:** 94 around `draw()`, `cacheAsBitmap`, attached and drawn clips, in both modes, both legs, on `d914961c`. 88 pass before, 90 after; the two new rows gain and none is lost. 19 of them ran again on the delivered tree, with the same result.
 - **Not run:** 23 of the listed tests are not downloaded on this box (`fonts/*`, `stage3d/*`, `from_gnash/misc-*`, `import_assets/*`, `swf/define_shape_style_count/*`). `cache_as_bitmap/oversize` and `avm2_gradient_focal_steps` give no picture on either leg.
   193 image tests that use neither a colour transform nor alpha were left out.
 - **Crop and mask probe** (ten cells: cached clips under masks, `scrollRect` and `setMask`, on the root and nested, LOW and HIGH): equal to master. The first delivery's code fails it by 11,600 channels.

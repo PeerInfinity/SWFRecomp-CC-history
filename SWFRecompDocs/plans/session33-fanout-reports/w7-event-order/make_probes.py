@@ -15,6 +15,10 @@ w7_mouse_drag    a dragged clip's place and _droptarget, by event (plays input.j
 w7_mouse_rolls   w7_mouse_order without Mouse listeners, whose place among the rolls is a race in Flash
 w7_mouse_rest    w7_mouse_still, silent until the button is let go: the frames before that are not counted
 w7_mouse_pull    w7_mouse_drag without a listener
+w7_mouse_cover   what hides what: clips with clip events only, clips with methods, buttons, overlapping and nested (plays input.json)
+w7_mouse_let_go  releaseOutside and release of clip events, let go inside, outside, over another clip, after a move by script (plays input.json)
+w7_mouse_menu    TrackAsMenu of buttons, trackAsMenu of buttons and clips: the button is held across all of them (plays input.json)
+w7_mouse_carry   a dragged clip in a parent that a tag or a script moves; dragged and moved by a script; with bounds (plays input.json)
 w7_empty_bounds  getBounds of an empty clip seen from turned, scaled and nested clips
 """
 import json
@@ -298,14 +302,14 @@ def hit_events():
 
 
 # ------------------------------------------------------------------ mouse
-def button(bid, shape, label):
-    conds = [(1, "rollOver"), (2, "rollOut"), (4, "press"), (8, "release"), (0x10, "dragOut"), (0x20, "dragOver"), (0x40, "releaseOutside")]
+def button(bid, shape, label, menu=0, more=()):
+    conds = [(1, "rollOver"), (2, "rollOut"), (4, "press"), (8, "release"), (0x10, "dragOut"), (0x20, "dragOver"), (0x40, "releaseOutside")] + list(more)
     acts = b""
     for i, (flag, w) in enumerate(conds):
-        b = bytes([flag, 0]) + trace_expr("  %s on(%s)" % (label, w)) + b"\0"
+        b = struct.pack("<H", flag) + trace_expr("  %s on(%s)" % (label, w)) + b"\0"
         acts += struct.pack("<H", 0 if i == len(conds) - 1 else 2 + len(b)) + b
     recs = bytes([0x0F]) + struct.pack("<HH", shape, 1) + b"\0\0" + b"\0"
-    return A.tag(34, struct.pack("<HBH", bid, 0, 2 + len(recs)) + recs + acts)
+    return A.tag(34, struct.pack("<HBH", bid, menu, 2 + len(recs)) + recs + acts)
 
 
 CLIP_EVENTS = [(0x8, "mouseMove"), (0x10, "mouseDown"), (0x20, "mouseUp"), (0x400, "press"), (0x800, "release"), (0x1000, "releaseOutside"),
@@ -321,6 +325,19 @@ def steps_of(seq):
         if kind != "m":
             e["btn"] = "Left"
         out += [e, {"type": "Wait"}]
+    return out
+
+
+def pointer(seq):
+    """The steps as an X server reports them: no move to where the pointer is, one before a click elsewhere."""
+    at, out = None, []
+    for e in seq:
+        if e[0] == "m" and e[1:] == at:
+            continue
+        if e[0] in "du" and e[1:] != at:
+            out.append(("m",) + e[1:])
+        out.append(e)
+        at = e[1:]
     return out
 
 
@@ -349,6 +366,147 @@ def mouse_order(listeners=True):
            ("m", 200, 40), ("d", 200, 40), ("u", 200, 40), ("m", 240, 40), ("d", 240, 40), ("m", 40, 40), ("u", 40, 40)]
     f = [tl + A.do_action(s + A.trace_str("ready") + A.STOP)]
     return lib, f, 4 + len(seq), steps_of(seq)
+
+
+PRESSED = CLIP_EVENTS[3:]
+
+
+def say(n, evs=PRESSED):
+    return [(f, A.trace_str("  %s onClipEvent(%s)" % (n, w))) for f, w in evs]
+
+
+def methods(n, names=ROLLS):
+    return b"".join(set_member(R(*n.split(".")), e, fn(A.trace_str("  %s.%s" % (n, e)))) for e in names)
+
+
+def steps_said():
+    """The root names each step before what it causes."""
+    pos = lambda w: trace_expr(w + " ", ROOTV + push("_xmouse") + A.GET_MEMBER, " ", ROOTV + push("_ymouse") + A.GET_MEMBER)
+    return b"".join(set_member(ROOTV, e, fn(pos(w))) for e, w in (("onMouseMove", "move"), ("onMouseDown", "down"), ("onMouseUp", "up")))
+
+
+def across(y, xs, press=()):
+    """Up over all xs; then for each x of press a press and a release there."""
+    out = [("m", x, y) for x in xs] + [("m", 290, 290)]
+    for x in press:
+        out += [("m", x, y), ("d", x, y), ("u", x, y)]
+    return out + [("m", 290, 290)]
+
+
+def mouse_cover():
+    """Pairs of 40 px squares that overlap by 20 px, the second one on top."""
+    lib = (A.define_shape_rect(1, 40, 40) + A.define_sprite(2, [place(1, 1)]) + button(5, 1, "b1") + button(6, 1, "b2") + button(7, 1, "b3") + button(8, 1, "b4") + button(9, 1, "b5")
+           + A.define_sprite(10, [place(1, 1) + place(2, 2, "in", tx=20, events=say("P1.in"))]) + A.define_sprite(11, [place(1, 1) + place(2, 9, "bi", tx=20)])
+           + A.define_sprite(12, [place(1, 1) + place(2, 2, "in", tx=20)]))
+    tl = place(1, 2, "p1", tx=20, ty=20, events=say("p1")) + place(2, 2, "p2", tx=40, ty=20, events=say("p2"))                    # clip events under clip events
+    tl += place(3, 5, "b1", tx=100, ty=20) + place(4, 2, "p3", tx=120, ty=20, events=say("p3"))                                   # a button under clip events
+    tl += place(5, 2, "p4", tx=180, ty=20, events=say("p4")) + place(6, 6, "b2", tx=200, ty=20)                                   # clip events under a button
+    tl += place(7, 2, "m1", tx=20, ty=80) + place(8, 2, "p5", tx=40, ty=80, events=say("p5"))                                     # methods under clip events
+    tl += place(9, 2, "p6", tx=100, ty=80, events=say("p6")) + place(10, 2, "m2", tx=120, ty=80)                                  # clip events under methods
+    tl += place(11, 7, "b3", tx=180, ty=80) + place(12, 2, "k", tx=200, ty=80, events=[(0x8, b""), (0x2, b"")])                   # a button under a clip with mouseMove, enterFrame
+    tl += place(13, 10, "P1", tx=20, ty=140, events=say("P1")) + place(14, 11, "P2", tx=100, ty=140, events=say("P2"))            # a clip with events, a button inside
+    tl += place(15, 12, "P3", tx=180, ty=140, events=say("P3"))                                                                   # a clip with methods inside
+    tl += place(16, 8, "b4", tx=20, ty=200) + place(17, 2, "o", tx=40, ty=200, events=say("o", [(0x4000, "rollOut")]))            # one event is enough?
+    tl += place(18, 2, "p7", tx=100, ty=200, events=say("p7")) + place(19, 2, "p8", tx=120, ty=200, events=say("p8"))             # the upper one invisible
+    s = steps_said() + methods("m1") + methods("m2") + methods("P3.in") + put(R("p8"), _visible=False)
+    seq = []
+    for y in (40, 100, 160):
+        seq += across(y, (30, 50, 70, 110, 130, 150, 190, 210, 230), (50, 130, 210))
+    seq += across(220, (30, 50, 70, 110, 130, 150), (50, 130))
+    seq += [("m", 30, 40), ("d", 30, 40), ("m", 50, 40), ("m", 70, 40), ("m", 50, 40), ("u", 50, 40), ("m", 290, 290)]           # pressed below, dragged under the upper one
+    seq = pointer(seq)
+    return lib, [tl + A.do_action(s + A.trace_str("ready") + A.STOP)], 4 + len(seq), steps_of(seq)
+
+
+def mouse_let_go():
+    lib = A.define_shape_rect(1, 40, 40) + A.define_sprite(2, [place(1, 1)]) + button(5, 1, "bt")
+    ev = lambda *w: [e for e in PRESSED if e[1] in w]
+    away = lambda n, evs: [(f, b + (put(THIS, _y=240) if f == 0x400 else b"")) for f, b in say(n, evs)]
+    tl = (place(1, 2, "p", tx=20, ty=20, events=say("p")) + place(2, 2, "q", tx=80, ty=20, events=say("q")) + place(3, 2, "r1", tx=140, ty=20, events=say("r1", ev("release")))
+          + place(4, 2, "r2", tx=200, ty=20, events=say("r2", ev("releaseOutside"))) + place(5, 2, "a", tx=20, ty=80) + place(6, 5, "bt", tx=80, ty=80)
+          + place(7, 2, "w", tx=140, ty=80, events=away("w", PRESSED)) + place(8, 2, "x", tx=200, ty=80, events=say("x")))
+    s = steps_said() + methods("a") + methods("x")            # x has both
+    P, Q, R1, R2, AA, B, W, X = (40, 40), (100, 40), (160, 40), (220, 40), (40, 100), (100, 100), (160, 100), (220, 100)
+    O = (280, 160)
+    seq = []
+
+    def drag(*pts):
+        nonlocal seq
+        seq += [("m",) + pts[0], ("d",) + pts[0]] + [("m",) + t for t in pts[1:]] + [("u",) + pts[-1], ("m",) + O]
+    for a in (P, R1, R2, X):
+        drag(a)
+        drag(a, O)
+        drag(a, Q)
+        drag(a, O, a)
+    drag(P, AA)
+    drag(P, B)
+    drag(AA, P)
+    drag(B, P)
+    drag(O, P)
+    drag(W)                                                   # its press handler takes it away from the mouse
+    seq = pointer(seq)
+    return lib, [tl + A.do_action(s + A.trace_str("ready") + A.STOP)], 4 + len(seq), steps_of(seq)
+
+
+def mouse_menu():
+    """Press on each, drag over all others, let go there."""
+    more = [(0x80, "idle to down"), (0x100, "down to idle")]
+    kinds = [("push", 0, ()), ("menu", 1, ()), ("pushmore", 0, more), ("menumore", 1, more), ("pushset", 0, more), ("menuunset", 1, more)]
+    lib = A.define_shape_rect(1, 30, 30) + A.define_sprite(2, [place(1, 1)])
+    tl = b""
+    s = steps_said()
+    for i, (n, menu, m) in enumerate(kinds):
+        lib += button(10 + i, 1, n, menu, m)
+        tl += place(1 + i, 10 + i, n, tx=10 + 45 * i, ty=20)
+    s += methods("menu") + put(R("pushset"), trackAsMenu=True) + put(R("menuunset"), trackAsMenu=False)
+    for i, n in enumerate(("c", "ctrue", "cfalse", "e", "etrue")):
+        tl += place(20 + i, 2, n, tx=10 + 45 * i, ty=80, events=say(n) if n[0] == "e" else None)
+        s += methods(n) if n[0] == "c" else b""
+        s += put(R(n), trackAsMenu=n.endswith("true")) if len(n) > 1 else b""
+    s += A.trace_str("trackAsMenu") + b"".join(trace_expr("  %s " % n, R(n, "trackAsMenu")) for n in ("push", "menu", "pushset", "menuunset", "c", "ctrue"))
+    top = [(25 + 45 * i, 35) for i in range(6)]
+    low = [(25 + 45 * i, 95) for i in range(5)]
+    O = (285, 285)
+    seq = []
+    for a in (O, top[0], top[1], top[3], low[0], low[1], low[4]):
+        for at in ((*top, O), (*low, O)):
+            seq += [("m",) + a, ("d",) + a] + [("m",) + t for t in at if t != a] + [("u",) + O, ("m",) + O]
+    for a, b in ((top[1], top[3]), (top[0], top[3]), (top[0], top[0]), (top[1], top[1]), (top[3], top[0]), (low[1], top[1]), (low[1], low[4]), (low[0], low[1]), (low[1], low[0]), (O, top[1]), (O, low[1])):
+        seq += [("m",) + a, ("d",) + a] + ([("m",) + b] if a != b else []) + [("u",) + b, ("m",) + O]
+    seq = pointer(seq)
+    return lib, [tl + A.do_action(s + A.trace_str("ready") + A.STOP)], 4 + len(seq), steps_of(seq)
+
+
+def mouse_carry():
+    """h holds d. A press starts a drag of d, a release plays four frames, in which h or d is moved; the mouse rests meanwhile."""
+    lib = (A.define_shape_rect(1, 60, 60) + A.define_shape_rect(3, 10, 10) + A.define_sprite(4, [place(1, 3)]) + A.define_sprite(2, [place(1, 3) + place(2, 4, "d", tx=5, ty=5)]) + A.define_sprite(5, [place(1, 1)]))
+    d = R("h", "d")
+    look = (set_var("pt", push(0, "Object") + b"\x40") + set_member(var("pt"), "x", 0) + set_member(var("pt"), "y", 0) + call(d, "localToGlobal", var("pt"))
+            + trace_expr("  ", var("w"), " d ", R("h", "d", "_x"), " ", R("h", "d", "_y"), " on stage ", path("pt", "x"), " ", path("pt", "y"), " drop '", R("h", "d", "_droptarget"), "'"))
+    lk = lambda w: callf("look", w)
+
+    def when(n, k, body):
+        return R(n) + push(k) + A.EQUALS2 + b"\x12" + A.if_(len(body)) + body
+    s = set_member(ROOTV, "look", fn(look, ("w",))) + put(ROOTV, j=0, later=0)
+    s += set_member(ROOTV, "onMouseMove", fn(trace_expr("move ", ROOTV + push("_xmouse") + A.GET_MEMBER, " ", ROOTV + push("_ymouse") + A.GET_MEMBER) + lk("in the handler") + set_member(ROOTV, "later", 1)))
+    s += set_member(ROOTV, "onEnterFrame", fn(when("later", 1, set_member(ROOTV, "later", 0) + lk("a frame later"))))
+    s += set_member(ROOTV, "onMouseDown", fn(set_member(ROOTV, "j", R("j") + push(1) + A.ADD2) + trace_expr("down ", R("j")) + when("j", 1, call(d, "startDrag", True)) + when("j", 2, call(d, "startDrag", False))
+                                             + when("j", 3, call(d, "startDrag", True, 0, 0, 60, 60)) + when("j", 4, call(d, "startDrag", False)) + when("j", 5, call(d, "stopDrag")) + lk("in the handler")))
+    s += set_member(ROOTV, "onMouseUp", fn(A.trace_str("up") + lk("in the handler") + call(ROOTV, "play")))
+    acts = {2: "tag 100", 4: "tag 150", 6: "tag 60", 8: "tag 120", 10: "tag 20", 12: "script 180", 14: "self", 16: "turn", 17: "script 130", 18: "script 10"}
+    f = [place(1, 5, "t", tx=150, ty=80) + place(2, 2, "h", tx=50, ty=50) + A.do_action(s + A.trace_str("ready") + A.STOP)]
+    for i in range(2, 22):
+        what, _, x = acts.get(i, "").partition(" ")
+        tags = place(2, move=True, tx=int(x), ty=50) if what == "tag" else b""
+        body = put(R("h"), _x=int(x)) if what == "script" else put(d, _x=70) if what == "self" else put(R("h"), _rotation=90) if what == "turn" else b""
+        f.append(tags + A.do_action(trace_expr("f%d %s" % (i, acts.get(i, ""))) + lk("before") + body + lk("after") + (A.STOP if i % 4 == 1 else b"")))
+    seq = []
+    for a, b, c in (((100, 100), (110, 100), (112, 101)), ((120, 100), (125, 104), (160, 110)), ((165, 110), (170, 100), (120, 90)), ((120, 92), (130, 92), (170, 100)), ((100, 100), (104, 100), (106, 100))):
+        seq += [("m",) + a, ("d",) + a, ("m",) + b, ("u",) + b, ("w",) * 3, ("m",) + c]
+    out = [{"type": "Wait"}, {"type": "Wait"}]
+    for e in seq:
+        out += [{"type": "Wait"}] * 7 if e[0] == "w" else steps_of([e])[2:] + [{"type": "Wait"}]
+    return lib, f, 3 + sum(e["type"] == "Wait" for e in out), out
 
 
 def mouse_still(counted=True):
@@ -437,7 +595,8 @@ def main(out):
         frames, ticks = build()
         save(name, b"", frames, ticks, child=True)
     for name, build in (("w7_hit_moves", hit_moves), ("w7_hit_events", hit_events), ("w7_mouse_order", mouse_order), ("w7_mouse_still", mouse_still), ("w7_mouse_drag", mouse_drag), ("w7_empty_bounds", empty_bounds),
-                        ("w7_mouse_rolls", lambda: mouse_order(False)), ("w7_mouse_rest", lambda: mouse_still(False)), ("w7_mouse_pull", lambda: mouse_drag(False))):
+                        ("w7_mouse_rolls", lambda: mouse_order(False)), ("w7_mouse_rest", lambda: mouse_still(False)), ("w7_mouse_pull", lambda: mouse_drag(False)),
+                        ("w7_mouse_cover", mouse_cover), ("w7_mouse_let_go", mouse_let_go), ("w7_mouse_menu", mouse_menu), ("w7_mouse_carry", mouse_carry)):
         r = build()
         save(name, *r)
 

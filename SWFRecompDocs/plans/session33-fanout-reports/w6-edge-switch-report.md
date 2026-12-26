@@ -1,12 +1,12 @@
 # w6-edge-switch: the Fast / Accurate switch for edges in browser builds
 
-Status: final.
+Status: final. The patch is on `874af067`. It landed on master as `d457425b`, the same but for one line: `EDGES_DEFAULT` is `accurate` there. So the 28 MB of GPU memory and 61 MB of heap that "accurate" takes are now what a visitor gets by default.
 
 ## Verdicts
 
 | Item | Verdict |
 |---|---|
-| 1. "Fast" in a build with both is today's drawing | **GO.** All canary pictures drawn at HIGH are byte-equal to a build without the scan. Of 437 pictures 2 differ; both are LOW builds, which no browser script makes, and master has the same two differences. Buffers and heap in the browser are the same to the byte. |
+| 1. "Fast" in a build with both is today's drawing | **GO.** All canary pictures drawn at HIGH are byte-equal to a build without the scan. Of 447 pictures 2 differ; both are LOW builds, which no browser script makes, and master has the same two differences. Buffers and heap in the browser are the same to the byte. |
 | 1. Speed of "fast" | **GO.** At most 2.1 % more instructions than without the scan (200 text fields); under 0.7 % on the other seven movies. |
 | 2. One option for "both modes in" | **GO.** `SWF_EDGE_SWITCH`, on by default, `0` = off, in all five browser builds. A guest takes its value from its host. |
 | 3. The switch on the page | **GO**, on three pages. **One line is missing in the gallery's `demo.html`**, which is in `docs2/` (off limits here): see "Not finished". `?edges=` works there already. |
@@ -18,7 +18,7 @@ Status: final.
 
 **New files:** `SWFRecomp/wasm_wrappers/edge_switch.js`, and this report with its patch.
 
-**Upstream Ruffle:** `406411b2570d542934b45c2adad69d8db9bf4a5f`. **Base:** `origin/master` at `0d31a7b9`, merged.
+**Upstream Ruffle:** `406411b2570d542934b45c2adad69d8db9bf4a5f`. **Base:** `origin/master` at `874af067`, merged.
 
 ## 1. "Fast" is today's drawing
 
@@ -38,7 +38,7 @@ There is one question now, `edge_scan_on()` in `stroke_snap.h`. It reads `SWF_HI
 | `avm2_cpu_raster.c` | Scan spans instead of the sampled raster | Today's |
 | Outline tables in the generated C | Data in the file | Stay: see below |
 
-**What cannot go away** (the option off against on, same tree, `-O2`):
+**What cannot go away** (the option off against on, same tree `68ca0b42`, `-O2`; the probe on `874af067` gives 2,836,821 -> 2,970,914, the same step):
 
 | Build | wasm | gzip |
 |---|---|---|
@@ -70,18 +70,18 @@ There is one question now, `edge_scan_on()` in `stroke_snap.h`. It reads `SWF_HI
 | `text_200x1` | 8.16 M | 8.33 M (+2.05 %) | 28.90 M |
 | `blur_20x20` | 3.03 M | 3.03 M (-0.04 %) | 3.09 M |
 
-A frame each. What is left in "fast" is about 100 instructions for each letter of a text field. These counts are from the tree before the last two merges of master and before the small change to `draw_scan_on`, which none of these movies calls each frame as far as I know; they were not taken again.
+A frame each. What is left in "fast" is about 100 instructions for each letter of a text field. These counts are from the tree before the last three merges of master and before the small change to `draw_scan_on`, which none of these movies calls each frame as far as I know; they were not taken again. `874af067` changed the scan itself, so the "accurate" counts may have moved.
 
 **Pictures.** Render canary, all rows, md5 of every PNG:
 
 | Compared | Pictures | Differ |
 |---|---|---|
-| `HIGH_SCAN=2` with `SWF_HIGH_SCAN=0` against `HIGH_SCAN=0` (this patch) | 437 | **2**, both LOW builds, below |
-| Graded build, this patch against master | 437 | **0**; no trace or image status changed |
-| `HIGH_SCAN=0`, this patch against master | 437 | **0** |
+| `HIGH_SCAN=2` with `SWF_HIGH_SCAN=0` against `HIGH_SCAN=0` (this patch) | 447 | **2**, both LOW builds, below |
+| Graded build, this patch against master | 447 | **0**; no trace or image status changed |
+| `HIGH_SCAN=0`, this patch against master | 447 | **0** |
 
 - The two are `regression/avm2_turned_masks_low` (6 px) and `regression/avm2_turned_vary_low` (1 px). Their LOW build differs between `HIGH_SCAN` compiled in and not. Master's two builds give the same two pairs of pictures. The switch does not cause it: "fast" gives the graded picture there.
-- **A leak that this check found:** an earlier run had 4 differences. `draw_scan_on` read `SWF_HIGH_SCAN` a second time, in a LOW build too, so "fast" changed `BitmapData.draw()` at HIGH inside LOW builds (`avm2/away3d_advanced_shallow_water_demo`, `avm2/bitmapdata_drawwithquality` low). Fixed, and all five runs were repeated.
+- **A leak that this check found:** an earlier run had 4 differences. `draw_scan_on` read `SWF_HIGH_SCAN` a second time, in a LOW build too, so "fast" changed `BitmapData.draw()` at HIGH inside LOW builds (`avm2/away3d_advanced_shallow_water_demo`, `avm2/bitmapdata_drawwithquality` low). Fixed, and all five runs were repeated, the last time on `874af067`.
 
 ## 2. The build option
 
@@ -117,14 +117,15 @@ Pictures read back from the canvas, against the fixture's Flash recording (pixel
 
 | Page and fixture | Without the switch | "fast" | "accurate" |
 |---|---|---|---|
-| Probe page, `avm1_mask_edges_high` | 4,578, 129 | the same bytes | 3,337, **1** |
-| Probe page, `avm1_child_shapes_high`, last frame | 3,652, 143 | the same bytes | 238, 48 |
+| Probe page, `avm1_mask_edges_high` | 4,570, 113 | the same bytes | 3,407, 16 |
+| Probe page, `avm1_child_shapes_high`, last frame | 3,652, 143 | the same bytes | 94, 16 |
 | Recompiler, `avm1_mask_edges_high` | 4,578, 129 | the same bytes | 3,337, **1** |
 | Recompiler, `avm1_morph_masks_high` | 1,231, 85 | the same bytes | 21, 41 |
 | Recompiler, `avm2_mask_edges_high` | 11,553, 255 | the same bytes | 5,130, 29 |
 
 - "Without the switch" is this tree with `SWF_EDGE_SWITCH=0`, because master did not link when these were made. An older master that did (`d914961c`, before the merges) gave the same bytes for the two recompiler `mask_edges` rows.
-- These pages were built before the last merge. The first row was built again on the final tree, with the same three results.
+- The two probe rows are from the final tree and against its recording. The three recompiler rows are from `68ca0b42`; their hosts were built again on the final tree and link, but were not run again. `874af067` replaced the recording of `avm1_mask_edges_high` and changed edges by the root's version.
+- 16 on `avm1_mask_edges_high` is the graded build's own difference there, on master too.
 - "Accurate" is not all of what the graded build does: `HIGH_SCENE` and `EXACT_BLEND` stay off.
 - The AVM2 page of `build_wasm_avm2.sh` ran as `game.html` with both values and gave two different pictures. That was before the last merges, and it was not compared with a recording: that script does not build child movies.
 - The guests were compiled with emsdk's clang and the page's arguments, not with the page's own compiler, which is downloaded from the network.
@@ -139,22 +140,22 @@ Pictures read back from the canvas, against the fixture's Flash recording (pixel
 
 ## Tests
 
-Before = clean `0d31a7b9`, after = this patch, same box. Picture = largest difference and channels off against the expected PNG.
+Before = clean `874af067`, after = this patch, same box. Picture = largest difference and channels off against the expected PNG.
 
 | `regression/` test | Trace, before / after | Picture, before | Picture, after |
 |---|---|---|---|
-| `avm1_mask_edges_high` | pass / pass | pass, 0, 0 | pass, 0, 0 |
-| `avm1_child_shapes_high` | pass / pass | pass, 48, 492 | pass, 48, 492 |
-| `avm1_morph_masks_high` | pass / pass | pass, 41, 63 | pass, 41, 63 |
+| `avm1_mask_edges_high` | pass / pass | pass, 16, 314 | pass, 16, 314 |
+| `avm1_child_shapes_high` | pass / pass | pass, 16, 38 | pass, 16, 38 |
+| `avm1_morph_masks_high` | pass / pass | pass, 41, 60 | pass, 41, 60 |
 | `avm2_mask_edges_high` | pass / pass | pass, 29, 1,945 | pass, 29, 1,945 |
 | `avm1_draw_text` | pass / pass | pass, 0, 0 | pass, 0, 0 |
-| `avm2_text_high` | pass / pass | pass, 201, 3,687 | pass, 201, 3,687 |
+| `avm2_text_high` | pass / pass | pass, 46, 1,974 | pass, 46, 1,974 |
 | `avm2_minified_bitmap_high` | pass / pass | pass, 11, 27,203 | pass, 11, 27,203 |
 | `avm2_turned_masks_low` | pass / pass | pass, 207, 15 | pass, 207, 15 |
 | `avm2_turned_vary_low` | pass / pass | pass, 207, 574 | pass, 207, 574 |
 
-- **Render canary, 378 tests** (204 of them from the regression suite, which is my regression-suite check): 377 pass their trace before and after. `regression/avm2_gradient_focal_steps` fails its trace on both sides.
-- **No-graphics:** the first seven of the table pass before and after. The rest of the corpus was not run in that mode.
+- **Render canary, 388 tests** (214 of them from the regression suite, which is my regression-suite check): 387 pass their trace before and after. `regression/avm2_gradient_focal_steps` fails its trace on both sides.
+- **No-graphics:** the first seven of the table pass before and after (on `0d31a7b9`; not repeated on `874af067`). The rest of the corpus was not run in that mode.
 - **CI's two link commands** (`trace_swf_4 wasm`, `graphics/three_boxes wasm --graphics`): both exit 0. The graphics one was run again on the final tree.
 
 ## EXPECTED-FLIP LEDGER

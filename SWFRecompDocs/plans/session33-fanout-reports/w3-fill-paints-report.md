@@ -1,21 +1,21 @@
 # SECOND DELIVERY: w3-fill-paints, fill matrices and translucent bitmaps against Flash
 
-**Status: final.** Branch `fanout/w3-fill-paints`, patch `w3-fill-paints.patch`, made against `origin/master` `fb871270`, which holds the first delivery.
+**Status: final.** Branch `fanout/w3-fill-paints`, patch `w3-fill-paints.patch`, made against `origin/master` `3974aed1`, which holds the first delivery and the second one of `w3-morph-scan`.
 
 ## Verdicts
 
 1. **All 16 fixtures are graded against Flash's pictures and pass.** `translucent_bitmap` at LOW is exact in both VMs. The others are not exact; their limits are the measured numbers.
 2. **The four `translucent_bitmap` traces are Flash's and pass** (they fail on master). So do the two traces of the above-alpha probes, which are now fixtures.
-3. **Lead 1 is mostly solved.** Flash smooths a bitmap with 8-bit weights and cuts after each of the two passes, enlarged or shrunk. `avm1_morph_paints_high` goes from 13,224 to 1,717 channels more than 2 off.
-4. **The matrix of a morph gradient is not rounded:** 2,558 to 33 channels off.
-5. **No row moved away from a golden, and no corpus verdict changes** against master.
+3. **Lead 1 is solved for enlarged bitmaps.** Flash smooths with 8-bit weights and cuts after each of the two passes. `avm1_morph_paints_high` goes from 11,546 channels more than 2 off to **none**.
+4. **The offset of a morph's bitmap fill is whole twips.** `w3-morph-scan` found that a morph's matrices are not rounded; that holds for gradients and for the other terms of a bitmap. Rounding the offset repairs 36 to 113 wrong channels in six of my fixtures, and the last 2 px of its `morph_paints_low`.
+5. **No row moved away from a Flash golden, and no corpus verdict changes** against master.
 6. **Not verified by Flash:** the four `invisible_paint` fixtures have no golden yet (request 1).
 
 **Two claims in the request do not hold in the captures:**
 - `copyPixels` with `mergeAlpha` **stops at 255** in both VMs. It does not wrap, as our AVM2 did.
 - The colour of a PNG in a JPEG tag is `c * a >> 8`. Cutting `c * a / 255` fails at alpha 51 and 200.
 
-**Grade with `categories=full`, both modes, and one run with `images=true`:** the bitmap shader changed for every movie. This box ran 441 rows, not the corpus.
+**Grade with `categories=full`, both modes, and one run with `images=true`:** the bitmap shader changed for every movie. This box ran 453 rows, not the corpus.
 
 ## Files
 
@@ -25,6 +25,8 @@ The patch covers `SWFRecomp`, `SWFModernRuntime`, `ruffle-tests/render_canary_te
 - `output.expected.png` in each of the 16 fixtures (the captures, unchanged)
 - `avm1_bitmap_above_alpha/`, `avm2_bitmap_above_alpha/` (the probes `above_alpha_*`, trace only)
 - `avm{1,2}_invisible_paint_{high,low}/`
+
+**Lower limits**, as the pictures came closer: `avm{1,2}_morph_paints_{high,low}` (to 0 at tolerance 2) and `avm{1,2}_minified_bitmap_timeline_high` (303 to 62).
 
 **Changed fixtures:** the four `translucent_bitmap` `output.txt`; `avm2_child_bitmap_fill_low` no longer prints the comparison of the two halves of `draw()`, as Flash prints an object there. Its picture is graded instead.
 
@@ -40,7 +42,7 @@ The patch covers `SWFRecomp`, `SWFModernRuntime`, `ruffle-tests/render_canary_te
 | A translucent PNG in a JPEG2 tag is transparent in AVM1 `loadBitmap` | `swf.cpp` |
 | Only an opaque `attachBitmap` paints whole pixels at HIGH; a transparent one is antialiased | `draw_bitmap_object` |
 | Smoothing: 8-bit weights, a cut after each pass | `bilinear_cut` |
-| The matrix of a morph gradient is not rounded; that of a morph bitmap stays rounded, which is closer | `morph_paths.h` `morph_matrix` (one argument more; the points are untouched) |
+| The offset of a morph's bitmap fill is whole twips | `render_webgpu_draw_morph_paths`; `morph_paths.h` is as on master |
 
 **Kept as it was:** the border texels of a turned `Bitmap`, and of a shrunk bitmap that does not repeat. The new blend put `avm2_turned_bitmap_high` and `from_shumway/acid/acid-bitmap-fill` over their limits there. No limit was raised.
 
@@ -48,7 +50,7 @@ The patch covers `SWFRecomp`, `SWFModernRuntime`, `ruffle-tests/render_canary_te
 
 ## Fixtures against Flash
 
-Channels off the capture: all / more than 2 / largest. Clean master `fb871270` against the patch, same box.
+Channels off the capture: all / more than 2 / largest. Clean master `3974aed1` against the patch, same box.
 
 | fixture | master | patch |
 |---|---|---|
@@ -56,14 +58,13 @@ Channels off the capture: all / more than 2 / largest. Clean master `fb871270` a
 | `avm2_translucent_bitmap_low` | 21,888 / 1,920 / 252 | **0** |
 | `avm1_translucent_bitmap_high` | 60,795 / 6,742 / 244 | 39,191 / 402 / 127 |
 | `avm2_translucent_bitmap_high` | 59,019 / 3,390 / 252 | 39,191 / 402 / 127 |
-| `avm1_child_bitmap_fill_high` | 20,724 / 8,523 / 17 | 3,541 / 99 / 16 |
-| `avm2_child_bitmap_fill_high` | 20,624 / 8,433 / 12 | 3,429 / 1 / 3 |
-| `avm1_child_bitmap_fill_low` | 151 / 135 / 255 | the same |
-| `avm2_child_bitmap_fill_low` | 137 / 121 / 255 | the same |
-| `avm1_gradient_after_bitmap_high` | 1,029 / 670 / 16 | 810 / 670 / 16 |
-| `avm1_gradient_after_bitmap_low` | 513 / 192 / 255 | 294 / 192 / 255 |
-| `avm2_gradient_after_bitmap_high`, `_low` | 303 / 0 / 2 | 84 / 0 / 1 |
-| `avm{1,2}_morph_gradient_spread_{high,low}` | 2,558 / 141 / 12 | 33 / 1 / 3 |
+| `avm1_child_bitmap_fill_high` | 20,839 / 8,638 / 255 | 3,541 / 99 / 16 |
+| `avm2_child_bitmap_fill_high` | 20,739 / 8,548 / 255 | 3,429 / 1 / 3 |
+| `avm1_child_bitmap_fill_low`, `avm2_child_bitmap_fill_low` | 130 / 114 / 255 | 17 / 1 / 25 |
+| `avm1_gradient_after_bitmap_high` | 846 / 706 / 255 | 810 / 670 / 16 |
+| `avm1_gradient_after_bitmap_low` | 330 / 228 / 255 | 294 / 192 / 255 |
+| `avm2_gradient_after_bitmap_high`, `_low` | 120 / 36 / 255 | 84 / 0 / 1 |
+| `avm{1,2}_morph_gradient_spread_{high,low}` | 33 / 1 / 3 | the same |
 
 **Spread and interpolation are right**, also for a `DefineMorphShape` with those bits set: the static and ratio 0 columns are exact.
 
@@ -83,27 +84,24 @@ Channels off the golden, all / more than 2 / largest:
 | `regression/avm2_minified_bitmap_high` | Flash | 90,085 / 8 / 11 | 27,203 / 7 / 11 |
 | `regression/avm{1,2}_minified_bitmap_timeline_high` | Flash | 63,366 / 0 / 2 | 15,708 / 0 / 2 |
 | `regression/avm2_turned_bitmap_high` | Flash | 73,768 / 545 / 30 | 10,594 / 547 / 30 |
-| `regression/avm1_morph_paints_high` | capture, not graded | 56,088 / 13,224 / 255 | 31,525 / 1,717 / 255 |
-| `regression/avm2_morph_paints_high` | capture, not graded | 55,856 / 12,997 / 255 | 31,288 / 1,486 / 255 |
-| `regression/avm1_morph_paints_low` | capture, not graded | 2,587 / 2,283 / 255 | 2,307 / 2,283 / 255 |
-| `regression/avm2_morph_paints_low` | capture, not graded | 2,524 / 2,220 / 255 | 2,244 / 2,220 / 255 |
+| `regression/avm1_morph_paints_high` | Flash | 54,183 / 11,546 / 21 | 29,101 / 0 / 2 |
+| `regression/avm2_morph_paints_high` | Flash | 54,177 / 11,545 / 21 | 29,094 / 0 / 2 |
+| `regression/avm{1,2}_morph_paints_low` | Flash | 10 / 2 / 25 | 8 / 0 / 2 |
 
-Slot `w3-morph-scan` should measure its `morph_paints` limits again after this lands.
+`acid-color-0` gets closer in all channels but 3 more lie outside its tolerance (25,217 to 25,220).
 
 ## Checks
 
 | what | result |
 |---|---|
-| All 326 canary members and 115 other rows near the change, graphics, final code | the 16 fixtures' pictures pass, 14 of them failing on master; every other image verdict is as on master. 29 image rows fail on both |
-| the same, against the numbers of master | `acid-color-0` 25,217 to 25,220 outliers (its golden is not Flash's); `avm{1,2}_minified_bitmap_timeline_high` 303 to 0; `avm1_attach_bitmap_high` largest difference 105 to 106 |
-| 31 rows with the final code, no-graphics: all fixtures of this slot and the `BitmapData` tests next to them | all pass |
-| 187 rows, no-graphics, before the merge of master and the fix for alpha 0 (renderer only) | same as master: only `avm2/loader_load` and `mixed_avm/avm1_loads_avm2` fail, known |
+| All 343 canary members and 110 other rows near the change, graphics, everything recompiled, both trees | only the changes in the ledger; the same 29 image rows fail on both |
+| 31 rows, no-graphics: all fixtures of this slot and the `BitmapData` tests next to them; 3 more morph rows | all pass |
+| 187 rows, no-graphics, before the merges of master and the fix for alpha 0 | same as master: only `avm2/loader_load` and `mixed_avm/avm1_loads_avm2` fail, known |
 | `git apply --check -R` on the branch, `git apply --check` on master | clean |
 
-- `regression/avm2_gradient_focal_steps` fails its trace on this box **on master too**, with the same output (not a new fault).
-- In this last leg the master tree could reuse C code written by my recompiler. The two recompilers differ only for a translucent PNG or GIF in a JPEG tag. The fixture table comes from runs that recompiled everything.
-- `from_shumway/acid/acid-large` did not compile on the master tree in that leg, for lack of memory on this box. Its picture is the same with the older master `5c11161a` and the patch.
-- Not built: the browser bundle (no Emscripten here). **The SIMD arm of `blend_over_span_simd` changed too and is unbuilt**: a browser build should come before the release.
+- `regression/avm2_gradient_focal_steps` fails its trace on this box **on master too**, with the same output.
+- `from_shumway/acid/acid-large` did not compile in the last run on either tree: the box ran out of memory. With the patch, before the last merge of master, it passed with an exact picture.
+- Not built: the browser bundle (no Emscripten here). **The SIMD arm of `blend_over_span_simd` changed too and is unbuilt**: build the browser version before a deploy.
 - Upstream mirror: Ruffle `3901ab5e47c4b2e0d42abd686c3efa995754fad6`.
 
 ## EXPECTED-FLIP LEDGER
@@ -113,6 +111,7 @@ Slot `w3-morph-scan` should measure its `morph_paints` limits again after this l
 | trace, both modes | `regression/avm{1,2}_translucent_bitmap_{high,low}` | **fail → pass** |
 | trace, both modes | `regression/avm{1,2}_bitmap_above_alpha`, `regression/avm{1,2}_invisible_paint_{high,low}` | new, pass |
 | image | the 16 fixtures | newly graded, pass |
+| image | `regression/avm{1,2}_morph_paints_{high,low}`, `regression/avm{1,2}_minified_bitmap_timeline_high` | pass, with lower limits |
 | both | everything else | no change of verdict; pictures move as in the table |
 
 `flash_fixes` candidates: none.
@@ -122,7 +121,6 @@ Slot `w3-morph-scan` should measure its `morph_paints` limits again after this l
 | what | what completes it |
 |---|---|
 | Golden pictures of `invisible_paint` | request 1, then `output.expected.png`, `[image_comparisons.output]` at tolerance 0 and a canary row for `avm2_invisible_paint_low` |
-| Tighter limits for captured fixtures that got better (`minified_bitmap_timeline_high`: 303 outliers allowed, 0 needed) | lower them once CI shows the same numbers |
 
 ## New unclaimed leads
 
