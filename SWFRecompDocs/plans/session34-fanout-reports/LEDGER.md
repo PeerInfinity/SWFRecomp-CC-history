@@ -47,3 +47,12 @@ Wave 2 is delivered. `w2-browser-text` is not landed: it conflicts with row 11 i
 - **Trace: 5,498 pass / 81 / 75 of 5,654.** 24 new rows (6 + 18), all pass; no other move.
 - **Pictures: 928 pass / 40 fail / 9 ignored of 977.** 24 new, all pass with the numbers of the reports; `avm1_nested_blend_crop_{low,high}` 264 and 343 to 0. No other picture changed by a single channel.
 - **`WASM link-smoke` failed**: row 11 calls `renderer_group_ground` in `tag.c` outside `#ifndef NO_GRAPHICS`. GCC only warns, so native no-graphics builds were green; the browser compiler refuses it. Only `build_test.sh trace_swf_4 wasm` shows it: **check both browser modes of a landing that adds a renderer call.**
+
+| # | Landing | Trace | Pixels | Checked here before the commit |
+|---|---|---|---|---|
+| 13 | `02e6539d7`: `w3-mouse-speed`, and the repair of the trace WASM build | no row moves | no row moves | 27 `regression` and 11 `avm1` rows in both modes; both browser modes link |
+| 14 | `e2cfdb219`: a button acts at the mouse event in browser builds (`w1-button-events`, `w2-browser-input` prototype), mode 1 by default. ⚖ the maintainer 2026-12-26 (liaison-26's transcript, uuid `8d8a2215`) | no row moves | no row moves | 28 `regression`, 13 `avm1`, 3 `avm2` mouse rows in both modes. The mode without graphics did not link at first: two helpers are not in it; guarded |
+| 15 | `63a572fcf`: `w3-script-clips` | +10 new rows, pass | +10 new rows, pass; `avm1_scripted_child_alpha_{low,high}` pass to pass, 0 off | with 16, on one tree: 40 rows with pictures and 8 without graphics, every number as in the reports; both browser modes link |
+| 16 | `519b70dc5`: `w3-text-edges` | +17 new rows, pass | +17 new rows, pass; six `text_cxform` rows, `avm2_text_high`, `acid-textfield-scroll`, `text/auto_size/{height,return,width}` closer, pass to pass; `acid-text-6` 42 to 18 and 447 to 360, still failing; `visual/filters/bevel_*`, `glow_with_alpha_strength` 6 channels closer | see 15 |
+
+CI on rows 13 to 16: graphics (images) `51937965572` or `51937963465`, no-graphics the other, both `categories=full`, code `519b70dc5`.
