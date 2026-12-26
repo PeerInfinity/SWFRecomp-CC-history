@@ -19,3 +19,4 @@ The `duplicate_font` movies hold a commercial font and are not committed: `dupli
   (`avm1_stroke_turned_curves` 420 channels, 9 before; `avm1_thick_stroke` 250; `scene_edges_high` 500 of more than 2 levels): below version 13 the steps of curves differ, straight edges do not.
   `lowq_sample_point_probe` shows no bitmap fills when it is the root (pinned or not), so its golden stays the wrapper's.
 - **Circles:** versions 8 and 13 differ in 648 px of `circles_*` and 1,281 px of `one_*`.
+- **Mouse:** in each of the three movies all eight traces (SWF 6, 7, 8, 10, two runs each) are equal, so the rules do not depend on the version and nothing in them is a race. One version of each is enough for a fixture. Our build differs from all three on master `0a73f053a`.
