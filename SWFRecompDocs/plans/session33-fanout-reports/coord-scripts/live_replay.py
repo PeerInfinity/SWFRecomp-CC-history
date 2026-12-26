@@ -8,13 +8,13 @@ with sync_playwright() as p:
     t0=time.time(); pg.goto('https://peerinfinity.github.io/SWFRecomp-CC/recompiler/',wait_until='load',timeout=60000)
     pg.set_input_files('#fileInput',os.path.abspath(T+'/test.swf')); pg.wait_for_selector('#runBtn:not([disabled])',state='visible',timeout=120000); pg.click('#runBtn')
     while time.time()-t0<400 and not any('pushset true' in l for l in log): pg.wait_for_timeout(1000)
-    print('started after',round(time.time()-t0)); pg.wait_for_timeout(25000)
-    c=pg.locator('#canvas'); c.scroll_into_view_if_needed(); x=c.bounding_box(); print(x)
+    print('started after',round(time.time()-t0)); pg.wait_for_timeout(9000)
+    c=pg.locator('#canvas'); c.scroll_into_view_if_needed(); x=pg.evaluate("()=>{const c=document.getElementById('canvas');const r=c.getBoundingClientRect();return {x:r.x+c.clientLeft,y:r.y+c.clientTop,width:c.clientWidth,height:c.clientHeight}}"); print(x)
     for e in json.load(open(T+'/input.json')):
         if 'pos' in e: pg.mouse.move(x['x']+x['width']*e['pos'][0]/SW+.01,x['y']+x['height']*e['pos'][1]/SH+.01)
         if e['type']=='MouseDown': pg.mouse.down()
         elif e['type']=='MouseUp': pg.mouse.up()
-        elif e['type']=='Wait': pg.wait_for_timeout(700)
+        elif e['type']=='Wait': pg.wait_for_timeout(250)
     pg.wait_for_timeout(600); b.close()
 k=re.compile(r'(move|down|up|  )').match
 got=[l for m in log for l in m.splitlines() if k(l)]; want=[l for l in open(T+'/output.txt').read().splitlines() if k(l)]
