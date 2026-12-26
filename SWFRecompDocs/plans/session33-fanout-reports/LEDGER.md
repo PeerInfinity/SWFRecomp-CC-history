@@ -71,6 +71,7 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 64 | w7-event-order | `234836988` | `avm1_root_place_after_loaded_movie` to pass; ten new rows | none | order of loads, of mouse events, and `hitTest` in the frame of a move |
 | 65 | w7-field-variables (second delivery) | `bed2a2e4e` | four new rows | none | a field whose clip comes after it is bound to it, looked for from the root. Landing 62 had left such fields empty; it was public for about half an hour |
 | 66 | w7-scan-memory | `95c0fdc5b` | one new row | none | accurate edges start with the memory of fast (GPU 32.4 to 4.4 MB, heap 368.8 to 307.3 MB); the buffer grows when a frame needs it. The slot also showed that the 120 px of `avm1_mask_edges_high` are in the graded build too, inside its limit |
+| 67 | w7-event-order, second delivery, with browser repairs by the coordinator | `3f9465ffd` | new `regression/avm1_mouse_cover`, `avm1_mouse_let_go`, `avm1_mouse_menu` pass | none; limits of `avm{1,2}_child_bitmap_fill_low` cut to 17 and of `avm{1,2}_minified_bitmap_timeline_high` to 62 (CI's counts) | browser only: a button's methods ran twice (on the public page too), plain buttons were entered with the mouse button held, a clip missed `rollOver` when the mouse came from a button. `avm1_mouse_menu` is exact in Chrome; `_order`, `_let_go` and `_cover` differ in the order of a button's `rollOut` and a clip's `rollOver` |
 
 **Merged by hand:** 42 and 36 both changed `morph_matrix`: neither rule fitted all pictures, "only the place of a bitmap is rounded" does (`0dfb5f230`). 41 and 45 both added a queue field `held`; the second is `wait_load` now.
 
@@ -137,6 +138,7 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 - #13: graphics (full, images) 51867332619 and no-graphics (full) 51867335084, both on `a9af2899b`: landings 62 to 64 (results `cb6bb41c1`, `c40aaac6a`; baselines `d8f376f37`, `ee7be363e`). **Ledger-exact, 0 regressions in either mode.** "WASM link-smoke" is green in both. Landing 65 and later are graded with the final run.
   Trace: graphics 5,413 pass / 81 ruffle_matched / 75 output_mismatch of 5,569, no-graphics 5,411 / 81 / 77. `avm1_root_place_after_loaded_movie` passes; all 21 new rows pass.
   Pictures: 865 pass / 41 fail / 9 ignored of 915 (854 / 41 / 9 of 904). The eleven new ones pass, none lost. Farther, as priced: `acid-text`, `acid-chars`, `acid-color-0`, `duplicate_font`, `away3d_advanced_shallow_water_demo`.
+- FINAL: running since 17:49 PT on `ecd4d7731`: 51879825415 (graphics, full, images) and 51879827536 (no-graphics, full), landings 65 to 67. Baselines `cb6bb41c1`, `c40aaac6a`. Pages: 51879829815.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 

@@ -1,7 +1,7 @@
 
 ## 34. Session 33 (2026-12-24 → 26) — dual-axis fan-out #25, CLOUD-FIRST, FLASH OVER RUFFLE, pictures and speed: trace passes 5,237 → @@TP@@ (rows 5,397 → @@TR@@; not passing 160 → @@TN@@), pixels 711 → @@PP@@ pass (71 → @@PF@@ failing), flash_fixes 188 → @@FF@@
 
-Commits `22ac52ed8..@@CODE@@` on master. Seven waves of cloud slots, all Opus. The N ladder stayed PARKED and the N procgen arc CANCELLED.
+Commits `22ac52ed8..ecd4d7731` on master. Seven waves of cloud slots, all Opus. The N ladder stayed PARKED and the N procgen arc CANCELLED.
 Every report, patch, capture and per-run row list is under `SWFRecomp-CC-history:SWFRecompDocs/plans/session33-fanout-reports/`; the expected and measured moves per landing are in its `LEDGER.md`.
 Six coordinators ran it in turn.
 
@@ -16,7 +16,7 @@ Six coordinators ran it in turn.
 | `51851584261`, NG `51851593952` interim 11 | `0d31a7b94` | 5,377 / 81 / 77 | 844 / 41 |
 | `51858307825`, NG `51858310602` interim 12 | `e9ecbed1f` | 5,391 / 81 / 76 | 854 / 41 |
 | `51867332619`, NG `51867335084` interim 13 | `a9af2899b` | 5,413 / 81 / 75 | 865 / 41 |
-| @@FINALRUN@@ **FINAL** | `@@CODE@@` | **@@FT@@** | **@@FP@@** |
+| `51879825415`, NG `51879827536` **FINAL** | `ecd4d7731` | **@@FT@@** | **@@FP@@** |
 
 ### 34.0 Closeout facts
 
@@ -39,7 +39,7 @@ One line per group of landings; the history repo's ledger has a row for each of 
 | `3f66c6930`, `2d8a37495` | edges by the SWF version of the ROOT movie: fixed point up to 12, float from 13 |
 | `2ed752dc9`, `d10ed48d9`, `3d0c42eaa`, `e6654c691` | `scrollRect` on the root and in `draw`, cached clips as bitmaps of their own, background, blend mode, mask and filters of clips made by scripts |
 | `b45faa5e3`, `7fc871139`, `905936003`, `d9da8209b`, `6167daff9`, `d9f4da8b2`, `43ac468ba`, `874af0674` | AVM1 gotos, target paths and the timeline of loaded movies |
-| `234836988`, `b21b3133c`, `bed2a2e4e`@@EO2@@ | AVM1 loads, mouse events and hit tests in Flash's order; text fields bound to variables |
+| `234836988`, `b21b3133c`, `bed2a2e4e`, `3f9465ffd` | AVM1 loads, mouse events and hit tests in Flash's order; text fields bound to variables |
 | `5c11161ae`, `3b98f0ce9` | E4X names, namespaces and enumeration |
 | `acd6e697e`, `4568598b5`, `df075de6c`, `d0f9ae27c`, `e56e29afd` | the frame loop, clip tables and property deletion linear in the clip count; display lists freed |
 | `241729ad5`, `dc42ae19b`, `d0c6c6be5`, `b0b826f6c` | GPU uploads of changed blocks only, cheaper AVM2 operations, the HIGH scan in the fragment shader, in bands |
@@ -59,7 +59,7 @@ One line per group of landings; the history repo's ledger has a row for each of 
 - **"Pass" is not "exact".** A picture test passes inside its budget. Read the count before calling a build exact; a coordinator sent a slot after 120 px that the graded build had too.
 - **Capture the slot's open questions before the landing goes public.** `b21b3133c` left some fields empty; the capture that showed it came minutes after the landing was prepared, and the fault was on the Pages site for half an hour.
 - **The harness draws a frame again for its picture.** Whatever happens only the first time (a buffer that grows) is not in the graded picture; force it on every frame (`-DDYN_VTX_REGROW`).
-- **A browser arm needs a browser.** `swf.c`'s live input path compiles in no graded build. `child_probe` plus a few real mouse moves took a minute.
+- **A browser arm needs a browser.** `swf.c`'s live input path compiles in no graded build. `replay_probe.py` (history repo, `coord-scripts/`) plays a test's `input.json` in Chrome with real mouse events and compares the trace with `output.txt`: it found a button's methods running twice, live on the public page.
 - **Launch cloud slots one after another:** three at once raced on `git fetch`.
 - **A quiet window for real-GPU timing** is agreed with the box's scheduler: ask, wait for START, send END.
 
@@ -68,7 +68,7 @@ One line per group of landings; the history repo's ledger has a row for each of 
 **Trace**
 - The rows of register §1a; `avm2_gradient_focal_steps` (1 of 81,920 pixels, ours).
 - `SetVariable` with the name `this.v` or `:v` sets nothing in Flash; in SWF 6 a clip called `number` or `object` is hidden by the global class (`w7-field-variables-report.md`).
-@@EO2LEFT@@
+- Mouse, not captured: two overlapping buttons that both have methods; `enabled = false` on a clip with clip events or `trackAsMenu`.
 
 **Pixels**
 - "Advanced" text: near ties in "pixel" fields (one picture per glyph pair at 1/20 px pen steps would settle it); the ramp of `duplicate_font` (try the font renamed); fonts with the same outlines share zones in Flash.
@@ -79,4 +79,5 @@ One line per group of landings; the history repo's ledger has a row for each of 
 
 **Browser**
 - "Accurate" leaves out `HIGH_SCENE` and `EXACT_BLEND`: 69 of 437 pictures have more pixels off than the graded build.
+- A button's actions run when the frame is drawn, not at the mouse event as in graded builds (`tagShowFrame`, `swf.c`), so `rollOut` of a button comes after `rollOver` of a clip. Moving them to the event is the clean fix; it changes when actions run in every game, so test the games with it.
 - The recompiler page has no switch on it (`?edges=` works); it would have to keep the dropped SWF over the reload.
