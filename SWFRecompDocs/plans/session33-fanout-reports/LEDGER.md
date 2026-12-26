@@ -70,6 +70,7 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 | 63 | w7-align-zones | `2e1562aea` | none | six new rows; seven limits far lower | `acid-text-4` 34,959 to 1,605 wrong channels, `avm2_advanced_hints` 72,486 to 480. Slightly farther by goldens that are not Flash's: `acid-text`, `acid-chars`, `acid-color-0`, `duplicate_font` |
 | 64 | w7-event-order | `234836988` | `avm1_root_place_after_loaded_movie` to pass; ten new rows | none | order of loads, of mouse events, and `hitTest` in the frame of a move |
 | 65 | w7-field-variables (second delivery) | `bed2a2e4e` | four new rows | none | a field whose clip comes after it is bound to it, looked for from the root. Landing 62 had left such fields empty; it was public for about half an hour |
+| 66 | w7-scan-memory | `95c0fdc5b` | one new row | none | accurate edges start with the memory of fast (GPU 32.4 to 4.4 MB, heap 368.8 to 307.3 MB); the buffer grows when a frame needs it. The slot also showed that the 120 px of `avm1_mask_edges_high` are in the graded build too, inside its limit |
 
 **Merged by hand:** 42 and 36 both changed `morph_matrix`: neither rule fitted all pictures, "only the place of a bitmap is rounded" does (`0dfb5f230`). 41 and 45 both added a queue field `held`; the second is `wait_load` now.
 
@@ -133,7 +134,7 @@ Baseline: trace 5,397 rows = 5,237 pass / 86 ruffle_matched / 74 output_mismatch
 - #12: graphics (full, images) 51858307825 and no-graphics (full) 51858310602, both on `e9ecbed1f`: landings 58 to 61 (results `d8f376f37`, `ee7be363e`; baselines `762396f14`, `f06c8488e`). **0 regressions in either mode.** "WASM link-smoke" is green in both.
   Trace: graphics 5,391 pass / 81 ruffle_matched / 76 output_mismatch of 5,548, no-graphics 5,389 / 81 / 78. `avm1_loaded_clips_order`, red since landing 50, passes; all 13 new rows pass.
   Pictures: 854 pass / 41 fail / 9 ignored of 904 (844 / 41 / 9 of 894). The ten new ones pass, none lost.
-- #13: running since 15:58 PT on `a9af2899b`: 51867332619 (graphics, full, images) and 51867335084 (no-graphics, full), landings 62 to 64 (65 is graded with the final run). Baselines `d8f376f37`, `ee7be363e`.
+- #13: running since 15:58 PT on `a9af2899b`: 51867332619 (graphics, full, images) and 51867335084 (no-graphics, full), landings 62 to 64 (65 and later are graded with the final run). Baselines `d8f376f37`, `ee7be363e`.
 
 ## Flash requests of wave 1, run 2026-12-25 (`wave-1-captures/`)
 
